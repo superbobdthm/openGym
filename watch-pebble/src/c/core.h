@@ -179,3 +179,33 @@ int core_set_index(const CoreWorkout *w, const CoreSession *ss, int ei, int pick
 // whether a rest comes first. ei must be a valid entry (else w->cur comes back, no rest); an si
 // outside the rows (-1 after Skip set) never gives the same row's other side a turn.
 int core_next(const CoreWorkout *w, const CoreSession *ss, int ei, int si, bool *rest);
+
+// --- Sets, events, summary, heart rate (Task 2) ------------------------------------------------
+
+// The value boxes the set screen shows for a row, which are the values its event carries: a hold
+// shows seconds only; a reps set shows reps, and weight unless it is a bodyweight exercise with no
+// weight on the row; cardio is logged on the phone (0).
+uint8_t core_set_boxes(const CoreEntry *e, const CoreSet *s);
+// A set done on the watch: only the values in `has` change. On a per-side row one side is done; the
+// row is done when both are, its reps are the sides' sum and its weight the heavier side's.
+void core_tick(CoreWorkout *w, int ei, int si, int side, int32_t wt, int r, int sec, uint8_t has, uint64_t at_ms);
+void core_make_set_event(CoreEvent *ev, const CoreWorkout *w, int ei, int si, int side, int32_t wt, int r, int sec,
+                         uint8_t has, uint32_t at, uint16_t ms, int hr_avg, int hr_max);
+void core_make_start_event(CoreEvent *ev, const char *wid, const char *rids, uint32_t at, uint16_t ms);
+void core_make_end_event(CoreEvent *ev, int type, const char *wid, uint32_t at, uint16_t ms);
+void core_assign_id(CoreOutboxHeader *h, CoreEvent *ev);  // "<prefix>-<seq in base 36>", seq first moves on
+// A new workout from a routine: its exercises and targets, nothing done, no set ids yet.
+void core_start_from(CoreWorkout *dst, const CoreWorkout *tmpl, const char *wid, uint32_t at);
+// A weight moved by `steps` on the exercise's grid (an off-grid weight lands on it first), never below
+// zero; step 0 means 2.5 kg or 5 lb. All in hundredths.
+int32_t core_step_weight(int32_t w, int32_t step, int unit, int steps);
+int core_step_reps(int r, int steps);  // 0 to 999
+void core_fmt_weight(char *buf, size_t n, int32_t hundredths);  // "62.25", "62.5", "60", "0"
+// Whether row si beats the exercise's best: heavier (lighter when assisted) or more reps at the
+// same weight; a longer hold. False without a best, and for cardio.
+bool core_beats_best(const CoreEntry *e, int si);
+// The workout at its end: work sets done, volume in hundredths of the workout's unit, PRs, heart
+// rate from the session totals (ss may be NULL), and what the watch could not show.
+CoreSummary core_summary(const CoreWorkout *w, uint32_t end, const CoreSession *ss);
+void core_hr_add(CoreHr *h, int bpm);  // readings of 30 or less and 240 or more are dropped
+bool core_hr_result(const CoreHr *h, int *avg, int *max);  // false with no readings
