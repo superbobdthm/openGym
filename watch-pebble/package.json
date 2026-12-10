@@ -1,0 +1,31 @@
+{
+  "name": "opengym-pebble",
+  "author": "openGym",
+  "version": "0.1.0",
+  "description": "openGym for Pebble Time 2: log a workout from the wrist, synced through your own openGym server",
+  "keywords": ["pebble-app"],
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "scripts": {
+    "test": "node --test test/*.test.mjs && sh scripts/test-c.sh && cd ../frontend && npx vitest run --dir ../watch-pebble/test/page"
+  },
+  "dependencies": {},
+  "pebble": {
+    "displayName": "openGym",
+    "uuid": "8b60bb02-599f-4e18-8b97-78929bda8843",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": ["emery"],
+    "capabilities": ["configurable", "health"],
+    "watchapp": {
+      "watchface": false
+    },
+    "messageKeys": [
+      "T", "ID", "WID", "AT", "MS", "EX", "EI", "SI", "SID", "SIDE", "W", "R", "SEC", "HRA", "HRM", "RIDS",
+      "BATCH", "SYNC", "COUNT", "PFX", "ACK", "LINK", "PAIR", "PART", "PARTS", "PLAN", "PICK", "PICKED"
+    ],
+    "resources": {
+      "media": []
+    }
+  }
+}
