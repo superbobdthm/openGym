@@ -517,6 +517,20 @@ TEST(hr_drops_outliers_and_rounds) {
   CHECK(avg == 131 && max == 141);
 }
 
+TEST(summary_huge_volume_no_overflow) {
+  // 24 exercises × 12 sets × 999 reps × 20,000: far past real use, still exact
+  make(24, 12);
+  W.unit = UNIT_KG;
+  for (int i = 0; i < 24; i++) {
+    W.entries[i].unit = UNIT_LB;
+    for (int j = 0; j < 12; j++) W.entries[i].sets[j] = (CoreSet){ .w = 2000000, .r = 999, .flags = SET_DONE };
+  }
+  CHECK(core_summary(&W, 0, &S).volume == 261007935915LL);
+  W.unit = UNIT_LB;
+  for (int i = 0; i < 24; i++) W.entries[i].unit = UNIT_KG;
+  CHECK(core_summary(&W, 0, &S).volume == 1268592767555LL);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);  // a crash still shows the results before it
   RUN(set_index_first_open);
@@ -551,6 +565,7 @@ int main(void) {
   RUN(summary_counts_cut_sets);
   RUN(beats_best_cases);
   RUN(hr_drops_outliers_and_rounds);
+  RUN(summary_huge_volume_no_overflow);
   printf("%d failed\n", failures);
   return failures;
 }

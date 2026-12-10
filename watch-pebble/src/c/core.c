@@ -282,9 +282,11 @@ bool core_beats_best(const CoreEntry *e, int si) {
 }
 
 // PEBBLE: no floats, so the pound is 45359237 / 100000000 kg, in 64-bit integers, rounded half up.
+// The whole part and the remainder are scaled apart, so a huge total cannot overflow.
 static int64_t convert_volume(int64_t v, int to_unit) {
-  if (to_unit == UNIT_KG) return (v * 45359237 + 50000000) / 100000000;
-  return (v * 100000000 + 22679618) / 45359237;
+  const int64_t num = to_unit == UNIT_KG ? 45359237 : 100000000;
+  const int64_t den = to_unit == UNIT_KG ? 100000000 : 45359237;
+  return v / den * num + ((v % den) * num + den / 2) / den;
 }
 
 CoreSummary core_summary(const CoreWorkout *w, uint32_t end, const CoreSession *ss) {
