@@ -830,6 +830,7 @@ static bool same_header(const CoreOutboxHeader *a, const CoreOutboxHeader *b) {
 static void plan_with(const char *wid, int n, int sets) {
   memset(&P, 0, sizeof P);
   P.flags = PLAN_HAS_WORKOUT;
+  P.pair = 7;
   strcpy(P.workout.id, wid);
   P.workout.n_entries = (uint8_t)n;
   for (int i = 0; i < n; i++) {
@@ -915,7 +916,7 @@ TEST(append_after_failed_header_keeps_old_event) {
   CHECK(ev_at(0)->at == 1 && ev_at(0)->type == EV_SET_DONE);  // intact
   fake_fail_once = fake_writes + 2;  // header written, the event's value fails
   CHECK(add_set(0, 0) == OB_FAIL);
-  CHECK(core_outbox_load(FP, &d) && d.first == H.first && d.first >= 50);  // memory follows what is on disk
+  CHECK(core_outbox_load(FP, &d) && d.first == H.first && d.first == 1);  // memory follows what is on disk: the one slot
   CHECK(d.end == 600 && H.end == 600);
   CHECK(add_set(0, 0) == OB_OK);
   CHECK(core_outbox_load(FP, &d) && d.end == 601 && same_header(&d, &H));
@@ -1010,16 +1011,171 @@ TEST(confirm_not_by_order) {
   CHECK(ev_at(2)->confirmed == 1);
 }
 
-TEST(confirm_keeps_unsent) {
+TEST(confirm_unsent_by_acked_keeps_it_queued) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  add_ev(EV_SET_DONE, "w1", NULL, 0, 0, 0, 1);    // pb-1: the page applied it, its ACK was lost
+  add_ev(EV_SET_DONE, "old", NULL, 0, 0, 0, 1);   // pb-2: no evidence
+  plan_with("w1", 1, 1);
+  P.n_acked = 1;
+  strcpy(P.acked[0], "pb-1");
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 1);
+  CHECK(ev_at(0)->confirmed == 1 && ev_at(1)->confirmed == 0);  // unsent "old" is not let go by the no-running-workout rule
+  CHECK(H.first == 0 && H.sent == 0 && H.end == 2);  // still to be sent
+}
+
+TEST(confirm_ignores_other_pairing) {
   ob_new();
   memset(&S, 0, sizeof S);
   add_ev(EV_SET_DONE, "old", NULL, 0, 0, 0, 1);
+  core_outbox_settle(FP, &H, 1);
   plan_with("w1", 1, 1);
+  P.pair = 9;
   P.n_acked = 1;
   strcpy(P.acked[0], "pb-1");
   CHECK(core_outbox_confirm(FP, &H, &P, &S) == 0);
   CHECK(ev_at(0)->confirmed == 0);
-  CHECK(H.sent == 0 && H.end == 1);
+}
+
+TEST(adoption_of_unsent_start) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  core_session_for(&S, "watch-pb-1");
+  add_ev(EV_START, "watch-pb-1", NULL, 0, 0, 0, 1);  // its ACK lost: still unsent here
+  plan_with("watch-pb-1", 1, 2);
+  strcpy(P.workout.entries[0].sets[1].sid, "p0-1");
+  CHECK(core_skip(&S, core_fnv("ex0#0#1")));
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 1);
+  CHECK(S.adopted == core_fnv("watch-pb-1"));
+  CHECK(ev_at(0)->confirmed == 1 && H.sent == 0);
+  CHECK(core_is_skipped(&S, core_fnv("p0-1")));
+  static CoreSession L;
+  CHECK(core_session_load(FP, &L) && L.adopted == S.adopted && core_is_skipped(&L, core_fnv("p0-1")));  // saved
+}
+
+TEST(adoption_saved_before_start_marked) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  core_session_for(&S, "watch-pb-1");
+  add_ev(EV_START, "watch-pb-1", NULL, 0, 0, 0, 1);
+  core_outbox_settle(FP, &H, 1);
+  plan_with("watch-pb-1", 1, 2);
+  strcpy(P.workout.entries[0].sets[1].sid, "p0-1");
+  CHECK(core_skip(&S, core_fnv("ex0#0#1")));
+  fake_fail_once = fake_writes + 1;  // the session
+  core_outbox_confirm(FP, &H, &P, &S);
+  CHECK(ev_at(0)->confirmed == 0);  // not let go before the session that moved its keys is stored
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 1);
+  CHECK(ev_at(0)->confirmed == 1);
+  static CoreSession L;
+  CHECK(core_session_load(FP, &L) && core_is_skipped(&L, core_fnv("p0-1")));
+}
+
+TEST(note_ends_from_outbox) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  add_ev(EV_START, "A", NULL, 0, 0, 0, 1);
+  add_ev(EV_FINISH, "A", NULL, 0, 0, 0, 2);
+  add_ev(EV_DISCARD, "B", NULL, 0, 0, 0, 3);
+  CHECK(core_note_ends(&S, FP, &H));
+  CHECK(core_is_ended(&S, NULL, "A") && core_is_ended(&S, NULL, "B"));
+  CHECK(!core_note_ends(&S, FP, &H));  // nothing new
+}
+
+TEST(finish_kept_ended_after_confirm) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  core_session_for(&S, "A");
+  add_ev(EV_FINISH, "A", NULL, 0, 0, 0, 2);  // its ring entry never got saved
+  core_outbox_settle(FP, &H, 1);
+  plan_with("A", 1, 1);  // the phone refused it as stale but took the id
+  P.n_acked = 1;
+  strcpy(P.acked[0], "pb-1");
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 1);
+  CHECK(core_is_ended(&S, NULL, "A"));
+  static CoreSession L;
+  CHECK(core_session_load(FP, &L) && core_is_ended(&L, NULL, "A"));
+  plan_with("A", 1, 1);
+  CHECK(core_overlay(&P, FP, &H, &S, NULL, NULL) == LIVE_NONE);
+}
+
+TEST(overlay_other_pairing_unused) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  plan_with("w1", 1, 1);
+  P.flags |= PLAN_HAS_TEMPLATE;
+  P.template_.n_entries = 1;
+  P.n_others = 1;
+  P.pair = 9;
+  CHECK(core_overlay(&P, FP, &H, &S, NULL, NULL) == LIVE_NONE);
+  CHECK(P.workout.n_entries == 0 && !(P.flags & (PLAN_HAS_WORKOUT | PLAN_HAS_TEMPLATE)) && P.n_others == 0);
+  CHECK(P.pair == 9);
+}
+
+TEST(replay_side_keeps_phone_side) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  plan_with("w1", 1, 1);
+  CoreSet *s = &P.workout.entries[0].sets[0];
+  s->flags = SET_SIDES | SET_L_DONE;  // the phone did L, with no stamp
+  s->wl = 6500; s->rl = 7;
+  add_ev(EV_SET_DONE, "w1", NULL, 0, 0, SIDE_R, 1);  // the watch: R, then L
+  add_ev(EV_SET_DONE, "w1", NULL, 0, 0, SIDE_L, 2);
+  CHECK(core_overlay(&P, FP, &H, &S, NULL, NULL) == LIVE_PHONE);
+  CHECK(s->wl == 6500 && s->rl == 7);  // the phone's L stands, not the watch's 5
+  CHECK(s->rr == 5 && (s->flags & SET_DONE));
+}
+
+TEST(own_store_needs_the_pointer_gone) {
+  size_t n = load("plan-asleep.bin");
+  static uint8_t OUT[CORE_PLAN_MAX];
+  fake_reset();
+  CHECK(core_own_store(FP, BUF, n, "watch-pb-1"));
+  fake_fail_once = fake_writes + 1;  // the pointer's removal
+  BUF[20] ^= 1;
+  CHECK(!core_own_store(FP, BUF, n, "watch-pb-2"));
+  BUF[20] ^= 1;
+  CHECK(core_own_load(FP, "watch-pb-1", OUT, sizeof OUT) == n && memcmp(OUT, BUF, n) == 0);
+}
+
+TEST(own_running_names_open_start) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  plan_with("w1", 1, 1);
+  char wid[CORE_WID_LEN];
+  CHECK(!core_own_running(FP, &H, &P, &S, wid) && wid[0] == 0);
+  add_ev(EV_START, "watch-pb-1", NULL, 0, 0, 0, 1);
+  CHECK(core_own_running(FP, &H, &P, &S, wid) && strcmp(wid, "watch-pb-1") == 0);
+  add_ev(EV_FINISH, "watch-pb-1", NULL, 0, 0, 0, 2);
+  CHECK(!core_own_running(FP, &H, &P, &S, wid));
+}
+
+TEST(full_ring_frees_one_slot_first) {
+  ob_new();
+  for (int i = 0; i < 596; i++) add_ev(EV_SET_DONE, "w1", NULL, 0, 0, 0, (uint32_t)i + 1);
+  for (int i = 0; i < 4; i++) add_ev(EV_FINISH, "w1", NULL, 0, 0, 0, 1000);
+  CHECK(core_outbox_settle(FP, &H, 600));
+  fake_fail_once = fake_writes + 2;  // the event, after the header that frees its slot
+  CHECK(add_set(0, 0) == OB_FAIL);
+  CoreOutboxHeader d;
+  CHECK(core_outbox_load(FP, &d) && d.first == 1 && H.first == 1);  // only the slot it needed
+  CHECK(ev_at(1)->at == 2);
+  CHECK(add_set(0, 0) == OB_OK);
+  CHECK(H.first >= 50 && H.end == 601);
+}
+
+TEST(resolve_send_drops_accepted) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  add_set(0, 0);
+  add_set(0, 1);
+  core_outbox_settle(FP, &H, 1);
+  CHECK(core_pair_heard(FP, &H, &S, 9) == PAIR_PROMPT);
+  fake_fail_once = fake_writes + 1;
+  CHECK(!core_pair_resolve(FP, &H, &S, 9, true));
+  CHECK(S.prompt == 1 && H.pair == 7);
+  CHECK(core_pair_resolve(FP, &H, &S, 9, true));
+  CHECK(S.prompt == 0 && H.pair == 9 && H.first == 1 && H.sent == 1 && H.end == 2);
 }
 
 static CoreWorkout OWN_T;
@@ -1289,7 +1445,18 @@ int main(void) {
   RUN(confirm_by_acked_persists);
   RUN(confirm_by_side_stamp);
   RUN(confirm_not_by_order);
-  RUN(confirm_keeps_unsent);
+  RUN(confirm_unsent_by_acked_keeps_it_queued);
+  RUN(confirm_ignores_other_pairing);
+  RUN(adoption_of_unsent_start);
+  RUN(adoption_saved_before_start_marked);
+  RUN(note_ends_from_outbox);
+  RUN(finish_kept_ended_after_confirm);
+  RUN(overlay_other_pairing_unused);
+  RUN(replay_side_keeps_phone_side);
+  RUN(own_store_needs_the_pointer_gone);
+  RUN(own_running_names_open_start);
+  RUN(full_ring_frees_one_slot_first);
+  RUN(resolve_send_drops_accepted);
   RUN(end_event_ends_only_its_workout);
   RUN(ended_workout_not_revived);
   RUN(session_one_value_roundtrip);

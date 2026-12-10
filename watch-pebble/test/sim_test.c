@@ -43,7 +43,7 @@ static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
 
 static const char *live_wid(void) { return core_live_running(M.live) ? M.plan.workout.id : ""; }
 
-// A relaunch: everything from storage.
+// A relaunch: everything from storage, settled against the stored plan before it is shown.
 static void launch(void) {
   memset(&M, 0, sizeof M);
   if (!core_outbox_load(FP, &M.h)) {
@@ -52,8 +52,10 @@ static void launch(void) {
     M.h.pair = 7;
   }
   if (!core_session_load(FP, &M.ss)) memset(&M.ss, 0, sizeof M.ss);
+  if (core_note_ends(&M.ss, FP, &M.h)) core_session_save(FP, &M.ss);
   size_t n = core_plan_load(FP, BYTES, sizeof BYTES);
-  if (!n || !core_plan_decode(BYTES, n, &M.plan)) memset(&M.plan, 0, sizeof M.plan);
+  if (n && core_plan_decode(BYTES, n, &M.plan)) core_outbox_confirm(FP, &M.h, &M.plan, &M.ss);
+  else memset(&M.plan, 0, sizeof M.plan);
   M.live = core_overlay(&M.plan, FP, &M.h, &M.ss, own_tmpl, NULL);
   core_session_for(&M.ss, M.live != LIVE_NONE ? M.plan.workout.id : "");
 }
@@ -99,11 +101,11 @@ static int tick(int ei, int si, int side, int32_t w, int r, uint32_t at) {
   return res;
 }
 
-static int finish(uint32_t at) {
+static int end_workout(int type, uint32_t at) {
   char wid[CORE_WID_LEN];
   strcpy(wid, M.plan.workout.id);
   CoreEvent ev;
-  core_make_end_event(&ev, EV_FINISH, wid, at, 0);
+  core_make_end_event(&ev, type, wid, at, 0);
   int r = core_outbox_append(FP, &M.h, &ev);
   if (r != OB_OK) return r;
   core_mark_finished(&M.ss, wid);
@@ -111,16 +113,10 @@ static int finish(uint32_t at) {
   M.live = core_apply_event(&M.plan, M.live, &ev, &M.ss, own_tmpl, NULL);
   return OB_OK;
 }
+static int finish(uint32_t at) { return end_workout(EV_FINISH, at); }
 
 static const CoreSet *row(int ei, int si) { return &M.plan.workout.entries[ei].sets[si]; }
 static bool is_done(int ei, int si) { return (row(ei, si)->flags & SET_DONE) != 0; }
-static int events_of(int type) {
-  int n = 0;
-  CoreEvent e;
-  for (uint32_t pos = M.h.first; pos < M.h.end; pos++)
-    if (core_outbox_read(FP, &M.h, pos, &e) && e.type == type) n++;
-  return n;
-}
 
 #define T0 1800000100u  // seconds; the fixtures' phone stamps are around 1800000050000 ms
 
@@ -133,40 +129,84 @@ static void on_active(void) {
   CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w1") == 0);
 }
 
+// The offline run: plan-asleep installed, Start, three ticks, Finish. With `retry`, a step whose
+// write failed is tried once more, as the owner does after "Couldn't save. Try again."
+static const int SETS[3][2] = { { 0, 1 }, { 0, 2 }, { 1, 0 } };
+typedef struct { bool installed, started, ticked[3], finished; } Run;
+
+static bool try_tick(int i) { return tick(SETS[i][0], SETS[i][1], SIDE_NONE, 4250, 9, T0 + 60 * (uint32_t)(i + 1)) == OB_OK; }
+
+static Run offline_run(bool retry) {
+  Run r;
+  memset(&r, 0, sizeof r);
+  launch();
+  r.installed = install("plan-asleep") >= 0 || (retry && install("plan-asleep") >= 0);
+  if (!r.installed) return r;
+  r.started = start(T0) == OB_OK || (retry && start(T0) == OB_OK);
+  if (!r.started) return r;
+  for (int i = 0; i < 3; i++) {
+    r.ticked[i] = try_tick(i) || (retry && try_tick(i));
+    if (!r.ticked[i]) return r;
+  }
+  r.finished = finish(T0 + 300) == OB_OK || (retry && finish(T0 + 300) == OB_OK);
+  return r;
+}
+
+// The outbox after a relaunch holds exactly the first `n` events of the run, in order.
+static void check_queued(int n) {
+  static const char *IDS[] = { "pb-1", "pb-2", "pb-3", "pb-4", "pb-5" };
+  static const int TYPES[] = { EV_START, EV_SET_DONE, EV_SET_DONE, EV_SET_DONE, EV_FINISH };
+  CHECK((int)(M.h.end - M.h.first) == n && M.h.sent == M.h.first);
+  for (int i = 0; i < n && i < 5; i++) {
+    CoreEvent e;
+    CHECK(core_outbox_read(FP, &M.h, M.h.first + (uint32_t)i, &e));
+    CHECK(strcmp(e.id, IDS[i]) == 0 && e.type == TYPES[i] && strcmp(e.wid, "watch-pb-1") == 0);
+    if (TYPES[i] == EV_SET_DONE) CHECK(e.ei == SETS[i - 1][0] && e.si == SETS[i - 1][1] && e.w == 4250 && e.r == 9);
+  }
+}
+
 TEST(offline_start_ticks_survive_cuts) {
-  static const int SETS[3][2] = { { 0, 1 }, { 0, 2 }, { 1, 0 } };
   int last = 0;
-  for (int k = 1; k < 200; k++) {
+  for (int k = 1; k < 400; k++) {
     fake_reset();
-    launch();
-    CHECK(install("plan-asleep") == 0);
-    CHECK(M.live == LIVE_NONE);
-    int base = fake_writes;
-    fake_cut_at = base + k;
-    bool started = start(T0) == OB_OK, ticked[3] = { false, false, false }, finished = false;
-    bool going = started;
-    for (int i = 0; i < 3 && going; i++) going = ticked[i] = tick(SETS[i][0], SETS[i][1], SIDE_NONE, 4250, 9, T0 + 60 * (uint32_t)(i + 1)) == OB_OK;
-    if (going) finished = finish(T0 + 300) == OB_OK;
-    bool whole = fake_writes < fake_cut_at;  // the run never reached the cut
+    fake_cut_at = k;
+    Run r = offline_run(false);
+    bool whole = fake_writes < fake_cut_at;
     fake_cut_at = 0;
     launch();
-    if (!started) {
+    int n = r.started + r.ticked[0] + r.ticked[1] + r.ticked[2] + r.finished;
+    check_queued(n);
+    if (!r.started) {
       CHECK(M.live == LIVE_NONE);
-      CHECK(M.h.end == M.h.first);
-    } else if (!finished) {
-      CHECK(M.live == LIVE_OWN);
-      CHECK(strcmp(M.plan.workout.id, "watch-pb-1") == 0);
-      for (int i = 0; i < 3; i++) CHECK(is_done(SETS[i][0], SETS[i][1]) == ticked[i]);
-      for (int i = 0; i < 3; i++) if (ticked[i]) CHECK(row(SETS[i][0], SETS[i][1])->w == 4250 && row(SETS[i][0], SETS[i][1])->r == 9);
+    } else if (!r.finished) {
+      CHECK(M.live == LIVE_OWN && strcmp(M.plan.workout.id, "watch-pb-1") == 0);
+      for (int i = 0; i < 3; i++) CHECK(is_done(SETS[i][0], SETS[i][1]) == r.ticked[i]);
       CHECK(!is_done(0, 3));
     } else {
       CHECK(!core_live_running(M.live));
-      CHECK(events_of(EV_START) == 1 && events_of(EV_SET_DONE) == 3 && events_of(EV_FINISH) == 1);
-      CHECK(core_is_ended(&M.ss, &M.plan, "watch-pb-1") || M.live == LIVE_OVER);
+      CHECK(core_is_ended(&M.ss, NULL, "watch-pb-1"));
     }
     if (whole) { last = k; break; }
   }
-  CHECK(last > 10);  // every write of the run was cut once
+  CHECK(last > 20);  // every write of the run, the install's too, was cut once
+}
+
+TEST(offline_run_retries_one_failed_write) {
+  int last = 0;
+  for (int k = 1; k < 400; k++) {
+    fake_reset();
+    fake_fail_once = k;
+    Run r = offline_run(true);
+    bool whole = fake_writes < k;
+    fake_fail_once = 0;
+    CHECK(r.installed && r.started && r.ticked[0] && r.ticked[1] && r.ticked[2] && r.finished);
+    launch();
+    check_queued(5);  // each event once, in order, with its values
+    CHECK(!core_live_running(M.live));
+    CHECK(core_is_ended(&M.ss, NULL, "watch-pb-1"));
+    if (whole) { last = k; break; }
+  }
+  CHECK(last > 20);
 }
 
 TEST(own_workout_kept_while_start_unconfirmed) {
@@ -217,6 +257,7 @@ TEST(repeated_exercise_rows_separate) {
   CHECK(strcmp(M.plan.workout.entries[7].ex_id, M.plan.workout.entries[0].ex_id) == 0);
   CHECK(tick(7, 0, SIDE_NONE, 5000, 12, T0) == OB_OK);
   CHECK(is_done(7, 0) && !is_done(0, 1) && !is_done(7, 1));
+  CHECK(is_done(0, 0) && row(0, 0)->w == 6000 && row(0, 0)->r == 8 && row(0, 0)->at == 1800000050000ull);  // the twin row untouched
   CHECK(core_outbox_settle(FP, &M.h, 1));
   CHECK(install("plan-active") == 0);
   CHECK(is_done(7, 0) && !is_done(0, 1) && !is_done(7, 1));
@@ -252,6 +293,17 @@ TEST(newer_phone_edit_wins) {
   core_outbox_counts(FP, &M.h, &us, &uo, &ac);
   CHECK(ac == 0);
   launch();
+  CHECK(row(0, 1)->w == 6500);
+  on_active();  // the row's newer stamp alone, the tick's id not in acked
+  CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);
+  CHECK(core_outbox_settle(FP, &M.h, 1));
+  CHECK(install("plan-stamp") == 0);
+  CHECK(row(0, 1)->w == 6500);
+  core_outbox_counts(FP, &M.h, &us, &uo, &ac);
+  CHECK(ac == 0);
+  on_active();  // and with the tick still unsent: the overlay alone
+  CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);
+  CHECK(install("plan-stamp") == 0);
   CHECK(row(0, 1)->w == 6500);
 }
 
@@ -312,9 +364,155 @@ TEST(pairing_change_prompts_then_sends) {
   }
 }
 
+// The Start the phone takes, cut at every write of that install; the next install settles it whole.
+static void adopted_ok(void) {
+  CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "watch-pb-1") == 0);
+  CHECK(M.ss.adopted == core_fnv("watch-pb-1"));
+  CHECK(is_done(0, 1) && is_done(0, 2) && !is_done(0, 3));
+  CHECK(core_is_skipped(&M.ss, core_fnv("p0-3")) && M.ss.sel_row == core_fnv("p0-4"));
+}
+
+TEST(adoption_survives_cuts) {
+  int last = 0;
+  for (int k = 1; k < 100; k++) {
+    fake_reset();
+    launch();
+    CHECK(install("plan-asleep") == 0);
+    CHECK(start(T0) == OB_OK);
+    CHECK(tick(0, 1, SIDE_NONE, 4000, 10, T0 + 60) == OB_OK);
+    CHECK(tick(0, 2, SIDE_NONE, 4000, 10, T0 + 120) == OB_OK);
+    CHECK(core_skip(&M.ss, core_row_key(&M.plan.workout, 0, 3)));
+    M.ss.sel_row = core_row_key(&M.plan.workout, 0, 4);
+    CHECK(core_session_save(FP, &M.ss));
+    CHECK(core_outbox_settle(FP, &M.h, 3));
+    fake_cut_at = fake_writes + k;
+    install("plan-started");
+    bool whole = fake_writes < fake_cut_at;
+    fake_cut_at = 0;
+    launch();
+    if (M.live == LIVE_PHONE) {
+      adopted_ok();
+    } else {
+      CHECK(M.live == LIVE_OWN && is_done(0, 1) && is_done(0, 2));
+      CHECK(core_is_skipped(&M.ss, core_fnv("0025#0#3")) && M.ss.sel_row == core_fnv("0025#0#4"));
+    }
+    CHECK(install("plan-started") == 0);
+    adopted_ok();
+    CHECK(install("plan-other") == 1);
+    CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w2") == 0);
+    if (whole) { last = k; break; }
+  }
+  CHECK(last > 2);
+}
+
+// A Finish whose ring entry was never saved, then a plan where the phone took its id but still runs
+// the workout (it refused the Finish as stale): the watch never shows it running again.
+TEST(finish_stays_ended_through_confirm) {
+  int last = 0;
+  for (int k = 1; k < 100; k++) {
+    on_active();
+    CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);  // pb-3
+    fake_fail_once = fake_writes + 3;                    // the Finish's event and header land, its session does not
+    CHECK(finish(T0 + 60) == OB_OK);                     // pb-4
+    fake_fail_once = 0;
+    CHECK(core_outbox_settle(FP, &M.h, 2));
+    launch();
+    CHECK(!core_live_running(M.live));
+    fake_cut_at = fake_writes + k;
+    install("plan-stale");
+    bool whole = fake_writes < fake_cut_at;
+    fake_cut_at = 0;
+    launch();
+    CHECK(!core_live_running(M.live));
+    CHECK(install("plan-stale") == 0);
+    CHECK(!core_live_running(M.live));
+    CHECK(core_is_ended(&M.ss, NULL, "w1"));
+    if (whole) { last = k; break; }
+  }
+  CHECK(last > 2);
+}
+
+// The page applied a tick whose ACK the watch never got, and the owner then unticked it on the phone.
+TEST(lost_ack_then_untick_respected) {
+  static uint8_t UNTICK[CORE_PLAN_MAX + 16];
+  size_t nu = fixture("plan-untick", UNTICK);
+  int last = 0;
+  for (int k = 1; k < 100; k++) {
+    on_active();
+    CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);  // pb-3, still unsent here
+    fake_cut_at = fake_writes + k;
+    install("plan-untick");
+    bool whole = fake_writes < fake_cut_at;
+    fake_cut_at = 0;
+    launch();
+    size_t n = core_plan_load(FP, TMP, sizeof TMP);
+    bool untick = n == nu && memcmp(TMP, UNTICK, n) == 0;
+    CHECK(is_done(0, 1) == !untick);
+    CHECK(M.h.end - M.h.sent == 1);  // still sent, whatever it shows
+    if (whole) { last = k; break; }
+  }
+  CHECK(last > 2);
+}
+
+// Re-pairing with the old account's workout on the watch: it is never shown under the new pairing.
+TEST(repair_with_active_old_plan) {
+  int last = 0;
+  for (int k = 1; k < 10; k++) {
+    on_active();  // nothing unsent
+    fake_cut_at = fake_writes + k;
+    core_pair_heard(FP, &M.h, &M.ss, 9);
+    bool whole = fake_writes < fake_cut_at;
+    fake_cut_at = 0;
+    launch();
+    if (M.h.pair == 9) CHECK(!core_live_running(M.live) && M.plan.n_others == 0 && !(M.plan.flags & PLAN_HAS_TEMPLATE));
+    else CHECK(M.h.pair == 7 && M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w1") == 0);
+    if (whole) { last = k; break; }
+  }
+  CHECK(last >= 1);
+  for (int send = 0; send < 2; send++) {
+    on_active();
+    CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);
+    CHECK(core_pair_heard(FP, &M.h, &M.ss, 9) == PAIR_PROMPT);
+    fake_fail_once = fake_writes + 1;
+    CHECK(!core_pair_resolve(FP, &M.h, &M.ss, 9, send));
+    CHECK(M.ss.prompt == 1 && M.h.pair == 7);
+    CHECK(core_pair_resolve(FP, &M.h, &M.ss, 9, send));
+    launch();
+    CHECK(M.h.pair == 9 && !core_live_running(M.live));
+    CHECK((int)(M.h.end - M.h.sent) == send);  // Send keeps the tick to send; Delete drops it
+    CHECK(M.h.first == M.h.sent);
+  }
+}
+
+// A known v1 limit (design, Accepted limitations): the page caught up on a backlog, its 80 applied
+// ids no longer name the watch's Start, and the phone has moved on. The watch cannot tell that Start
+// from one still waiting, so it keeps the workout; Discard on the watch leaves it.
+TEST(stale_start_left_by_discard) {
+  fake_reset();
+  launch();
+  CHECK(install("plan-asleep") == 0);
+  CHECK(start(T0) == OB_OK);                                    // pb-1
+  CHECK(tick(0, 1, SIDE_NONE, 4000, 10, T0 + 60) == OB_OK);     // pb-2
+  CHECK(tick(0, 2, SIDE_NONE, 4000, 10, T0 + 120) == OB_OK);    // pb-3
+  CHECK(core_outbox_settle(FP, &M.h, 3));
+  CHECK(install("plan-backlog") == 0);
+  CHECK(M.live == LIVE_OWN && strcmp(M.plan.workout.id, "watch-pb-1") == 0);
+  CHECK(!is_done(0, 1) && !is_done(0, 2));  // its ticks were applied there, so they no longer show here
+  CHECK(end_workout(EV_DISCARD, T0 + 180) == OB_OK);
+  CHECK(!core_live_running(M.live));
+  launch();
+  CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w2") == 0);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   RUN(offline_start_ticks_survive_cuts);
+  RUN(offline_run_retries_one_failed_write);
+  RUN(adoption_survives_cuts);
+  RUN(finish_stays_ended_through_confirm);
+  RUN(lost_ack_then_untick_respected);
+  RUN(repair_with_active_old_plan);
+  RUN(stale_start_left_by_discard);
   RUN(own_workout_kept_while_start_unconfirmed);
   RUN(repeated_exercise_rows_separate);
   RUN(sides_kept_apart);

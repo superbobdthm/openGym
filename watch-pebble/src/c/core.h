@@ -163,7 +163,7 @@ typedef struct {
 typedef struct {
   bool (*write)(uint32_t key, const void *data, size_t len);
   int (*read)(uint32_t key, void *buf, size_t len);
-  void (*remove)(uint32_t key);
+  bool (*remove)(uint32_t key);  // true once the key is gone (or was never there)
 } CorePersist;
 
 // --- Navigation (Task 1) ---------------------------------------------------------------------
@@ -260,9 +260,19 @@ bool core_outbox_settle(const CorePersist *p, CoreOutboxHeader *h, int n);
 // For the waiting line: unsent sets (a row once), other unsent events (Start, Finish, Discard), and
 // accepted events the phone has not shown yet.
 void core_outbox_counts(const CorePersist *p, const CoreOutboxHeader *h, int *unsent_sets, int *unsent_other, int *accepted);
-// Marks the accepted events the plan shows as confirmed (written into each), records a watch start the
-// plan shows as adopted, then lets go of confirmed events at the front. Returns how many it marked.
+// What a plan of this pairing says the phone has: an event whose id it lists is confirmed, sent or
+// not (it is still sent); an accepted one also when its row is done there at its time or later, or
+// when its workout is neither the phone's nor the watch's own running one. A watch Start the plan
+// shows is adopted (its keys moved, the session saved before the Start is let go of). Ends in the
+// outbox go into the session's ring first. Confirmed events at the front are let go of. Returns how
+// many it marked.
 int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePlan *plan, CoreSession *ss);
+// Every Finish and Discard in the outbox into the session's ring of ended workouts; true when that
+// changed it (then the caller saves the session). At launch, before the overlay.
+bool core_note_ends(CoreSession *ss, const CorePersist *p, const CoreOutboxHeader *h);
+// The watch's own running workout, as the overlay will find it ("" and false when there is none). A
+// Start or a pick must not replace the saved template while there is one.
+bool core_own_running(const CorePersist *p, const CoreOutboxHeader *h, const CorePlan *plan, const CoreSession *ss, char *wid);
 
 // The session: one storage value.
 bool core_session_save(const CorePersist *p, const CoreSession *ss);
@@ -272,7 +282,7 @@ void core_mark_finished(CoreSession *ss, const char *wid);
 bool core_is_ended(const CoreSession *ss, const CorePlan *plan, const char *wid);
 // A watch-started workout seen with the phone's set ids: skips and the selection made by position
 // move to those rows' ids (`w` is the phone's copy, in the same order as the watch's own).
-void core_adopt_keys(CoreSession *ss, const CoreWorkout *w);
+bool core_adopt_keys(CoreSession *ss, const CoreWorkout *w);  // true when a key moved
 
 // Plan bytes in two slots, a pointer written last; the own template in a third.
 bool core_plan_store(const CorePersist *p, const uint8_t *bytes, size_t len);
@@ -282,7 +292,8 @@ bool core_own_copy_active(const CorePersist *p, const char *wid);  // the plan i
 bool core_own_claim(const CorePersist *p, const char *wid);
 size_t core_own_load(const CorePersist *p, const char *wid, uint8_t *buf, size_t max);
 
-// The live workout: the plan's, with what the watch did and the phone has not shown yet.
+// The live workout: the plan's, with what the watch did and the phone has not shown yet. A plan of
+// another pairing than the outbox's is not used: only the watch's own workout can be live then.
 int core_overlay(CorePlan *plan, const CorePersist *p, const CoreOutboxHeader *h, const CoreSession *ss,
                  CoreOwnTemplate own_template, void *ctx);
 int core_apply_event(CorePlan *plan, int live, const CoreEvent *ev, const CoreSession *ss,

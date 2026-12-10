@@ -1,4 +1,5 @@
-// fake_persist.h: the watch's storage for the host tests, over an array. It counts writes and can
+// fake_persist.h: the watch's storage for the host tests, over an array. It counts writes (a removal
+// is one) and can
 // cut the power at the k-th write (that write and every later one fail, as if the watch died) or fail
 // one single write (a full flash, a busy bus: the next works again). Reads always work: after a cut
 // the test "relaunches" by reading back what got written.
@@ -44,8 +45,12 @@ static int fake_read(uint32_t key, void *buf, size_t len) {
   return (int)n;
 }
 
-static void fake_remove(uint32_t key) {
-  if (key < FAKE_KEYS && !(fake_cut_at && fake_writes >= fake_cut_at)) FAKE[key].used = false;
+static bool fake_remove(uint32_t key) {
+  fake_writes++;
+  if (fake_cut_at && fake_writes >= fake_cut_at) return false;
+  if (fake_fail_once && fake_writes == fake_fail_once) return false;
+  if (key < FAKE_KEYS) FAKE[key].used = false;
+  return true;
 }
 
 static const CorePersist FAKE_PERSIST = { fake_write, fake_read, fake_remove };

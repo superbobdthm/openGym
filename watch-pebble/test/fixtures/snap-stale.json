@@ -1,0 +1,407 @@
+{
+  "v": 1,
+  "unit": "kg",
+  "restSec": 90,
+  "ready": {
+    "today": {
+      "routineIds": [
+        "r-pt"
+      ],
+      "name": "Pebble test",
+      "entries": [
+        {
+          "id": "0025",
+          "name": "Barbell Bench Press",
+          "mode": "reps",
+          "restSec": 120,
+          "last": "40×10, 40×10",
+          "step": 1.25,
+          "sets": [
+            {
+              "w": 20,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": true
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            }
+          ],
+          "best": {
+            "w": 57.5,
+            "r": 6
+          }
+        },
+        {
+          "id": "0001",
+          "name": "3/4 Sit-Up",
+          "mode": "reps",
+          "restSec": null,
+          "last": null,
+          "bodyweight": true,
+          "step": 1.25,
+          "sets": [
+            {
+              "w": null,
+              "r": 15,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": null,
+              "r": 15,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            }
+          ]
+        }
+      ]
+    },
+    "others": [
+      {
+        "routineIds": [
+          "r-a"
+        ],
+        "name": "Pull day",
+        "entries": []
+      },
+      {
+        "routineIds": [
+          "r-b"
+        ],
+        "name": "Leg day",
+        "entries": [],
+        "folder": "Strength"
+      },
+      {
+        "routineIds": [
+          "r-c"
+        ],
+        "name": "Hips and back",
+        "entries": [],
+        "folder": "Mobility"
+      }
+    ]
+  },
+  "active": {
+    "id": "w1",
+    "name": "Push day",
+    "start": 1800000000000,
+    "unit": "kg",
+    "cur": 1,
+    "restSec": 90,
+    "rest": {
+      "endsAt": 1800000150000,
+      "total": 90
+    },
+    "restAt": 1800000060000,
+    "entries": [
+      {
+        "id": "0025",
+        "name": "Barbell Bench Press",
+        "mode": "reps",
+        "restSec": 120,
+        "last": "55×8, 57.5×6",
+        "step": 1.25,
+        "best": {
+          "w": 57.5,
+          "r": 6
+        },
+        "sets": [
+          {
+            "w": 60,
+            "r": 8,
+            "sec": null,
+            "done": true,
+            "warmup": false,
+            "sid": "s1",
+            "at": 1800000050000
+          },
+          {
+            "w": 60,
+            "r": 8,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "s2"
+          }
+        ]
+      },
+      {
+        "id": "0400",
+        "name": "Dumbbell Lunge",
+        "mode": "reps",
+        "restSec": 60,
+        "last": null,
+        "perSide": true,
+        "step": 1.25,
+        "sets": [
+          {
+            "w": 20,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "s3",
+            "at": 1800000055000,
+            "sides": {
+              "L": {
+                "w": 20,
+                "r": 10,
+                "done": true
+              },
+              "R": {
+                "w": null,
+                "r": null,
+                "done": false
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "0500",
+        "name": "Cable Row",
+        "mode": "reps",
+        "restSec": null,
+        "last": null,
+        "step": 2.5,
+        "unit": "lb",
+        "sets": [
+          {
+            "w": 135,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "s4"
+          }
+        ]
+      },
+      {
+        "id": "0001",
+        "name": "3/4 Sit-Up",
+        "mode": "reps",
+        "restSec": null,
+        "last": null,
+        "bodyweight": true,
+        "group": "g1",
+        "step": 1.25,
+        "sets": [
+          {
+            "w": null,
+            "r": 15,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "s5"
+          }
+        ]
+      },
+      {
+        "id": "0009",
+        "name": "Assisted Pull-Up",
+        "mode": "reps",
+        "restSec": null,
+        "last": null,
+        "assisted": true,
+        "group": "g1",
+        "step": 1.25,
+        "best": {
+          "w": 30,
+          "r": 8
+        },
+        "sets": [
+          {
+            "w": 25,
+            "r": 8,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "s6"
+          }
+        ]
+      },
+      {
+        "id": "0007",
+        "name": "Plank",
+        "mode": "time",
+        "restSec": 45,
+        "last": null,
+        "best": {
+          "sec": 45,
+          "w": null
+        },
+        "sets": [
+          {
+            "w": null,
+            "r": null,
+            "sec": 60,
+            "done": false,
+            "warmup": false,
+            "sid": "s7"
+          }
+        ]
+      },
+      {
+        "id": "0600",
+        "name": "Treadmill Run",
+        "mode": "cardio",
+        "restSec": null,
+        "last": null,
+        "sets": [
+          {
+            "w": null,
+            "r": null,
+            "sec": 600,
+            "done": false,
+            "warmup": false,
+            "sid": "s8"
+          }
+        ]
+      },
+      {
+        "id": "0025",
+        "name": "Barbell Bench Press",
+        "mode": "reps",
+        "restSec": 120,
+        "last": "55×8, 57.5×6",
+        "step": 1.25,
+        "best": {
+          "w": 57.5,
+          "r": 6
+        },
+        "sets": [
+          {
+            "w": 50,
+            "r": 12,
+            "sec": null,
+            "done": false,
+            "warmup": true,
+            "sid": "s9"
+          },
+          {
+            "w": 50,
+            "r": 12,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "s10"
+          }
+        ]
+      }
+    ],
+    "activeAt": 1800000055000
+  },
+  "settings": {
+    "health": false,
+    "restHaptics": true,
+    "crown": "reps",
+    "show": {
+      "hr": true,
+      "last": false,
+      "next": true
+    },
+    "lang": "en"
+  },
+  "streak": {
+    "weeks": 3,
+    "thisWeekDone": true
+  },
+  "now": 1800000100000,
+  "discarded": [
+    "w0"
+  ],
+  "acked": [
+    "pb-1",
+    "zz-7",
+    "pb-2",
+    "pb12-3",
+    "pb-3",
+    "pb-4"
+  ]
+}
