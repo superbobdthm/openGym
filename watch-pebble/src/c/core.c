@@ -341,3 +341,167 @@ bool core_hr_result(const CoreHr *h, int *avg, int *max) {
   *max = h->max;
   return true;
 }
+
+// --- The plan decoder (Task 4) ------------------------------------------------------------------
+//
+// Reads the bytes src/pkjs/plan.js makes; the layout is written out at the top of that file. Every
+// read is bounds-checked; one bad value fails the whole plan, which is then not used at all.
+//
+// PEBBLE: the decoder is run twice, once to check and once to fill, so a bad plan never leaves a
+// half-written CorePlan behind; checking needs no memory of its own (a NULL target is skipped).
+
+typedef struct {
+  const uint8_t *b;
+  size_t len, pos;
+  bool ok;
+} Rd;
+
+static const uint8_t *rd_take(Rd *r, size_t n) {
+  if (!r->ok || r->len - r->pos < n) { r->ok = false; return NULL; }
+  const uint8_t *p = r->b + r->pos;
+  r->pos += n;
+  return p;
+}
+static uint8_t rd_u8(Rd *r) { const uint8_t *p = rd_take(r, 1); return p ? p[0] : 0; }
+static uint16_t rd_u16(Rd *r) { const uint8_t *p = rd_take(r, 2); return p ? (uint16_t)(p[0] | p[1] << 8) : 0; }
+static uint32_t rd_u32(Rd *r) {
+  const uint8_t *p = rd_take(r, 4);
+  return p ? (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24 : 0;
+}
+static uint64_t rd_u64(Rd *r) { uint64_t lo = rd_u32(r); return lo | (uint64_t)rd_u32(r) << 32; }
+static int16_t rd_i16(Rd *r) { return (int16_t)rd_u16(r); }
+static int32_t rd_i32(Rd *r) { return (int32_t)rd_u32(r); }
+// A string into a buffer of `cap` bytes; one that would not fit with its terminator fails the plan.
+static void rd_str(Rd *r, char *dst, size_t cap) {
+  uint8_t n = rd_u8(r);
+  if (n >= cap) r->ok = false;
+  const uint8_t *p = rd_take(r, n);
+  if (dst && p) { memcpy(dst, p, n); dst[n] = 0; }
+}
+// A count up to `cap`.
+static uint8_t rd_count(Rd *r, int cap) {
+  uint8_t n = rd_u8(r);
+  if (n > cap) r->ok = false;
+  return r->ok ? n : 0;
+}
+// A value that must be one of 0..max.
+static uint8_t rd_enum(Rd *r, uint8_t max) {
+  uint8_t v = rd_u8(r);
+  if (v > max) r->ok = false;
+  return v;
+}
+
+#define PUT(dst, field, v) do { if (dst) (dst)->field = (v); else (void)(v); } while (0)
+
+static void rd_set(Rd *r, CoreSet *s) {
+  rd_str(r, s ? s->sid : NULL, CORE_SID_LEN);
+  PUT(s, at, rd_u64(r));
+  PUT(s, flags, rd_u8(r));
+  PUT(s, has, rd_u8(r));
+  PUT(s, w, rd_i32(r));
+  PUT(s, wl, rd_i32(r));
+  PUT(s, wr, rd_i32(r));
+  PUT(s, r, rd_i16(r));
+  PUT(s, rl, rd_i16(r));
+  PUT(s, rr, rd_i16(r));
+  PUT(s, sec, rd_i16(r));
+}
+
+static void rd_entry(Rd *r, CoreEntry *e) {
+  rd_str(r, e ? e->ex_id : NULL, CORE_EXID_LEN);
+  rd_str(r, e ? e->name : NULL, CORE_NAME_LEN);
+  rd_str(r, e ? e->last : NULL, CORE_LAST_LEN);
+  PUT(e, mode, rd_enum(r, MODE_CARDIO));
+  PUT(e, flags, rd_u8(r));
+  PUT(e, unit, rd_enum(r, UNIT_LB));
+  PUT(e, group, (int8_t)rd_enum(r, CORE_MAX_ENTRIES));
+  PUT(e, rest_s, rd_i16(r));
+  PUT(e, step, rd_i32(r));
+  PUT(e, best_w, rd_i32(r));
+  PUT(e, best_r, rd_i16(r));
+  PUT(e, best_sec, rd_i16(r));
+  uint8_t n = rd_count(r, CORE_MAX_SETS);
+  PUT(e, n_sets, n);
+  PUT(e, more_sets, rd_u8(r));
+  for (int i = 0; i < n && r->ok; i++) rd_set(r, e ? &e->sets[i] : NULL);
+}
+
+static void rd_workout(Rd *r, CoreWorkout *w) {
+  rd_str(r, w ? w->id : NULL, CORE_WID_LEN);
+  rd_str(r, w ? w->name : NULL, CORE_NAME_LEN);
+  rd_str(r, w ? w->rids : NULL, CORE_RIDS_LEN);
+  PUT(w, unit, rd_enum(r, UNIT_LB));
+  PUT(w, flags, rd_u8(r));
+  PUT(w, start, rd_u32(r));
+  PUT(w, rest_state, rd_enum(r, REST_PAUSED));
+  PUT(w, phone_rest_left_s, rd_u16(r));
+  PUT(w, phone_rest_total_s, rd_u16(r));
+  PUT(w, phone_rest_end_ms, rd_u64(r));
+  PUT(w, rest_at_ms, rd_u64(r));
+  uint8_t cur = rd_u8(r);
+  PUT(w, rest_s, rd_i16(r));
+  uint8_t n = rd_count(r, CORE_MAX_ENTRIES);
+  if (n ? cur >= n : cur != 0) r->ok = false;
+  PUT(w, cur, cur);
+  PUT(w, n_entries, n);
+  PUT(w, more_entries, rd_u8(r));
+  for (int i = 0; i < n && r->ok; i++) rd_entry(r, w ? &w->entries[i] : NULL);
+}
+
+static uint32_t fnv_bytes(const uint8_t *b, size_t n) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < n; i++) {
+    h ^= b[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+
+// One pass over the plan. `plan` gets everything, `tmpl` only the template; both NULL checks.
+static bool plan_pass(const uint8_t *buf, size_t len, CorePlan *plan, CoreWorkout *tmpl) {
+  if (!buf || len < 16 || buf[0] != 3) return false;
+  const uint8_t *end = buf + len - 4;
+  uint32_t sum = (uint32_t)end[0] | (uint32_t)end[1] << 8 | (uint32_t)end[2] << 16 | (uint32_t)end[3] << 24;
+  if (fnv_bytes(buf, len - 4) != sum) return false;
+  if (plan) memset(plan, 0, sizeof *plan);
+  if (tmpl) memset(tmpl, 0, sizeof *tmpl);
+  Rd rd = { buf, len - 4, 0, true };
+  Rd *r = &rd;
+  rd_u8(r);  // the version, checked above
+  uint8_t flags = rd_u8(r);
+  PUT(plan, flags, flags);
+  PUT(plan, pair, rd_u32(r));
+  PUT(plan, settings, rd_u8(r));
+  PUT(plan, streak_weeks, rd_u8(r));
+  if (flags & PLAN_HAS_WORKOUT) rd_workout(r, plan ? &plan->workout : NULL);
+  if (flags & PLAN_HAS_TEMPLATE) rd_workout(r, plan ? &plan->template_ : tmpl);
+  uint8_t n = rd_count(r, CORE_MAX_ROUTINES);
+  PUT(plan, n_others, n);
+  PUT(plan, more_others, rd_u8(r));
+  for (int i = 0; i < n && r->ok; i++) {
+    CoreRoutine *o = plan ? &plan->others[i] : NULL;
+    rd_str(r, o ? o->name : NULL, CORE_NAME_LEN);
+    rd_str(r, o ? o->folder : NULL, CORE_NAME_LEN);
+    rd_str(r, o ? o->rids : NULL, CORE_RIDS_LEN);
+    PUT(o, flags, rd_u8(r));
+  }
+  n = rd_count(r, CORE_MAX_ACKED);
+  PUT(plan, n_acked, n);
+  for (int i = 0; i < n && r->ok; i++) rd_str(r, plan ? plan->acked[i] : NULL, CORE_ID_LEN);
+  n = rd_count(r, CORE_MAX_DISCARDED);
+  PUT(plan, n_discarded, n);
+  for (int i = 0; i < n && r->ok; i++) rd_str(r, plan ? plan->discarded[i] : NULL, CORE_WID_LEN);
+  if (tmpl && !(flags & PLAN_HAS_TEMPLATE)) return false;
+  return r->ok && r->pos == r->len;
+}
+
+bool core_plan_decode(const uint8_t *buf, size_t len, CorePlan *out) {
+  if (!plan_pass(buf, len, NULL, NULL)) return false;
+  return out ? plan_pass(buf, len, out, NULL) : true;
+}
+
+bool core_plan_decode_template(const uint8_t *buf, size_t len, CoreWorkout *out) {
+  // checked whole first (buf[1] is the flags then), so `out` is only written when it will hold
+  if (!plan_pass(buf, len, NULL, NULL) || !(buf[1] & PLAN_HAS_TEMPLATE)) return false;
+  return plan_pass(buf, len, NULL, out);
+}

@@ -1,0 +1,346 @@
+{
+  "v": 1,
+  "unit": "kg",
+  "restSec": 90,
+  "ready": {
+    "today": {
+      "routineIds": [
+        "r-pt"
+      ],
+      "name": "Pebble test",
+      "entries": [
+        {
+          "id": "0025",
+          "name": "Barbell Bench Press",
+          "mode": "reps",
+          "restSec": 120,
+          "last": "40×10, 40×10",
+          "step": 1.25,
+          "sets": [
+            {
+              "w": 20,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": true
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            }
+          ],
+          "best": {
+            "w": 57.5,
+            "r": 6
+          }
+        },
+        {
+          "id": "0001",
+          "name": "3/4 Sit-Up",
+          "mode": "reps",
+          "restSec": null,
+          "last": null,
+          "bodyweight": true,
+          "step": 1.25,
+          "sets": [
+            {
+              "w": null,
+              "r": 15,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": null,
+              "r": 15,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            }
+          ]
+        }
+      ]
+    },
+    "others": [
+      {
+        "routineIds": [
+          "r-a"
+        ],
+        "name": "Pull day",
+        "entries": []
+      },
+      {
+        "routineIds": [
+          "r-b"
+        ],
+        "name": "Leg day",
+        "entries": [],
+        "folder": "Strength"
+      },
+      {
+        "routineIds": [
+          "r-c"
+        ],
+        "name": "Hips and back",
+        "entries": [],
+        "folder": "Mobility"
+      }
+    ]
+  },
+  "active": {
+    "id": "watch-pb-1",
+    "name": "Pebble test",
+    "start": 1800007200000,
+    "unit": "kg",
+    "cur": 0,
+    "restSec": 90,
+    "rest": null,
+    "entries": [
+      {
+        "id": "0025",
+        "name": "Barbell Bench Press",
+        "mode": "reps",
+        "restSec": 120,
+        "last": "40×10, 40×10",
+        "step": 1.25,
+        "sets": [
+          {
+            "w": 20,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": true,
+            "sid": "p0-0"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-1"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-2"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-3"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-4"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-5"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-6"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-7"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-8"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-9"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-10"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-11"
+          },
+          {
+            "w": 40,
+            "r": 10,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p0-12"
+          }
+        ],
+        "best": {
+          "w": 57.5,
+          "r": 6
+        }
+      },
+      {
+        "id": "0001",
+        "name": "3/4 Sit-Up",
+        "mode": "reps",
+        "restSec": null,
+        "last": null,
+        "bodyweight": true,
+        "step": 1.25,
+        "sets": [
+          {
+            "w": null,
+            "r": 15,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p1-0"
+          },
+          {
+            "w": null,
+            "r": 15,
+            "sec": null,
+            "done": false,
+            "warmup": false,
+            "sid": "p1-1"
+          }
+        ]
+      }
+    ]
+  },
+  "settings": {
+    "health": false,
+    "restHaptics": true,
+    "crown": "reps",
+    "show": {
+      "hr": true,
+      "last": false,
+      "next": true
+    },
+    "lang": "en"
+  },
+  "streak": {
+    "weeks": 3,
+    "thisWeekDone": true
+  },
+  "now": 1800000100000,
+  "discarded": [],
+  "acked": [
+    "pb-1"
+  ]
+}

@@ -531,6 +531,167 @@ TEST(summary_huge_volume_no_overflow) {
   CHECK(core_summary(&W, 0, &S).volume == 1268592767555LL);
 }
 
+// --- Task 4: the plan decoder, on the golden bytes plan.js made (test/fixtures/plan-*.bin) ------
+
+static uint8_t BUF[CORE_PLAN_MAX + 16];
+static CorePlan P;
+
+static size_t load(const char *name) {
+  char path[128];
+  snprintf(path, sizeof path, "test/fixtures/%s", name);
+  FILE *f = fopen(path, "rb");
+  if (!f) { failures++; printf("  FAIL missing %s\n", path); return 0; }
+  size_t n = fread(BUF, 1, sizeof BUF, f);
+  fclose(f);
+  return n;
+}
+
+// The checksum again after a test changed a byte, so only the change itself is judged.
+static void reseal(size_t len) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i + 4 < len; i++) { h ^= BUF[i]; h *= 16777619u; }
+  BUF[len - 4] = (uint8_t)h; BUF[len - 3] = (uint8_t)(h >> 8); BUF[len - 2] = (uint8_t)(h >> 16); BUF[len - 1] = (uint8_t)(h >> 24);
+}
+
+#define SET_IS(st, sid_, at_, flags_, has_, w_, r_, sec_) do { \
+  CHECK(strcmp((st).sid, sid_) == 0); CHECK((st).at == (at_)); CHECK((st).flags == (flags_)); \
+  CHECK((st).has == (has_)); CHECK((st).w == (w_)); CHECK((st).r == (r_)); CHECK((st).sec == (sec_)); } while (0)
+#define ENTRY_IS(en, ex_, name_, mode_, flags_, unit_, group_, rest_, step_, n_) do { \
+  CHECK(strcmp((en).ex_id, ex_) == 0); CHECK(strcmp((en).name, name_) == 0); CHECK((en).mode == (mode_)); \
+  CHECK((en).flags == (flags_)); CHECK((en).unit == (unit_)); CHECK((en).group == (group_)); \
+  CHECK((en).rest_s == (rest_)); CHECK((en).step == (step_)); CHECK((en).n_sets == (n_)); } while (0)
+
+TEST(plan_decode_active) {
+  size_t n = load("plan-active.bin");
+  CHECK(core_plan_decode(BUF, n, NULL));  // a dry run
+  CHECK(core_plan_decode(BUF, n, &P));
+  CHECK(P.flags == (PLAN_HAS_WORKOUT | PLAN_HAS_TEMPLATE | PLAN_HAS_READY));
+  CHECK(P.pair == 7);
+  CHECK(P.settings == (OPT_REST_HAPTICS | OPT_SHOW_HR | OPT_SHOW_NEXT | OPT_STREAK));  // "last" off
+  CHECK(P.streak_weeks == 3);
+  CoreWorkout *w = &P.workout;
+  CHECK(strcmp(w->id, "w1") == 0);
+  CHECK(strcmp(w->name, "Push day") == 0);
+  CHECK(w->rids[0] == 0);
+  CHECK(w->unit == UNIT_KG && w->flags == 0);
+  CHECK(w->start == 1800000000u);
+  CHECK(w->rest_state == REST_RUNNING);
+  CHECK(w->phone_rest_end_ms == 1800000150000ull);
+  CHECK(w->phone_rest_total_s == 90 && w->phone_rest_left_s == 0);
+  CHECK(w->rest_at_ms == 1800000060000ull);
+  CHECK(w->cur == 1 && w->rest_s == 90);
+  CHECK(w->n_entries == 8 && w->more_entries == 0);
+  CoreEntry *e = w->entries;
+  ENTRY_IS(e[0], "0025", "Barbell Bench Press", MODE_REPS, EX_HAS_BEST, UNIT_KG, 0, 120, 125, 2);
+  CHECK(strcmp(e[0].last, "55\xc3\x97" "8, 57.5\xc3\x97" "6") == 0);
+  CHECK(e[0].best_w == 5750 && e[0].best_r == 6 && e[0].best_sec == 0);
+  SET_IS(e[0].sets[0], "s1", 1800000050000ull, SET_DONE, HAS_W | HAS_R, 6000, 8, 0);
+  SET_IS(e[0].sets[1], "s2", 0, 0, HAS_W | HAS_R, 6000, 8, 0);
+  ENTRY_IS(e[1], "0400", "Dumbbell Lunge", MODE_REPS, EX_PER_SIDE, UNIT_KG, 0, 60, 125, 1);
+  SET_IS(e[1].sets[0], "s3", 1800000055000ull, SET_SIDES | SET_L_DONE, HAS_W | HAS_R, 2000, 10, 0);
+  CHECK(e[1].sets[0].wl == 2000 && e[1].sets[0].rl == 10);
+  CHECK(e[1].sets[0].wr == 2000 && e[1].sets[0].rr == 10);  // the right side without numbers: the row's
+  ENTRY_IS(e[2], "0500", "Cable Row", MODE_REPS, 0, UNIT_LB, 0, 0, 250, 1);
+  SET_IS(e[2].sets[0], "s4", 0, 0, HAS_W | HAS_R, 13500, 10, 0);
+  ENTRY_IS(e[3], "0001", "3/4 Sit-Up", MODE_REPS, EX_BODYWEIGHT, UNIT_KG, 1, 0, 125, 1);
+  SET_IS(e[3].sets[0], "s5", 0, 0, HAS_R, 0, 15, 0);  // the null weight: no HAS_W
+  ENTRY_IS(e[4], "0009", "Assisted Pull-Up", MODE_REPS, EX_ASSISTED | EX_HAS_BEST, UNIT_KG, 1, 0, 125, 1);
+  CHECK(e[4].best_w == 3000 && e[4].best_r == 8);
+  SET_IS(e[4].sets[0], "s6", 0, 0, HAS_W | HAS_R, 2500, 8, 0);
+  ENTRY_IS(e[5], "0007", "Plank", MODE_TIME, EX_HAS_BEST, UNIT_KG, 0, 45, 0, 1);
+  CHECK(e[5].best_sec == 45 && e[5].best_w == 0);
+  SET_IS(e[5].sets[0], "s7", 0, 0, HAS_SEC, 0, 0, 60);
+  ENTRY_IS(e[6], "0600", "Treadmill Run", MODE_CARDIO, 0, UNIT_KG, 0, 0, 0, 1);
+  SET_IS(e[6].sets[0], "s8", 0, 0, HAS_SEC, 0, 0, 600);
+  ENTRY_IS(e[7], "0025", "Barbell Bench Press", MODE_REPS, EX_HAS_BEST, UNIT_KG, 0, 120, 125, 2);
+  SET_IS(e[7].sets[0], "s9", 0, SET_WARMUP, HAS_W | HAS_R, 5000, 12, 0);
+  SET_IS(e[7].sets[1], "s10", 0, 0, HAS_W | HAS_R, 5000, 12, 0);
+  CHECK(strcmp(P.template_.name, "Pebble test") == 0);
+  CHECK(strcmp(P.template_.rids, "r-pt") == 0);
+  CHECK(P.template_.id[0] == 0 && P.template_.n_entries == 2);
+  CHECK(P.n_acked == 2);
+  CHECK(strcmp(P.acked[0], "pb-1") == 0 && strcmp(P.acked[1], "pb-2") == 0);
+  CHECK(P.n_discarded == 1 && strcmp(P.discarded[0], "w0") == 0);
+  CHECK(P.n_others == 3);
+}
+
+TEST(plan_decode_asleep) {
+  size_t n = load("plan-asleep.bin");
+  CHECK(core_plan_decode(BUF, n, &P));
+  CHECK(P.flags == (PLAN_HAS_TEMPLATE | PLAN_HAS_READY));
+  CHECK(P.workout.n_entries == 0 && P.workout.id[0] == 0);
+  CoreWorkout *t = &P.template_;
+  CHECK(strcmp(t->name, "Pebble test") == 0 && strcmp(t->rids, "r-pt") == 0);
+  CHECK(t->flags == 0 && t->rest_s == 90 && t->rest_state == REST_NONE);
+  CHECK(t->n_entries == 2 && t->more_entries == 0);
+  ENTRY_IS(t->entries[0], "0025", "Barbell Bench Press", MODE_REPS, EX_HAS_BEST, UNIT_KG, 0, 120, 125, 12);
+  CHECK(t->entries[0].more_sets == 1);  // 13 in the routine
+  SET_IS(t->entries[0].sets[0], "", 0, SET_WARMUP, HAS_W | HAS_R, 2000, 10, 0);
+  SET_IS(t->entries[0].sets[11], "", 0, 0, HAS_W | HAS_R, 4000, 10, 0);
+  ENTRY_IS(t->entries[1], "0001", "3/4 Sit-Up", MODE_REPS, EX_BODYWEIGHT, UNIT_KG, 0, 0, 125, 2);
+  CHECK(P.n_others == 3 && P.more_others == 0);
+  CHECK(strcmp(P.others[0].name, "Pull day") == 0 && P.others[0].folder[0] == 0 && strcmp(P.others[0].rids, "r-a") == 0);
+  CHECK(strcmp(P.others[1].name, "Leg day") == 0 && strcmp(P.others[1].folder, "Strength") == 0 && strcmp(P.others[1].rids, "r-b") == 0);
+  CHECK(strcmp(P.others[2].name, "Hips and back") == 0 && strcmp(P.others[2].folder, "Mobility") == 0);
+  CHECK(P.others[2].flags == 0);
+  CHECK(P.n_acked == 0 && P.n_discarded == 0);
+}
+
+TEST(plan_decode_paused) {
+  size_t n = load("plan-paused.bin");
+  CHECK(core_plan_decode(BUF, n, &P));
+  CHECK(P.workout.rest_state == REST_PAUSED);
+  CHECK(P.workout.phone_rest_left_s == 40);
+  CHECK(P.workout.phone_rest_end_ms == 0 && P.workout.phone_rest_total_s == 0);
+  CHECK(P.workout.rest_at_ms == 1800000060000ull);
+  n = load("plan-null.bin");
+  CHECK(n == 16);
+  CHECK(core_plan_decode(BUF, n, &P));
+  CHECK(P.flags == PLAN_NO_SNAPSHOT && P.pair == 7);
+}
+
+TEST(plan_decode_rejects) {
+  size_t n = load("plan-active.bin");
+  memset(&P, 0x55, sizeof P);
+  CHECK(!core_plan_decode(BUF, 3, &P));         // short
+  CHECK(!core_plan_decode(BUF, 3, NULL));
+  CHECK(!core_plan_decode(BUF, n - 1, &P));     // cut
+  CHECK(!core_plan_decode(BUF, n - 1, NULL));
+  BUF[0] = 2; reseal(n);                        // version 2
+  CHECK(!core_plan_decode(BUF, n, &P));
+  CHECK(!core_plan_decode(BUF, n, NULL));
+  n = load("plan-active.bin");
+  BUF[200] ^= 0x10;                             // one byte flipped
+  CHECK(!core_plan_decode(BUF, n, &P));
+  CHECK(!core_plan_decode(BUF, n, NULL));
+  n = load("plan-active.bin");
+  CHECK(BUF[51] == 8);                          // the workout's n_entries
+  BUF[51] = 25; reseal(n);
+  CHECK(!core_plan_decode(BUF, n, &P));
+  CHECK(!core_plan_decode(BUF, n, NULL));
+  n = load("plan-active.bin");
+  BUF[n] = 0; reseal(n + 1);                    // a byte too many
+  CHECK(!core_plan_decode(BUF, n + 1, &P));
+  uint8_t *raw = (uint8_t *)&P;                 // a failed decode leaves the plan as it was
+  CHECK(raw[0] == 0x55 && raw[sizeof P / 2] == 0x55 && raw[sizeof P - 1] == 0x55);
+}
+
+TEST(decode_template_only) {
+  size_t n = load("plan-active.bin");
+  static CoreWorkout T;
+  memset(&T, 0x55, sizeof T);
+  CHECK(core_plan_decode_template(BUF, n, &T));
+  CHECK(strcmp(T.name, "Pebble test") == 0 && strcmp(T.rids, "r-pt") == 0);
+  CHECK(T.n_entries == 2 && T.entries[0].n_sets == 12);
+  n = load("plan-null.bin");
+  memset(&T, 0x55, sizeof T);
+  CHECK(!core_plan_decode_template(BUF, n, &T));  // no template in it
+  CHECK(((uint8_t *)&T)[0] == 0x55);
+  n = load("plan-active.bin");
+  BUF[300] ^= 1;
+  CHECK(!core_plan_decode_template(BUF, n, &T));
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);  // a crash still shows the results before it
   RUN(set_index_first_open);
@@ -566,6 +727,11 @@ int main(void) {
   RUN(beats_best_cases);
   RUN(hr_drops_outliers_and_rounds);
   RUN(summary_huge_volume_no_overflow);
+  RUN(plan_decode_active);
+  RUN(plan_decode_asleep);
+  RUN(plan_decode_paused);
+  RUN(plan_decode_rejects);
+  RUN(decode_template_only);
   printf("%d failed\n", failures);
   return failures;
 }

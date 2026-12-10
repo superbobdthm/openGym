@@ -32,6 +32,10 @@ def build(ctx):
     cached_env = ctx.env
     for platform in ctx.env.TARGET_PLATFORMS:
         ctx.env = ctx.all_envs[platform]
+        # OG_DEMO=1 pebble build: the app starts with the demo plan (src/c/demo_plan.h, made by
+        # node scripts/fixtures.mjs), to try the screens without a phone.
+        if os.environ.get('OG_DEMO') == '1':
+            ctx.env.append_value('DEFINES', 'OG_DEMO')
         ctx.set_group(ctx.env.PLATFORM_NAME)
         app_elf = '{}/pebble-app.elf'.format(ctx.env.BUILD_DIR)
         ctx.pbl_build(source=ctx.path.ant_glob('src/c/**/*.c'), target=app_elf, bin_type='app')

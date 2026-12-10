@@ -209,3 +209,15 @@ bool core_beats_best(const CoreEntry *e, int si);
 CoreSummary core_summary(const CoreWorkout *w, uint32_t end, const CoreSession *ss);
 void core_hr_add(CoreHr *h, int bpm);  // readings of 30 or less and 240 or more are dropped
 bool core_hr_result(const CoreHr *h, int *avg, int *max);  // false with no readings
+
+// --- The plan (Task 4) ---------------------------------------------------------------------------
+
+enum { OPT_REST_HAPTICS = 1, OPT_SHOW_HR = 2, OPT_SHOW_LAST = 4, OPT_SHOW_NEXT = 8, OPT_STREAK = 16 };
+enum { RT_PHONE_ONLY = 1 };  // a routine the watch cannot start (its ids do not fit)
+
+// The plan from plan.js's bytes (layout: the top of src/pkjs/plan.js). False on short input, a wrong
+// version, a bad checksum, counts over the caps or a value out of range; then `out` is left as it
+// was. `out == NULL` checks only (a dry run).
+bool core_plan_decode(const uint8_t *buf, size_t len, CorePlan *out);
+// Only the template (a routine picked on the watch); false when the plan has none.
+bool core_plan_decode_template(const uint8_t *buf, size_t len, CoreWorkout *out);
