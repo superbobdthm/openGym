@@ -1,6 +1,6 @@
 # Pebble watch app: design
 
-Status: design approved by the owner 2026-12-10, not built. Proposal upstream: https://github.com/DuarteSantos8/openGym/discussions/1946.
+Status: design approved by the owner 2026-12-10, revised through three Codex plan reviews (the owner approved building, option A); not built. Proposal upstream: https://github.com/DuarteSantos8/openGym/discussions/1946.
 Spike that fed it (throwaway, outside the repo): `~/src/pebble-spike` (README there has the evidence).
 
 ## Why
@@ -17,7 +17,9 @@ wanted to build a Pebble app, so it is built in small steps that can be followed
 - Works when the phone's openGym app is asleep: what the watch logs waits on the server and is
   applied when openGym next opens (the Zepp relay's behaviour, docs/ZEPP_OS.md).
 - Never loses a logged set: Bluetooth dropping, the watch app being closed, or the server being down
-  only delays it.
+  only delays it. The watch keeps each set until the server has accepted it, and shows it done
+  until the phone has it; from then on the server mailbox's and the phone's own rules apply
+  (Accepted limitations).
 - Heart rate per set from the watch's sensor, as the other watches send it.
 - Easy to learn from: `PEBBLE:` comments at the Pebble-specific ideas, and a user and developer
   guide `docs/PEBBLE.md` at the end.
@@ -29,9 +31,9 @@ wanted to build a Pebble app, so it is built in small steps that can be followed
 - Not ported (as on Zepp): the weigh-in before a start, the effort (RIR/RPE) editor, the
   forgotten-workout question, the daily check-in, the set menu (add/remove set), workout notes,
   Metrics pages beyond time / sets / heart rate, watch-face widget or app glance.
-- Not protocol 2 of docs/WATCH_SYNC.md (one shared rest with stamps, clock offset `off`, set ids
-  `sid`, `rest` events). v1 follows the Zepp app's rules: a rest started on the phone runs on the
-  watch too; +15 / −15 / Skip on the watch stay on the watch.
+- Not protocol 2 of docs/WATCH_SYNC.md (one shared rest, clock offset `off`, `rest` events). v1
+  follows the Zepp app's rules: a rest started on the phone runs on the watch too; +15 / −15 / Skip
+  on the watch stay on the watch. Set ids (`sid`) are used where the phone sends them.
 - Quick start (an empty workout) is out: the watch cannot pick exercises well. Start needs a routine.
 - English only in v1 (see Decisions).
 - Older Pebbles (aplite, basalt, chalk, diorite) and Pebble Round 2 / Pebble 2 Duo are not targeted
@@ -63,7 +65,8 @@ wanted to build a Pebble app, so it is built in small steps that can be followed
     Settings → Watches → Zepp OS watch → Pair a watch: 12 characters, 10 minutes.
   - `POST /api/watch/box` with `Authorization: Bearer <token>`, body `{ events: [...] }` (≤ 50
     per request, ≤ 4 KB each, types `start setDone setHr finish discard watchStatus weighIn`) →
-    `{ accepted: [ids], json: <snapshot JSON text or null>, at }`. 401 means unpaired.
+    `{ accepted: [ids], json: <snapshot JSON text or null>, at }`. 401 means unpaired. `accepted`
+    is the batch's ids in order up to the first event the full queue cannot take.
   - The snapshot is the page's (`lib/watch-sync.js buildSnapshot`), up to 48 KB.
 - Pebble apps close when the user leaves them (Back on the first window, or another app). There is
   no background app; a background worker exists but cannot use AppMessage. A rest must still buzz
@@ -83,8 +86,8 @@ Within A, where the session logic lives:
 
 | | Split | Trade-off | |
 | --- | --- | --- | --- |
-| A1. Everything on the watch | C holds the full session and merges snapshots (a C port of `watch-zepp/lib/session.js`) | Most C, a third copy of the merge rules to keep in step | |
-| **A2. Engine in JS, cache + UI on the watch** | JS runs the Zepp session engine on its own state; the watch keeps a compact copy of the workout, applies its own ticks to it, runs the screens and the outbox | The tested JS rules are reused; the watch's C is small and testable; offline the watch still works from its copy | **Chosen** (Claude's call) |
+| **A1. The watch keeps the session, JS forwards** | the watch holds the phone's workout, its own events and what it still waits for; JS keeps no state: it forwards events and turns the phone's snapshot into the watch's compact plan | One place decides what is done; the Zepp app works the same way (its watch keeps the pending ticks); the waiting rules are C, tested on the host | **Chosen** (the owner, 2026-12-10, after Codex round 2) |
+| A2. Engine in JS, cache on the watch | JS runs a port of the Zepp engine on its own state; the watch keeps a copy | Two copies that must agree; most of Codex's round-2 findings were ways they disagree (JS storage cleared, a tick on a moved row, a plan without a tick the watch still had) | Dropped (was the first choice) |
 | A3. Thin watch | the watch only draws what JS sends and sends button presses | Breaks when Bluetooth drops, laggy | Rejected: the watch must replace the phone |
 
 ## Design
@@ -94,47 +97,88 @@ Within A, where the session logic lives:
 ```
 watch-pebble/
   package.json            Pebble project (targetPlatforms ["emery"]), messageKeys, npm scripts for tests
-  wscript                 the SDK's build script, unchanged from `pebble new-project`
+  wscript                 the SDK's build script, plus an OG_DEMO switch
   src/c/
-    main.c                app lifecycle, launch reasons (normal, wakeup), wiring
-    core.c / core.h       pure logic, no pebble.h: the plan, ticks, next set, step, summary, outbox
-    store.c / store.h     persist the plan, the outbox and the session (chunked over keys)
-    link.c / link.h       AppMessage: send the outbox, receive the plan in parts, sync timer
-    hr.c / hr.h           heart-rate sampling during a workout
-    ui_*.c                one file per screen (start, set, rest, finish, summary, pair-me)
+    core.c / core.h       pure logic, no pebble.h: navigation, ticks, summary, plan decode, the
+                          outbox, the waiting overlay, the exchange, rest rules (host-tested)
+    store.c, link.c       thin adapters: persist_* and AppMessage
+    app.c, main.c         the app state, commits, lifecycle, launch reasons (normal, wakeup)
+    hr.c                  heart-rate sampling during a workout
+    ui_*.c                one file per screen
   src/pkjs/
-    index.js              PebbleKit JS entry: events from the watch, sync with the server, config page
-    engine.js             the session engine: watch-zepp/lib/session.js (see Decisions)
-    plan.js               snapshot state → compact plan for the watch, and back (pure, tested)
-    relay.js              redeem and box over XMLHttpRequest (cleanServer, bodyOf as in watch-zepp)
-    config.js             the settings page as a data: URI (server address, code, status, unpair)
-  test/
-    *.test.js             node --test: plan.js, relay.js, the event replay, against shared fixtures
-    core_test.c           host C tests of core.c (plain cc, no SDK)
+    index.js              PebbleKit JS entry: messages, settings page
+    events.js             compact watch events → JSON events (pure)
+    plan.js               snapshot JSON → compact plan bytes (pure)
+    sync.js               one exchange: collect, POST, answer (tested with fakes)
+    relay.js, xhr.js      redeem and box over XMLHttpRequest (cleanServer, bodyOf as in watch-zepp)
+    config.js             the settings page as a data: URI
+  test/                   node --test files, host C tests (core_test.c, sim_test.c), fixtures
 ```
+
+### What the watch keeps
+
+- **The plan**: the phone's last snapshot in compact form (below), as JS made it.
+- **The outbox**: every event the watch made, in order. Each is *unsent* until the server accepts
+  it, then *accepted* until the phone shows it: its id is in the snapshot's `acked` list (the
+  page's applied ids, `lib/watch-sync.js ackedIds`), or its row is done there with a stamp at or
+  after its time (the page's own newer-edit rule, `Workout.jsx` setDone), or its workout is neither
+  the phone's nor the watch's own running one. That confirmation is written into the event, so it
+  holds after the id leaves the 80-id `acked` list; confirmed events are reclaimed from the front.
+  Unsent events never go except by the owner's choice (Pairing), and the Start of the watch's own
+  running workout stays until the phone has adopted it.
+- **The live workout** = the plan's workout with every outbox event re-applied in order (the
+  overlay), the Zepp rules: a set shows the watch's values until the phone shows it done at that
+  time or later (a newer phone edit wins) or has applied it (an untick on the phone sticks). A row
+  is found by its `sid` and side, else by entry and set index when the exercise id matches. A
+  workout started on the watch is kept while its start is unconfirmed, built from the template it
+  started from (saved at Start, tied to that Start), even when the plan has no workout or another
+  one. It is *adopted* once a plan shows it or its start is confirmed: from then on the phone's
+  copy is the base, and the watch's skips and selected set move to the phone's set ids. Finish and
+  Discard end only their own workout; the watch keeps the ids of the last five workouts it ended,
+  and the snapshot's `discarded` list, and never shows those as running again.
+- The live workout is rebuilt from a freshly decoded plan at install and launch; a new event made
+  on the watch is applied to it directly.
+
+This is the Zepp app's model (`watch-zepp/lib/session.js applySnapshot`) in C, plus the `acked`
+list it does not use.
 
 ### The sync (one exchange)
 
-The watch asks for a sync every 15 s while the app is open and at once after a tick, start,
-finish or discard (Zepp's cadence).
+One exchange at a time. The watch starts one every 15 s while the app is open and at once after a
+tick, start, finish or discard; a request while one runs sets an "again after" flag.
 
-1. Watch → JS: the outbox (compact events, below), in one or more AppMessages.
-2. JS: turns each compact event into the JSON event the page expects (`setDone`, `setHr`, `start`,
-   `finish`, `discard`), gives it to the engine (its own state, kept in `localStorage`), and adds it
-   to the JS outbox (also `localStorage`). This is the step that makes JS's state include everything
-   the watch did, even while offline.
-3. JS → server: `POST /api/watch/box` with the JS outbox (≤ 50). The answer's `accepted` ids leave
-   the JS outbox; its `json` snapshot goes through the engine's `applySnapshot` (the pending rules:
-   a tick wins until the snapshot shows it done at its time or later; a workout finished here never
-   comes back; one started here is kept until the phone reports it).
-4. JS → watch: the compact plan built from the engine's state (`plan.js`), plus the ids of the
-   watch's events JS now holds. The watch drops those from its outbox (JS has them stored; the
-   watch's copy is no longer the last copy) and replaces its workout with the plan.
-5. If anything fails (no phone, no server, 401), the watch keeps its outbox and its own copy and
-   carries on. 401: JS forgets the token and the watch shows "Pair me first".
+1. The watch takes the next exchange number `BATCH` and saves it before sending anything. It sends
+   up to 20 unsent events, oldest first, read from storage one at a time, each tagged with `BATCH`,
+   then `SYNC` with the number, the count, its event-id prefix, and the pairing number its unsent
+   events belong to. It records which events it sent.
+2. JS collects events by `BATCH` (a repeated frame of the same id counts once, an older batch's
+   collector is dropped). On `SYNC` with a matching count it builds each JSON event straight from
+   the compact one (they are self-describing: workout id, exercise id, row, `sid`, side,
+   `routineIds`), and posts them all: `POST /api/watch/box`, but only when the batch's pairing is
+   its own; otherwise it answers with `LINK` and its pairing number alone, so nothing reaches
+   another account before the watch has asked (Pairing). A wrong count ends the exchange with
+   `LINK` 2.
+3. JS → watch, in this order: `LINK` (status and pairing number), the plan's parts (`BATCH`, `PART`,
+   `PARTS`, `PLAN`), then `ACK` with the batch number and `accepted`. A `json: null` answer (nothing
+   published yet) gives a plan flagged "no snapshot": the watch keeps its plan, and the exchange
+   still completes and settles. A plan carries its pairing number; the watch installs none of
+   another pairing.
+4. The watch ignores anything tagged with another exchange (it does not reset the one under way).
+   It installs a plan when all parts of its exchange arrived in order and the checksum holds: saves
+   it, then decodes it and rebuilds the live workout. Then it settles `ACK`: the accepted ids must
+   be the start of what it sent, in order; that many become *accepted*, once, and only while the
+   exchange, its pairing and its first event are still the current ones. An empty list settles
+   nothing. Events logged during the exchange are never part of it.
+5. Failure (no phone, no server, 401, 30 s without an answer): no plan, no `ACK`, `LINK` 2 or 0. 401:
+   JS forgets the token and the watch shows "Pair me first".
+6. Start another routine: `PICK` with the routine's ids as the watch shows them, its prefix and
+   pairing, is an exchange of its own. JS posts no events, takes the fresh snapshot and answers
+   with a plan whose template is that routine, or `PICKED` 0 when the phone no longer has it
+   ("That routine changed on your phone"). The watch takes only the template from it and keeps it
+   in the own-template slot until Start. The watch waits the exchange's 30 s, Back cancels.
 
-So the watch needs no merge rules: while offline it applies its own ticks to its copy; on a
-successful sync JS has its ticks and the plan already includes them.
+JS keeps only the server, the token and the pairing number; losing them costs a re-pair, nothing
+else.
 
 ### Watch → JS: compact events
 
@@ -142,38 +186,45 @@ One AppMessage per event, keys from `messageKeys`. Fields (integers unless noted
 
 | Key | Meaning |
 | --- | --- |
-| `T` | type: 1 start, 2 setDone, 3 finish, 4 discard, 5 setHr |
+| `T` | type: 1 start, 2 setDone, 3 finish, 4 discard |
 | `ID` | event id (string, made on the watch, unique per watch) |
 | `WID` | workout id (string; `watch-<id>` for one started here) |
-| `AT` | time, ms since 1970 (two int32 halves or seconds × 1000; builder's call) |
-| `EI`, `SI`, `SIDE` | entry index, set index, side (0 none, 1 L, 2 R) |
-| `W`, `R`, `SEC` | weight in hundredths, reps, seconds (absent when not set) |
+| `AT`, `MS` | time: seconds since 1970 and the milliseconds within it (JSON `at` = `AT * 1000 + MS`) |
+| `EX`, `EI`, `SI`, `SID`, `SIDE` | exercise id, entry index, set index, set id (when the plan had one), side (0 none, 1 L, 2 R) |
+| `W`, `R`, `SEC` | weight in hundredths of **the exercise's own unit**, reps, seconds; sent when the set screen showed that box (zero is a value); a hold shows and sends only its seconds |
 | `HRA`, `HRM` | heart rate average and max for the set |
-| `RT` | for start: index of the routine in the last plan's list (JS knows its `routineIds`) |
+| `RIDS` | start: the routine's `routineIds`, joined by `,` |
 
-`exId` is not sent: JS looks it up from the entry index in its state. Ids in the JSON event are the
-watch's own (`ID`), so a resend is applied once (the page's applied-ids list).
+The page applies a `setDone` by its `sid` when it has one (`rowBySid` in `lib/watch-sync.js`), else
+by position. Sets of a workout started on the watch have no `sid` until the phone first publishes
+it (Accepted limitations).
 
 ### JS → watch: the compact plan
 
-What the screens need, nothing more, sized for the 8 KB message (split into parts with a part
-number and count when larger; a 30-set workout is about 1.5 KB in this form):
+What the screens need, nothing more (at most 40,000 bytes, in parts of at most 2000; JS hands the
+message a plain Array of byte values; a checksum at the end):
 
-- Workout: id, name (cut to 32 bytes), unit (kg/lb), start time, rest end (phone's, if a rest runs
-  there), current entry, rest seconds default.
-- Per entry: name (32 bytes), mode (reps / time / cardio), flags (bodyweight, assisted, per side),
-  group (superset id), rest seconds, step (hundredths), unit override, last time (short text, 24
-  bytes), best (for PRs), and its sets.
-- Per set: weight (hundredths), reps, seconds, flags (done, warm-up), side done flags and side
-  numbers for per-side sets.
-- Routines to start: today's (with its entries, so it can start offline) and the others by name
-  only, in the phone's order (folder names as headers). Picking another routine needs the phone: JS
-  sends that routine's entries when the watch asks for it.
-- Settings the watch uses: rest haptics on or off, show heart rate / last / next, week streak.
-- Link status: paired or not, last good sync time.
+- The pairing number it was made for, and the snapshot's `discarded` workout ids.
+- Workout: id, name (cut to 32 bytes on a UTF-8 boundary), unit, start time, the phone's rest
+  (running with its end and total, paused with its seconds left, or none) and `restAt`, current
+  entry, default rest seconds.
+- Per entry: exercise id, name, mode (reps / time / cardio), flags (bodyweight, assisted, per
+  side, phone-only), its own unit, group (superset), rest seconds, step (hundredths of its unit),
+  last time (24 bytes), best (for PRs), its sets, how many sets were cut by the cap.
+- Per set: `sid`, weight, reps, seconds (each with "has a value"), the time it last changed (`at`),
+  flags (done, warm-up), side flags and numbers.
+- `acked`: the ids in the snapshot's list that carry this watch's prefix.
+- Routines to start: the template (today's, or the picked one, with `routineIds` and entries) and
+  the others by name, folder and `routineIds`, in the phone's order, and how many were cut by the cap.
+- Settings the watch uses: rest haptics, show heart rate / last / next, week streak.
 
-The watch stores the plan in persistent storage as it arrives (chunked, 256 bytes per key) so a
-relaunch shows the workout at once.
+An id longer than its field on the watch is left out, never cut: a long `sid` (the set is matched by
+position), a long exercise id (that exercise is phone-only), a long workout id or a routine whose
+joined ids do not fit or contain a comma ("Start this one on your phone"). Caps: 24 exercises, 12
+sets each, 16 other routines. What is cut is said on the watch ("+3 more exercises on your phone"),
+and Finish names cut exercises and sets so a cut workout is not taken for done. What the phone
+leaves out of a large snapshot (`fitSnapshot`) the watch cannot know; with no routines in it, Start
+says "Start a routine on your phone".
 
 ### Screens
 
@@ -190,32 +241,89 @@ Black background, one accent (the openGym lime), large numbers. Layout from the 
 | Summary | time, sets, volume, heart rate avg / max, PRs, "Ended on your phone" when it was | any button closes | tap closes |
 
 Navigation after a set uses the Zepp rules (`next` in session.js): per side, then superset turn,
-then the next open exercise; after the last, Finish. A tick resets the outlined box to weight.
+then the next open exercise; after the last, Finish. A tick resets the outlined box to weight. The
+selected row and skipped sets are kept by row identity (`sid`, else exercise id and position), so a
+reorder on the phone does not move them.
+
+Pairing prompt (modal): "3 sets were logged under an earlier pairing. Send them to this account?"
+Select sends, long Down deletes them (asks again).
 
 Haptics: a short pulse for Done, a short pulse 10 s before the rest ends, a double pulse at the end
 (both only when the phone's rest haptics are on). Nothing else buzzes.
 
-### Rest with the app closed
+### Rest
 
-At every rest start or change the watch schedules a wakeup at the rest's end (`wakeup_schedule`,
-one at a time, the old one cancelled). If the app is closed then, the system launches it with
-`APP_LAUNCH_WAKEUP`: it buzzes and opens on the next set. The 10 s warning only happens with the
-app open.
+The watch keeps the time of its own last rest change (`rest_changed_at`, ms: a tick that starts a
+rest counts at the tick's time; +15, −15 and Skip at theirs). A plan for the same workout carries the
+phone's rest and its `restAt`. The watch follows the phone only when `restAt` is newer than
+`rest_changed_at`, then takes `restAt` as its own: a running rest starts or moves the watch's, a
+paused one shows "Paused on your phone" with its seconds left, none ends the watch's without a buzz.
+The page stamps a rest it starts for a watch's tick with that tick's time (`applyRestStep`), so the
+echo of the watch's own rest is never followed, and a Skip on the watch stands. A snapshot without
+`restAt` (an older phone): the watch takes a running phone rest only when it has none of its own.
+A phone rest whose end has already passed is never followed.
+A workout switch clears the watch's rest and its stamp first. The watch's clock is set by the phone
+it is paired with, so the two agree to about a second; changes closer together than that may be
+ordered wrongly (Claude's call to accept).
+
+With the app closed: one wakeup at the rest's end. An app may not schedule two wakeups within a
+minute of each other, so a change cancels the old one before scheduling the new one; its cookie is
+the rest's number (`rest_gen`, increased at each change) and both are saved. A wakeup whose cookie
+is not the current rest's is ignored. One function ends a rest, whether from the tick timer, a
+wakeup while open, or a cold launch by the wakeup (`APP_LAUNCH_WAKEUP`): it increases `rest_gen`,
+saves, buzzes once and opens the next set. At every launch and exit the watch checks that a running
+rest has its wakeup (`wakeup_query`) and schedules it if not; a rest whose end has passed ends.
+If scheduling fails, the rest still runs with the app open, and the rest screen says "No alarm
+outside the app". The 10 s warning only happens with the app open.
+
+### Cardio
+
+A cardio exercise, or one too long to name on the watch, is shown in its turn with "Log this one on
+your phone"; Select passes over it (one mark for the exercise, not per set). The page does not take reps
+for a distance row, and the Zepp app does the same.
 
 ### Heart rate
 
 While a workout runs, raise the sample period (`health_service_set_heart_rate_sample_period`) and
-collect `HealthMetricHeartRateBPM` readings per set (from the set's start or the last rest's end to
-Done). Average and max go with the set (`HRA`, `HRM`), as the Zepp `hrOf` does (readings outside
-30 to 240 dropped). The sample period is reset when the workout ends or the app exits, since the
+collect `HealthMetricHeartRateBPM` readings per set (from the set screen's start or the last rest's
+end to Done). Average (rounded) and max go with the set (`HRA`, `HRM`), as the Zepp `hrOf` does
+(readings outside 30 to 240 dropped). The workout's sum, count and max are kept with the session, so
+a relaunch keeps them; a set's own readings start again after a relaunch. No `setHr` events. The
+sample period is reset on Finish, Discard, a workout ended on the phone and app exit, since the
 setting outlives the app.
 
 ### Storage on the watch
 
-Persist after every change (the app can close at any moment): the plan (chunked), the session
-(current entry and set, the outlined box, skipped sets, `startedHere`, `finishedHere`), and the
-outbox (one key per event, a ring of up to 300). 1 MB is far more than needed; keep a version key
-so a later layout change can clear old data.
+The app can close at any moment. Every change is written before it shows:
+
+- A set: its event is written to its outbox slot, then the outbox header; only then does the live
+  workout change, the session save and Done buzz. A failed write changes nothing ("Couldn't save.
+  Try again."). Finish and Discard the same way; at launch they are re-applied from the outbox
+  with the ticks, so a closed app cannot bring a finished workout back.
+- The session (the workout it belongs to, selected row, skipped sets, passed exercises, the rest
+  and its wakeup, exchange and pairing numbers, heart-rate totals, finished and adopted workouts as
+  hashes of their ids) fits one storage value, so it is written whole or not at all. At launch a
+  session that belongs to another workout than the live one starts over for it.
+- The outbox header (its three positions, the id sequence and prefix, the pairing number of its
+  unsent events) is one value. Settling writes the header once; a failed write leaves it as it was.
+  A slot is reused only after a header that no longer points at it has been written.
+- The plan's bytes live in two slots with a pointer (slot and length) written last; a new plan goes
+  into the other slot, writing only the 256-byte values that differ from what that slot holds, and
+  is decoded into memory only after the pointer is written. A failed write keeps the old plan and
+  settles nothing.
+- At Start, the template the workout started from is copied to a third slot (its pointer removed
+  first, written last with the Start's workout id), so a relaunch can rebuild a workout the phone
+  has not seen yet, and only that one.
+
+At launch: the pointed plan is decoded, the outbox re-applied, the session read. A version key lets
+a later layout clear old data.
+
+The outbox holds 600 events (a 24 × 12 per-side workout is 576 ticks). Accepted events give way when
+room is short, since the server has them. When unsent events fill it, a new set is refused with
+"Watch is full. Open the Pebble app on your phone to sync."; Start needs room for its finish, and
+the last slots are kept for Finish and Discard. The set screen and the summary say "3 sets waiting
+to sync" (unsent; a per-side set counts once), "Sent, waiting for your phone" (accepted, not yet
+confirmed) or "All synced" (owner, N1).
 
 ### Pairing
 
@@ -225,24 +333,44 @@ address (`cleanServer` rules from watch-zepp), pairing code; buttons Pair, Unpai
 JS redeems the code (`name`: "Pebble Time 2" or the watch model) and keeps the token in
 `localStorage`. The token never goes to the watch.
 
+Each pairing gets a random number in JS (`PAIR`, sent with every `LINK`). The outbox header records
+the pairing its unsent events were logged under. When the watch hears a different number while it
+has unsent events, it stops sending and shows the pairing prompt: the owner sends them to this
+account (re-pairing the same account after the Pebble app was cleared: they land) or deletes them.
+Sets of a workout the new account does not have are dropped by its phone. With nothing unsent it
+takes the new number silently; accepted events, the plan and any own workout of the old pairing are
+dropped (that account has them) and the watch waits for the new account's plan. The watch tells JS
+the pairing of every batch, and JS posts nothing for another pairing. JS drops the answer of an
+exchange begun under another pairing, so a late 401 or plan from the old account changes nothing.
+
+The manifest declares `"capabilities": ["configurable", "health"]`.
+
 ## Decisions (Claude's calls, open to correction)
 
 - Code in `watch-pebble/` beside `watch-zepp/`, on branch `pebble-watch`: shares the contract
   fixtures and strings, ready as a PR; can be split into its own repo if upstream declines.
-- A2 split (engine in JS). The engine is `watch-zepp/lib/session.js` itself if the Pebble JS build
-  can bundle a file from outside `src/pkjs` (the SDK uses webpack); otherwise a copy with a test
-  that the two files are identical (the project's "code that exists twice" pattern).
+- The SDK bundles PebbleKit JS with webpack 1, which rejects object spread, `??` and async/await
+  (tried while planning): the JS half is ES2015 + CommonJS. It is small (A1 above).
+- The waiting rules in C follow `watch-zepp/lib/session.js applySnapshot` with three differences,
+  each tested: rows by `sid` and side (Zepp's `exId#set` key marks the same exercise done twice
+  when a workout has it twice); the `acked` list confirms (an untick on the phone sticks); skips
+  and the selected row by row identity.
 - English only in v1. The strings sit in one table so `wear-strings.mjs` can feed them later as it
   feeds Zepp; non-Latin scripts need checking against the watch's fonts first.
-- Weights in hundredths on the watch (openGym allows 62.25 kg; the spike used tenths).
+- Weights in hundredths of each exercise's own unit on the watch (openGym allows 62.25 kg and an lb
+  exercise in a kg workout); the summary converts to the workout's unit.
 - Volume and PRs on the summary are computed on the watch (session.js `summary` ported to C).
 - XMLHttpRequest, not `fetch`, in the JS half.
-- One AppMessage per outbox event (simple, events are small); the plan in parts.
+- One AppMessage per outbox event (simple, events are small); up to 20 per exchange; the plan in parts.
+- Claude's calls after round 3: a close at the wrong moment may lose one set's heart rate from the
+  summary (the set and its own heart rate are kept), or leave a running rest without its alarm
+  until the app next opens. A set the phone unticked shows done on the watch until its workout
+  ends, if the watch never saw its id in `acked` (more than 80 applied between two of its syncs).
 - Sideload only in v1 (`pebble install --cloudpebble`, or the `.pbw`). No store listing: the
   openGym name belongs to the upstream project, so a listing waits for the maintainer's yes. On the
   watch it is called "openGym".
 - The app's UUID is made once when the project is created and never changed: the watch's storage
-  and the JS half's `localStorage` (token, JS outbox) belong to it. If upstream takes the app, it
+  and the JS half's `localStorage` (server, token, pairing number) belong to it. If upstream takes the app, it
   keeps that UUID.
 
 ## How it is built (the owner's choice, 2026-12-10)
@@ -264,25 +392,67 @@ v1 is checked on Android (the owner's phone). iPhone is not ruled out (XMLHttpRe
 
 ## Testing
 
-- `node --test` in `watch-pebble`: `plan.js`, `relay.js` and the event replay against
-  `frontend/android/wear/src/test/resources/{snapshot,events,offline-workout}.json` (the fixtures
-  Wear OS and Zepp use), plus a round trip: compact event → JSON event equals the fixture's.
-- Host C tests of `core.c` with plain `cc` (next set, superset order, per-side, step on the grid,
-  summary, outbox ring), run by the same npm script.
+- `node --test` in `watch-pebble`: `events.js`, `plan.js`, `sync.js`, `relay.js`, `config.js`. JSON
+  events equal the shared fixtures (`frontend/android/wear/src/test/resources/{events,offline-workout}.json`,
+  the fields v1 sends); left/right and `sid` events, which no fixture has, go through the page's own
+  consumer in a vitest file run with the frontend's vitest.
+- Host C tests with plain `cc`: `core_test.c` for each function, and `sim_test.c` for whole stories
+  (offline start, ticks, a lost reply, a stale answer, a cut after every write, a phone edit, an
+  untick, a workout ended on the phone, a re-pairing, a full outbox) against plan bytes made by
+  `plan.js` from fixture snapshots.
 - Emulator: `pebble build`, `pebble install --emulator emery`, scripted with `pebble emu-button`
   and `pebble screenshot` (as in the spike) for each screen.
-- On the real watch with `pebble install --cloudpebble`, against the owner's server (below). The
-  openGym app on the phone (or the web app) must be open and signed in to apply what the watch
-  sent and to publish the workout that makes "Continue workout" appear: an end-to-end check says
-  which side has to be awake.
+- An early end-to-end gate on the real watch (plan Task 7, a debug menu before the real screens): a
+  largest plan arrives intact; the JS half keeps its token across a relaunch; Start, a set and
+  Discard reach the server with openGym closed and the phone locked, and openGym applies them when
+  it opens; a backlog of 25 sets made with Bluetooth off is all sent once it is back. Then per
+  screen, with `pebble install --cloudpebble`, against the owner's server (below). The openGym app
+  on the phone (or the web app) must be open and signed in to apply what the watch sent and to
+  publish the workout that makes "Continue workout" appear.
 - CI: not wired in v1 (that touches `.github/workflows/test.yml` upstream). The npm script is ready
   for it.
 
 ## Left to the builder
 
-File split inside `src/c`, exact message key names and how `AT` is carried, the plan's byte layout,
-fonts per screen within the look above, how the plan is chunked in storage, the sync timer's
-backoff when offline, the config page's markup.
+File split inside `src/c` beyond the list above, the plan's byte layout, fonts per screen within
+the look above, the sync timer's backoff when offline, the config page's markup.
+
+## Accepted limitations (the owner, 2026-12-10, after Codex round 1)
+
+- The server mailbox's own rules (`api/watch-relay.js`, R5): an event the page never collects
+  expires after 14 days; unpairing the last watch deletes the mailbox; the 500-event queue is shared
+  by the profile's relay watches. Once the server accepted an event, these rules apply to it.
+- The phone's existing behaviour (`lib/watch-sync.js`, R7): sets logged on the watch for a workout
+  the phone discarded are dropped; the phone may refuse a watch Finish when it logged past it
+  (`staleWatchFinish`), and that workout then keeps running on the phone.
+
+After Codex round 2 (the owner, 2026-12-10), more of the phone's existing behaviour, shared by every
+openGym watch:
+
+- Left/right sets that arrive after the phone finished the workout without that exercise are saved
+  as a plain set (the page's late-row constructor; R2.4).
+- A weight logged on the watch before that exercise's kg/lb setting changes is read in the new unit
+  (the page reads the current unit; R2.8).
+- After a lost reply, a set can be applied a second time, only where it cannot be matched by its
+  set id (the page's applied-ids list is bounded; R2.7).
+- A workout started on the watch from a routine edited before the phone saw the start is built
+  from the edited routine (R2.3).
+- No performance targets in v1 (Codex's N, declined).
+
+After Codex round 3 (the owner, 2026-12-10), more of the page's and relay's existing behaviour:
+
+- A set the phone applied can come back after it was unticked there, if the watch resends it after
+  the page's 1,000 applied ids have rolled past it (a lost reply plus about 1,000 more events).
+- A late left/right set for a row the phone does not have becomes a plain row, or lands on the
+  first occurrence of an exercise the workout has twice; a later left-side change can be refused
+  after the right side moved the row's stamp.
+- A workout too big for the relay's 64 KB snapshot (about 30 exercises × 16 per-side sets) is not
+  stored, so the watch keeps the last stored one.
+- Routine ids that are plain numbers (from a restored backup) do not start correctly.
+- Set ids of 16 to 40 characters are matched by position (the phone's own are about 9).
+- With openGym in a browser on another device, the clocks may differ, and a rest change there may
+  be ignored by the watch.
+- A timed hold done per side shows as two holds on the watch.
 
 ## Test server and account (decided by the owner, 2026-12-10)
 
@@ -291,9 +461,10 @@ The owner's own account on the owner's own server, with care, since test data la
 - A routine "Pebble test" with exercises the owner does not otherwise log, so the progression of
   real routines is not touched.
 - Discard is the default end of a test workout (nothing is saved). Only tests of Finish save one,
-  deleted afterwards in openGym's history. Deleting lowers the "next time" weights that workout
-  raised (`lib/session-edit.js deleteEditedWorkout`); other traces (streak, recaps, Health Connect)
-  are not known to be undone.
+  deleted afterwards with History's Delete. That Delete does not lower the "next time" weights the
+  workout raised (only the history editor's empty-save path does, `lib/session-edit.js`), which is
+  harmless here because the test exercises are not otherwise used; other traces (streak, recaps,
+  Health Connect) are not known to be undone.
 - Health Connect writing off while testing.
 - The server has the relay (it arrived in openGym 1.4.4): `GET /api/watch/box` without a token
   answers 401 `watch-unpaired` (checked 2026-12-10).
