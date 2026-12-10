@@ -103,10 +103,10 @@ typedef struct {
 // Everything the watch remembers about the workout in hand besides the plan and the outbox. It must
 // fit one storage value (256 bytes) so it is saved whole or not at all.
 typedef struct {
-  uint32_t wid_hash, adopted, passed;  // the workout it belongs to; its start adopted by the phone; passed entries
+  uint32_t wid_hash, adopted;  // the workout it belongs to; its start adopted by the phone
   uint32_t batch, pair, sel_row;
   uint8_t n_skips, edit_reps, prompt, rest_paused;
-  uint32_t skips[CORE_MAX_SKIPS];
+  uint32_t skips[CORE_MAX_SKIPS];  // row keys skipped, and exercises passed over
   uint32_t rest_end, rest_total;
   uint64_t rest_changed_ms;
   uint32_t rest_gen;
@@ -163,16 +163,19 @@ typedef struct {
 
 // --- Navigation (Task 1) ---------------------------------------------------------------------
 
-uint32_t core_fnv(const char *s);
+uint32_t core_fnv(const char *s);  // FNV-1a; never 0, which means "none"
 // A row's identity: its sid when the phone gave one, else "<ex_id>#<ei>#<si>".
 uint32_t core_row_key(const CoreWorkout *w, int ei, int si);
 bool core_skip(CoreSession *ss, uint32_t key);  // false when CORE_MAX_SKIPS are used
 bool core_is_skipped(const CoreSession *ss, uint32_t key);
-void core_pass_entry(CoreSession *ss, int ei);  // a cardio or phone-only exercise passed over
-bool core_is_passed(const CoreSession *ss, int ei);
+// A cardio or phone-only exercise passed over, once for the exercise. Kept by its id and which time
+// it comes in the workout, in the skip list (false when that is full).
+bool core_pass_entry(CoreSession *ss, const CoreWorkout *w, int ei);
+bool core_is_passed(const CoreSession *ss, const CoreWorkout *w, int ei);
 int core_side_up(const CoreSet *s);  // SIDE_L, SIDE_R, or SIDE_NONE when not per side or both done
 // The set to do in entry ei: `picked` when it is open, else the first not done and not skipped; -1.
 int core_set_index(const CoreWorkout *w, const CoreSession *ss, int ei, int picked);
 // Where to go after set (ei, si): returns an entry index (w->n_entries = Finish); *rest says
-// whether a rest comes first.
+// whether a rest comes first. ei must be a valid entry (else w->cur comes back, no rest); an si
+// outside the rows (-1 after Skip set) never gives the same row's other side a turn.
 int core_next(const CoreWorkout *w, const CoreSession *ss, int ei, int si, bool *rest);

@@ -13,7 +13,7 @@ uint32_t core_fnv(const char *s) {
     h ^= (uint8_t)*s;
     h *= 16777619u;
   }
-  return h;
+  return h ? h : 1;  // 0 is kept for "none"
 }
 
 uint32_t core_row_key(const CoreWorkout *w, int ei, int si) {
@@ -38,23 +38,35 @@ bool core_skip(CoreSession *ss, uint32_t key) {
   return true;
 }
 
-void core_pass_entry(CoreSession *ss, int ei) {
-  if (ei >= 0 && ei < 32) ss->passed |= 1u << ei;
+// An exercise's identity for a pass: its id and which time it comes in the workout, so the mark
+// stays with it when the phone reorders the exercises. It shares the skip list with the rows.
+static uint32_t entry_key(const CoreWorkout *w, int ei) {
+  int nth = 0;
+  for (int i = 0; i < ei; i++)
+    if (strcmp(w->entries[i].ex_id, w->entries[ei].ex_id) == 0) nth++;
+  char buf[CORE_EXID_LEN + 8];
+  snprintf(buf, sizeof buf, "%s#e%d", w->entries[ei].ex_id, nth);
+  return core_fnv(buf);
 }
 
-bool core_is_passed(const CoreSession *ss, int ei) {
-  return ei >= 0 && ei < 32 && (ss->passed & (1u << ei)) != 0;
+bool core_pass_entry(CoreSession *ss, const CoreWorkout *w, int ei) {
+  if (ei < 0 || ei >= w->n_entries) return false;
+  return core_skip(ss, entry_key(w, ei));
+}
+
+bool core_is_passed(const CoreSession *ss, const CoreWorkout *w, int ei) {
+  return ei >= 0 && ei < w->n_entries && core_is_skipped(ss, entry_key(w, ei));
 }
 
 int core_side_up(const CoreSet *s) {
-  if (!(s->flags & SET_SIDES)) return SIDE_NONE;
+  if (!s || !(s->flags & SET_SIDES)) return SIDE_NONE;
   if (!(s->flags & SET_L_DONE)) return SIDE_L;
   if (!(s->flags & SET_R_DONE)) return SIDE_R;
   return SIDE_NONE;
 }
 
 int core_set_index(const CoreWorkout *w, const CoreSession *ss, int ei, int picked) {
-  if (ei < 0 || ei >= w->n_entries || core_is_passed(ss, ei)) return -1;
+  if (ei < 0 || ei >= w->n_entries || core_is_passed(ss, w, ei)) return -1;
   const CoreEntry *e = &w->entries[ei];
   if (picked >= 0 && picked < e->n_sets && !(e->sets[picked].flags & SET_DONE)) return picked;
   for (int i = 0; i < e->n_sets; i++)
@@ -78,7 +90,8 @@ int core_next(const CoreWorkout *w, const CoreSession *ss, int ei, int si, bool 
   const CoreEntry *e = &w->entries[ei];
   const int count = w->n_entries;
   // the other side of the same row comes straight after, without a rest
-  if (si >= 0 && si < e->n_sets && core_side_up(&e->sets[si]) != SIDE_NONE) return ei;
+  if (si >= 0 && si < e->n_sets && core_side_up(&e->sets[si]) != SIDE_NONE && !core_is_passed(ss, w, ei))
+    return ei;
   int o;
   if (e->group) {
     int lo = ei, hi = ei;

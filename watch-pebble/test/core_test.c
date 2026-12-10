@@ -118,7 +118,85 @@ TEST(next_after_last_is_finish) {
   done(0, 0); done(1, 0);
   bool rest = false;
   CHECK(core_next(&W, &S, 1, 0, &rest) == 2);
+  CHECK(rest);
   CHECK(core_next(&W, &S, 0, 0, &rest) == 2);
+}
+
+TEST(next_tail_superset_wraps_to_earlier) {
+  make(3, 1);
+  W.entries[1].group = 1;
+  W.entries[2].group = 1;
+  done(1, 0); done(2, 0);
+  bool rest = false;
+  CHECK(core_next(&W, &S, 2, 0, &rest) == 0);  // the superset is done: back to the open exercise before it
+  CHECK(rest);
+}
+
+TEST(next_separated_equal_groups_are_separate) {
+  make(4, 1);
+  W.entries[0].group = 1;
+  W.entries[1].group = 2;
+  W.entries[2].group = 1;
+  W.entries[3].group = 1;
+  done(2, 0);
+  bool rest = true;
+  CHECK(core_next(&W, &S, 2, 0, &rest) == 3);  // its run is entries 2 and 3, not entry 0
+  CHECK(!rest);
+  done(0, 0);
+  CHECK(core_next(&W, &S, 0, 0, &rest) == 1);  // entry 0 alone: no partner, a rest, then entry 1
+  CHECK(rest);
+}
+
+TEST(out_of_range_rows) {
+  make(1, 2);
+  bool rest = false;
+  CHECK(core_set_index(&W, &S, 0, 7) == 0);    // a picked row that does not exist
+  CHECK(core_set_index(&W, &S, 0, -3) == 0);
+  CHECK(core_next(&W, &S, 0, 9, &rest) == 0);  // an si past the rows: no side shortcut, normal order
+  CHECK(rest);
+  CHECK(core_side_up(NULL) == SIDE_NONE);
+}
+
+TEST(picked_skipped_row_wins) {
+  make(1, 2);
+  CHECK(core_skip(&S, core_row_key(&W, 0, 0)));
+  CHECK(core_set_index(&W, &S, 0, 0) == 0);   // the owner chose it on the list
+  CHECK(core_set_index(&W, &S, 0, -1) == 1);
+}
+
+TEST(next_passed_side_row_moves_on) {
+  make(2, 1);
+  W.entries[0].flags = EX_PHONE_ONLY;
+  W.entries[0].sets[0].flags = SET_SIDES | SET_L_DONE;
+  CHECK(core_pass_entry(&S, &W, 0));
+  bool rest = false;
+  CHECK(core_next(&W, &S, 0, 0, &rest) == 1);  // not back to the passed exercise for its right side
+  CHECK(rest);
+}
+
+TEST(pass_follows_exercise_after_reorder) {
+  make(3, 1);
+  strcpy(W.entries[1].ex_id, "run");
+  W.entries[1].mode = MODE_CARDIO;
+  CHECK(core_pass_entry(&S, &W, 1));
+  // the phone moves the run to the end: [ex0, ex2, run]
+  CoreEntry moved = W.entries[1];
+  W.entries[1] = W.entries[2];
+  W.entries[2] = moved;
+  CHECK(core_is_passed(&S, &W, 2));
+  CHECK(!core_is_passed(&S, &W, 1));
+  CHECK(core_set_index(&W, &S, 1, -1) == 0);
+  CHECK(core_set_index(&W, &S, 2, -1) == -1);
+  // the same exercise twice: each time is its own (the passed one is the first "run")
+  strcpy(W.entries[0].ex_id, "run");
+  CHECK(core_is_passed(&S, &W, 0));
+  CHECK(!core_is_passed(&S, &W, 2));
+}
+
+TEST(fnv_known_values) {
+  CHECK(core_fnv("a") == 0xe40c292cu);        // FNV-1a 32-bit reference values
+  CHECK(core_fnv("foobar") == 0xbf9cf968u);
+  CHECK(core_fnv("sdjP1DM") == 1);            // its real hash is 0, which is kept for "none"
 }
 
 TEST(next_wraps_to_earlier_open) {
@@ -135,9 +213,9 @@ TEST(cardio_entry_is_visited) {
   done(0, 0);
   bool rest = false;
   CHECK(core_next(&W, &S, 0, 0, &rest) == 1);
-  core_pass_entry(&S, 1);
-  CHECK(core_is_passed(&S, 1));
-  CHECK(!core_is_passed(&S, 0));
+  CHECK(core_pass_entry(&S, &W, 1));
+  CHECK(core_is_passed(&S, &W, 1));
+  CHECK(!core_is_passed(&S, &W, 0));
   CHECK(core_set_index(&W, &S, 1, -1) == -1);
   CHECK(core_next(&W, &S, 0, 0, &rest) == 2);
   done(2, 0);
@@ -154,6 +232,7 @@ TEST(skip_refused_when_full) {
 }
 
 int main(void) {
+  setvbuf(stdout, NULL, _IONBF, 0);  // a crash still shows the results before it
   RUN(set_index_first_open);
   RUN(set_index_skips_skipped);
   RUN(skip_follows_sid_after_reorder);
@@ -161,6 +240,13 @@ int main(void) {
   RUN(next_per_side_no_rest);
   RUN(next_superset_turn);
   RUN(next_after_last_is_finish);
+  RUN(next_tail_superset_wraps_to_earlier);
+  RUN(next_separated_equal_groups_are_separate);
+  RUN(out_of_range_rows);
+  RUN(picked_skipped_row_wins);
+  RUN(next_passed_side_row_moves_on);
+  RUN(pass_follows_exercise_after_reorder);
+  RUN(fnv_known_values);
   RUN(next_wraps_to_earlier_open);
   RUN(cardio_entry_is_visited);
   RUN(skip_refused_when_full);
