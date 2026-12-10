@@ -33,7 +33,8 @@ enum { HAS_W = 1, HAS_R = 2, HAS_SEC = 4, HAS_HR = 8 };  // set values and event
 enum { EX_BODYWEIGHT = 1, EX_ASSISTED = 2, EX_PER_SIDE = 4, EX_HAS_BEST = 8, EX_PHONE_ONLY = 16 };
 enum { WK_PHONE_ONLY = 1 };
 enum { REST_NONE = 0, REST_RUNNING = 1, REST_PAUSED = 2 };
-enum { PLAN_HAS_WORKOUT = 1, PLAN_HAS_TEMPLATE = 2, PLAN_NO_SNAPSHOT = 4, PLAN_HAS_READY = 8 };
+// PLAN_DEBUG: the largest plan, sent once for the hardware check; verified and logged, never installed
+enum { PLAN_HAS_WORKOUT = 1, PLAN_HAS_TEMPLATE = 2, PLAN_NO_SNAPSHOT = 4, PLAN_HAS_READY = 8, PLAN_DEBUG = 16 };
 enum { SIDE_NONE = 0, SIDE_L = 1, SIDE_R = 2 };
 enum { UNIT_KG = 0, UNIT_LB = 1 };
 enum { EV_START = 1, EV_SET_DONE = 2, EV_FINISH = 3, EV_DISCARD = 4 };
@@ -304,3 +305,70 @@ int core_plan_transition(const char *old_wid, const CorePlan *plan, int live, co
 // Pairing: the pairing number JS reports. Unsent events of another pairing wait for the owner.
 int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair);
 bool core_pair_resolve(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair, bool send);
+
+// --- The exchange with the phone half (Task 6) ------------------------------------------------------
+// One numbered exchange at a time. A sync sends up to CORE_BATCH_MAX unsent events; JS answers with
+// its status, the plan in parts and then the ids the server took. A pick asks for one routine's plan.
+
+#define CORE_PART_MAX 2000    // plan bytes in one message
+#define CORE_PARTS_MAX 20
+#define CORE_LINK_SECONDS 30  // the watch gives up on an exchange after this
+
+enum { MSG_BATCH = 1, MSG_LINK = 2, MSG_PAIR = 4, MSG_PART = 8, MSG_PARTS = 16, MSG_PLAN = 32, MSG_ACK = 64, MSG_PICKED = 128 };
+enum { LINK_UNPAIRED = 0, LINK_OK = 1, LINK_AWAY = 2 };
+enum { XCH_SYNC = 1, XCH_PICK = 2 };
+enum { LK_STATUS = 1, LK_PLAN_READY = 2, LK_ACK = 4, LK_PICK_MISSING = 8, LK_FAILED = 16, LK_DONE = 32 };
+// What an assembled plan is for: installed; a "no snapshot" one keeps the plan the watch has; the
+// debug plan is only checked; a pick's gives its template; or it cannot be used (bad bytes, another
+// pairing than the exchange's).
+enum { USE_BAD = 0, USE_INSTALL = 1, USE_KEEP = 2, USE_DEBUG = 3, USE_TEMPLATE = 4 };
+
+// One message from JS, as the app reads it out of the AppMessage.
+typedef struct {
+  uint16_t has;  // MSG_*: the fields that came
+  uint32_t batch, pair;
+  int32_t link, part, parts, picked;
+  const uint8_t *plan;  // PLAN: the bytes, valid while the message is
+  size_t plan_len;
+  const char *ack;      // ACK: ids joined by ','
+} CoreMsg;
+
+typedef struct {
+  uint32_t batch, pair, sent_from, deadline;  // pair: the outbox's at the start
+  uint8_t kind, sent_n, parts, next;
+  bool active, linked, plan_ok;  // plan_ok: the app took the plan (installed, kept, or the debug one checked)
+  uint8_t link;         // the status heard, LINK_*
+  uint32_t link_pair;   // and the pairing it named
+  char sent_ids[CORE_BATCH_MAX][CORE_ID_LEN];
+  uint8_t *buf;         // where the plan is put together: CORE_PLAN_MAX bytes the app lends (kept by begin)
+  size_t len;
+} CoreLink;
+
+// A sync: the next exchange number saved first (false if that fails, or while the pairing prompt is
+// up), the outbox's pairing and the first unsent position recorded, with up to CORE_BATCH_MAX unsent
+// event ids from there: the events the app then sends, in order.
+bool core_link_begin(CoreLink *l, CoreSession *ss, const CorePersist *p, const CoreOutboxHeader *h, uint32_t now);
+bool core_link_begin_pick(CoreLink *l, CoreSession *ss, const CorePersist *p, const CoreOutboxHeader *h, uint32_t now);
+void core_link_cancel(CoreLink *l);  // Back on "Asking your phone…": anything later is stale
+// LK_* bits. A message of another exchange returns 0 and changes nothing; a part again is ignored; a
+// part out of order, of more than CORE_PART_MAX bytes, or more than CORE_PARTS_MAX parts fails it.
+int core_link_on_message(CoreLink *l, const CoreMsg *m);
+int core_link_plan_use(const CoreLink *l);  // USE_*, for the assembled plan
+// How many of the events sent match the start of `csv`, in order: only once the plan was taken
+// (plan_ok) and while the outbox's pairing and first unsent position are still those of the start.
+// The exchange is over after it, so an ACK again settles nothing.
+int core_link_settle(CoreLink *l, const CoreOutboxHeader *h, const char *csv);
+bool core_link_expired(const CoreLink *l, uint32_t now);
+
+// A sync's plan, taken in the app's order. core_plan_install: checked, stored, decoded into *plan
+// (false, with *plan and storage as they were, when the bytes do not hold or the store fails); the
+// app then frees the assembly buffer before core_plan_show: the outbox confirmed against the phone's
+// workout, the overlay, the session moved to the live workout and saved. Returns the transition.
+bool core_plan_install(const CorePersist *p, const uint8_t *bytes, size_t len, CorePlan *plan);
+int core_plan_show(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, CorePlan *plan, int *live,
+                   const char *old_wid, CoreOwnTemplate own_template, void *ctx);
+// A pick's plan: its template stored as the own template (no Start yet) and shown as plan->template_;
+// nothing else of it is taken. False while the watch's own workout runs (its template is still in
+// use), or when the bytes hold no template, or the store fails.
+bool core_pick_take(const CorePersist *p, const CoreOutboxHeader *h, const CoreSession *ss, CorePlan *plan,
+                    const uint8_t *bytes, size_t len);

@@ -9,7 +9,7 @@
 // Layout, version 4. Integers little-endian; i = signed. A string is a length byte and that many
 // UTF-8 bytes (text cut on a character boundary; ids never cut: one too long is left out).
 //
-//   u8 version (4)  u8 flags (1 workout, 2 template, 4 no snapshot, 8 has ready)  u32 pair
+//   u8 version (4)  u8 flags (1 workout, 2 template, 4 no snapshot, 8 has ready, 16 debug: checked, never used)  u32 pair
 //   u8 settings (1 rest haptics, 2 show heart rate, 4 show last, 8 show next, 16 streak)  u8 streak weeks
 //   [workout] if flags & 1; [workout] (the template) if flags & 2
 //   u8 n_others (≤ 16)  u16 more_others  n × { str name ≤ 32, str folder ≤ 32, str rids ≤ 95, u8 flags (1 phone only) }
@@ -35,7 +35,7 @@ const SID_RE = /^[A-Za-z0-9_-]{1,40}$/  // the page's (watch-sync.js): a sid it 
 const PLAN_MAX = 40000
 const CAPS = { entries: 24, sets: 12, others: 16, acked: 80, discarded: 8 }
 const LEN = { name: 32, last: 24, wid: 47, exId: 23, sid: 15, rids: 95, id: 23 }
-const F = { WORKOUT: 1, TEMPLATE: 2, NO_SNAPSHOT: 4, READY: 8 }
+const F = { WORKOUT: 1, TEMPLATE: 2, NO_SNAPSHOT: 4, READY: 8, DEBUG: 16 }
 const OPT = { REST_HAPTICS: 1, SHOW_HR: 2, SHOW_LAST: 4, SHOW_NEXT: 8, STREAK: 16 }
 
 const isNum = v => typeof v === 'number' && isFinite(v)
@@ -319,4 +319,13 @@ function largestPlanView () {
   }
 }
 
-module.exports = { planFromSnapshot: planFromSnapshot, encodePlan: encodePlan, splitParts: splitParts, largestPlanView: largestPlanView, PLAN_MAX: PLAN_MAX }
+/** The largest plan, flagged for the hardware check: the watch checks and logs it and keeps its own. */
+function debugPlanView (pair) {
+  const v = largestPlanView()
+  v.pair = pair
+  v.flags |= F.DEBUG
+  return v
+}
+
+module.exports = { planFromSnapshot: planFromSnapshot, encodePlan: encodePlan, splitParts: splitParts, largestPlanView: largestPlanView,
+  debugPlanView: debugPlanView, PLAN_MAX: PLAN_MAX }

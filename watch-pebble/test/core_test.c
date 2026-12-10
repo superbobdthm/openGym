@@ -1389,6 +1389,298 @@ TEST(transition_cases) {
   CHECK(core_plan_transition("A", &P, LIVE_NONE, &S) == 2);
 }
 
+
+// --- Task 6: the exchange ---------------------------------------------------------------------------
+
+static CoreLink LK;
+static uint8_t ASM[CORE_PLAN_MAX];
+
+static CoreMsg msg(uint32_t batch) {
+  CoreMsg m;
+  memset(&m, 0, sizeof m);
+  m.has = MSG_BATCH;
+  m.batch = batch;
+  return m;
+}
+static int m_link(uint32_t batch, int link, uint32_t pair) {
+  CoreMsg m = msg(batch);
+  m.has |= MSG_LINK | MSG_PAIR;
+  m.link = link;
+  m.pair = pair;
+  return core_link_on_message(&LK, &m);
+}
+static int m_part(uint32_t batch, int part, int parts, const uint8_t *b, size_t n) {
+  CoreMsg m = msg(batch);
+  m.has |= MSG_PART | MSG_PARTS | MSG_PLAN;
+  m.part = part;
+  m.parts = parts;
+  m.plan = b;
+  m.plan_len = n;
+  return core_link_on_message(&LK, &m);
+}
+static int m_ack(uint32_t batch, const char *csv) {
+  CoreMsg m = msg(batch);
+  m.has |= MSG_ACK;
+  m.ack = csv;
+  return core_link_on_message(&LK, &m);
+}
+static int m_picked(uint32_t batch) {
+  CoreMsg m = msg(batch);
+  m.has |= MSG_PICKED;
+  m.picked = 0;
+  return core_link_on_message(&LK, &m);
+}
+
+static void link_new(void) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  memset(&LK, 0, sizeof LK);
+  LK.buf = ASM;
+}
+
+// A sync begun and answered with BUF[0..n) in one part.
+static int assembled(size_t n, bool pick) {
+  CHECK(pick ? core_link_begin_pick(&LK, &S, FP, &H, 100) : core_link_begin(&LK, &S, FP, &H, 100));
+  CHECK(m_link(LK.batch, LINK_OK, 7) == LK_STATUS);
+  return m_part(LK.batch, 0, 1, BUF, n);
+}
+
+TEST(link_begin_numbers_and_records) {
+  link_new();
+  for (int i = 0; i < 25; i++) CHECK(add_set(0, 0) == OB_OK);
+  CHECK(core_outbox_settle(FP, &H, 2));
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  CHECK(LK.active && LK.batch == 1 && LK.kind == XCH_SYNC && LK.pair == 7 && LK.buf == ASM);
+  CHECK(LK.sent_from == 2 && LK.sent_n == CORE_BATCH_MAX);
+  CHECK(strcmp(LK.sent_ids[0], "pb-3") == 0 && strcmp(LK.sent_ids[CORE_BATCH_MAX - 1], "pb-m") == 0);  // 22 in base 36
+  static CoreSession L;
+  CHECK(core_session_load(FP, &L) && L.batch == 1);  // saved before anything is sent
+  CHECK(!core_link_expired(&LK, 129) && core_link_expired(&LK, 130));
+  CHECK(core_link_begin(&LK, &S, FP, &H, 200) && LK.batch == 2 && !LK.linked);
+  core_link_cancel(&LK);
+  CHECK(!LK.active && !core_link_expired(&LK, 1000));
+}
+
+TEST(link_begin_refused) {
+  link_new();
+  CHECK(add_set(0, 0) == OB_OK);
+  fake_fail_once = fake_writes + 1;  // the session with the new number
+  CHECK(!core_link_begin(&LK, &S, FP, &H, 100));
+  CHECK(S.batch == 0 && !LK.active);
+  S.prompt = 1;  // the pairing question comes first
+  CHECK(!core_link_begin(&LK, &S, FP, &H, 100));
+  CHECK(!core_link_begin_pick(&LK, &S, FP, &H, 100));
+  CHECK(S.batch == 0 && !LK.active);
+}
+
+TEST(link_other_exchange_ignored) {
+  link_new();
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  uint32_t b = LK.batch;
+  CHECK(m_link(b + 1, LINK_OK, 7) == 0 && m_link(0, LINK_OK, 7) == 0 && !LK.linked);
+  CoreMsg none;
+  memset(&none, 0, sizeof none);
+  none.has = MSG_LINK;  // no exchange number at all
+  none.link = LINK_OK;
+  CHECK(core_link_on_message(&LK, &none) == 0 && !LK.linked);
+  CHECK(m_link(b, LINK_OK, 7) == LK_STATUS && LK.linked && LK.link == LINK_OK && LK.link_pair == 7);
+  CHECK(m_link(b, LINK_AWAY, 7) == 0 && LK.link == LINK_OK);  // a status again: the first stands
+}
+
+TEST(link_status_that_ends) {
+  link_new();
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  CHECK(m_link(LK.batch, LINK_AWAY, 0) == (LK_STATUS | LK_FAILED | LK_DONE) && !LK.active);
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  CHECK(m_link(LK.batch, LINK_UNPAIRED, 0) == (LK_STATUS | LK_DONE) && LK.link == LINK_UNPAIRED && !LK.active);
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  CHECK(m_link(LK.batch, LINK_OK, 9) == (LK_STATUS | LK_DONE) && LK.link_pair == 9 && !LK.active);  // nothing was posted
+}
+
+TEST(link_parts_assemble) {
+  size_t n = load("plan-active.bin");
+  link_new();
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  uint32_t b = LK.batch;
+  CHECK(m_link(b, LINK_OK, 7) == LK_STATUS);
+  CHECK(m_part(b, 0, 2, BUF, 700) == 0);
+  CHECK(m_part(b, 0, 2, BUF, 700) == 0 && LK.next == 1 && LK.len == 700);  // again: ignored
+  CHECK(m_part(b, 1, 2, BUF + 700, n - 700) == LK_PLAN_READY);
+  CHECK(LK.len == n && memcmp(ASM, BUF, n) == 0 && LK.active);
+  CHECK(core_link_plan_use(&LK) == USE_INSTALL);
+}
+
+TEST(link_parts_refused) {
+  static uint8_t BIG[CORE_PART_MAX + 1];
+  const struct { int part, parts; size_t len; } bad[] = {
+    { 1, 2, 10 }, { 0, CORE_PARTS_MAX + 1, 10 }, { 0, 0, 10 }, { 0, 2, CORE_PART_MAX + 1 }, { 0, 2, 0 }, { -1, 2, 10 },
+  };
+  for (int i = 0; i < (int)(sizeof bad / sizeof bad[0]); i++) {
+    link_new();
+    CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+    CHECK(m_link(LK.batch, LINK_OK, 7) == LK_STATUS);
+    CHECK(m_part(LK.batch, bad[i].part, bad[i].parts, BIG, bad[i].len) == (LK_FAILED | LK_DONE));
+    CHECK(!LK.active);
+  }
+  link_new();  // before the status
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  CHECK(m_part(LK.batch, 0, 1, BIG, 10) == (LK_FAILED | LK_DONE));
+  link_new();  // the count changing midway
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  m_link(LK.batch, LINK_OK, 7);
+  CHECK(m_part(LK.batch, 0, 3, BIG, 10) == 0);
+  CHECK(m_part(LK.batch, 1, 4, BIG, 10) == (LK_FAILED | LK_DONE));
+  link_new();  // a gap
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  m_link(LK.batch, LINK_OK, 7);
+  CHECK(m_part(LK.batch, 0, 3, BIG, 10) == 0);
+  CHECK(m_part(LK.batch, 2, 3, BIG, 10) == (LK_FAILED | LK_DONE));
+  link_new();  // nowhere to put it
+  LK.buf = NULL;
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  m_link(LK.batch, LINK_OK, 7);
+  CHECK(m_part(LK.batch, 0, 1, BIG, 10) == (LK_FAILED | LK_DONE));
+  link_new();  // a sync answered as a pick, a pick as a sync
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  m_link(LK.batch, LINK_OK, 7);
+  CHECK(m_picked(LK.batch) == (LK_FAILED | LK_DONE));
+  CHECK(core_link_begin_pick(&LK, &S, FP, &H, 100));
+  m_link(LK.batch, LINK_OK, 7);
+  CHECK(m_ack(LK.batch, "") == (LK_FAILED | LK_DONE));
+}
+
+TEST(link_plan_use_cases) {
+  size_t n = load("plan-active.bin");
+  link_new();
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK) == USE_INSTALL);
+  BUF[1] |= PLAN_DEBUG;
+  reseal(n);
+  link_new();
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK) == USE_DEBUG);
+  n = load("plan-active.bin");
+  BUF[2] = 9;  // another pairing
+  reseal(n);
+  link_new();
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK) == USE_BAD);
+  n = load("plan-active.bin");
+  BUF[20] ^= 1;  // the checksum no longer holds
+  link_new();
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK) == USE_BAD);
+  n = load("plan-null.bin");
+  link_new();
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK) == USE_KEEP);
+  link_new();
+  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE) && core_link_plan_use(&LK) == USE_BAD);  // a pick needs a template
+  n = load("plan-asleep.bin");
+  link_new();
+  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE) && core_link_plan_use(&LK) == USE_TEMPLATE);
+  link_new();
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  m_link(LK.batch, LINK_OK, 7);
+  CHECK(m_part(LK.batch, 0, 2, BUF, 300) == 0);
+  CHECK(core_link_plan_use(&LK) == USE_BAD);  // not all there
+}
+
+TEST(link_settle_prefix) {
+  const struct { const char *csv; int n; } cases[] = {
+    { "pb-1,pb-3", 1 }, { "", 0 }, { "pb-1,pb-2,pb-3,pb-9", 3 }, { "pb-10", 0 }, { "pb-1,pb-2", 2 }, { "pb-1,", 1 }, { "pb-2", 0 },
+  };
+  size_t n = load("plan-active.bin");
+  for (int i = 0; i < (int)(sizeof cases / sizeof cases[0]); i++) {
+    link_new();
+    for (int k = 0; k < 3; k++) add_set(0, 0);
+    CHECK(assembled(n, false) == LK_PLAN_READY);
+    LK.plan_ok = true;
+    CHECK(core_link_settle(&LK, &H, cases[i].csv) == cases[i].n);
+    CHECK(!LK.active);
+    CHECK(core_link_settle(&LK, &H, "pb-1") == 0);  // over
+  }
+  for (int i = 0; i < 3; i++) {  // the plan not taken; the pairing moved on; what was sent dealt with
+    link_new();
+    for (int k = 0; k < 3; k++) add_set(0, 0);
+    CHECK(assembled(n, false) == LK_PLAN_READY);
+    LK.plan_ok = i != 0;
+    CoreOutboxHeader h = H;
+    if (i == 1) h.pair = 9;
+    if (i == 2) h.sent = h.end;
+    CHECK(core_link_settle(&LK, &h, "pb-1") == 0);
+  }
+}
+
+TEST(link_pick_answers) {
+  size_t n = load("plan-asleep.bin");
+  link_new();
+  CHECK(core_link_begin_pick(&LK, &S, FP, &H, 100) && LK.kind == XCH_PICK && LK.sent_n == 0 && LK.pair == 7);
+  CHECK(m_link(LK.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(m_part(LK.batch, 0, 1, BUF, n) == (LK_PLAN_READY | LK_DONE));
+  CHECK(m_ack(LK.batch, "") == 0);  // over
+  CHECK(core_link_begin_pick(&LK, &S, FP, &H, 100));
+  m_link(LK.batch, LINK_OK, 7);
+  CHECK(m_picked(LK.batch) == (LK_PICK_MISSING | LK_DONE) && !LK.active);
+  CHECK(core_link_begin_pick(&LK, &S, FP, &H, 100));
+  m_link(LK.batch, LINK_OK, 7);
+  CHECK(m_part(LK.batch, 0, 2, BUF, 300) == 0);
+  core_link_cancel(&LK);  // Back
+  CHECK(m_part(LK.batch, 1, 2, BUF + 300, n - 300) == 0 && LK.next == 1);
+}
+
+TEST(pick_take_template_only) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  plan_with("w1", 1, 1);
+  P.n_acked = 1;
+  strcpy(P.acked[0], "pb-1");
+  size_t n = load("plan-other.bin");
+  static CoreWorkout T;
+  CHECK(core_plan_decode_template(BUF, n, &T) && T.name[0]);
+  CHECK(core_pick_take(FP, &H, &S, &P, BUF, n));
+  CHECK(strcmp(P.workout.id, "w1") == 0 && P.n_acked == 1 && strcmp(P.acked[0], "pb-1") == 0);
+  CHECK(strcmp(P.template_.name, T.name) == 0);
+  static uint8_t OUT[CORE_PLAN_MAX];
+  CHECK(core_own_load(FP, "", OUT, sizeof OUT) == n && memcmp(OUT, BUF, n) == 0);
+  size_t nn = load("plan-null.bin");  // no template in it
+  CHECK(!core_pick_take(FP, &H, &S, &P, BUF, nn));
+  CHECK(strcmp(P.template_.name, T.name) == 0);
+}
+
+TEST(pick_refused_while_own_runs) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  CHECK(add_ev(EV_START, "watch-pb-1", NULL, 0, 0, 0, 1) == OB_OK);
+  plan_with("watch-pb-1", 1, 1);  // as the overlay leaves it: the own workout in the plan's place
+  strcpy(P.template_.name, "Today");
+  size_t n = load("plan-other.bin");
+  CHECK(!core_pick_take(FP, &H, &S, &P, BUF, n));
+  CHECK(strcmp(P.template_.name, "Today") == 0);
+}
+
+TEST(own_running_after_overlay) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  CHECK(add_ev(EV_START, "watch-pb-1", NULL, 0, 0, 0, 1) == OB_OK);
+  plan_with("watch-pb-1", 1, 1);  // the overlay put the own workout in the plan's place
+  char wid[CORE_WID_LEN];
+  CHECK(core_own_running(FP, &H, &P, &S, wid) && strcmp(wid, "watch-pb-1") == 0);
+}
+
+TEST(plan_install_keeps_plan_on_failure) {
+  size_t n = load("plan-active.bin");
+  fake_reset();
+  plan_with("w0", 1, 1);
+  BUF[20] ^= 1;
+  CHECK(!core_plan_install(FP, BUF, n, &P));
+  CHECK(strcmp(P.workout.id, "w0") == 0 && fake_writes == 0);  // checked before anything is written
+  BUF[20] ^= 1;
+  fake_cut_at = 1;
+  CHECK(!core_plan_install(FP, BUF, n, &P));
+  CHECK(strcmp(P.workout.id, "w0") == 0);
+  fake_cut_at = 0;
+  CHECK(core_plan_install(FP, BUF, n, &P));
+  CHECK(strcmp(P.workout.id, "w1") == 0);
+  static uint8_t OUT[CORE_PLAN_MAX];
+  CHECK(core_plan_load(FP, OUT, sizeof OUT) == n);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);  // a crash still shows the results before it
   RUN(set_index_first_open);
@@ -1466,6 +1758,19 @@ int main(void) {
   RUN(plan_store_ab_survives_cut);
   RUN(plan_store_writes_only_changed_values);
   RUN(transition_cases);
+  RUN(link_begin_numbers_and_records);
+  RUN(link_begin_refused);
+  RUN(link_other_exchange_ignored);
+  RUN(link_status_that_ends);
+  RUN(link_parts_assemble);
+  RUN(link_parts_refused);
+  RUN(link_plan_use_cases);
+  RUN(link_settle_prefix);
+  RUN(link_pick_answers);
+  RUN(pick_take_template_only);
+  RUN(pick_refused_while_own_runs);
+  RUN(own_running_after_overlay);
+  RUN(plan_install_keeps_plan_on_failure);
   printf("%d failed\n", failures);
   return failures;
 }

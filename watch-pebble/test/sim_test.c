@@ -14,7 +14,6 @@ static int failures;
 static const CorePersist *FP = &FAKE_PERSIST;
 static uint8_t BYTES[CORE_PLAN_MAX + 16];
 static uint8_t TMP[CORE_PLAN_MAX + 16];
-static CorePlan NEW_PLAN;
 
 // What the app holds in memory.
 static struct {
@@ -60,20 +59,14 @@ static void launch(void) {
   core_session_for(&M.ss, M.live != LIVE_NONE ? M.plan.workout.id : "");
 }
 
-// A plan from JS: stored, then decoded, confirmed and overlaid. Returns the transition, -1 on a failed store.
+// A plan from JS, the way the app takes it: stored and decoded, then confirmed, overlaid and the
+// session saved. Returns the transition, -1 when it could not be taken.
 static int install(const char *name) {
   char old[CORE_WID_LEN];
   strcpy(old, live_wid());
   size_t n = fixture(name, BYTES);
-  if (!core_plan_store(FP, BYTES, n)) return -1;
-  if (!core_plan_decode(BYTES, n, &NEW_PLAN)) return -1;
-  M.plan = NEW_PLAN;
-  core_outbox_confirm(FP, &M.h, &M.plan, &M.ss);
-  M.live = core_overlay(&M.plan, FP, &M.h, &M.ss, own_tmpl, NULL);
-  int tr = core_plan_transition(old, &M.plan, M.live, &M.ss);
-  core_session_for(&M.ss, M.live != LIVE_NONE ? M.plan.workout.id : "");
-  core_session_save(FP, &M.ss);
-  return tr;
+  if (!core_plan_install(FP, BYTES, n, &M.plan)) return -1;
+  return core_plan_show(FP, &M.h, &M.ss, &M.plan, &M.live, old, own_tmpl, NULL);
 }
 
 // Start the plan's routine: its template saved for this Start, then the start event.
@@ -504,6 +497,277 @@ TEST(stale_start_left_by_discard) {
   CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w2") == 0);
 }
 
+// --- Task 6: the exchange, as the app runs it (app_sync, app_on_plan, app_on_ack) -----------------
+
+static CoreLink L;
+static uint8_t ASSEMBLY[CORE_PLAN_MAX];
+static int SETTLED;
+
+static bool sync_begin(uint32_t now) {
+  L.buf = ASSEMBLY;
+  return core_link_begin(&L, &M.ss, FP, &M.h, now);
+}
+static bool pick_begin(uint32_t now) {
+  L.buf = ASSEMBLY;
+  return core_link_begin_pick(&L, &M.ss, FP, &M.h, now);
+}
+
+static void take_plan(void) {
+  switch (core_link_plan_use(&L)) {
+  case USE_INSTALL: {
+    char old[CORE_WID_LEN];
+    strcpy(old, live_wid());
+    if (!core_plan_install(FP, L.buf, L.len, &M.plan)) return;
+    core_plan_show(FP, &M.h, &M.ss, &M.plan, &M.live, old, own_tmpl, NULL);
+    L.plan_ok = true;
+    break;
+  }
+  case USE_KEEP:
+  case USE_DEBUG:
+    L.plan_ok = true;
+    break;
+  case USE_TEMPLATE:
+    core_pick_take(FP, &M.h, &M.ss, &M.plan, L.buf, L.len);
+    break;
+  default:
+    break;
+  }
+}
+
+static int deliver(CoreMsg *m) {
+  int r = core_link_on_message(&L, m);
+  if (r & LK_PLAN_READY) take_plan();
+  if (r & LK_ACK) {
+    SETTLED = core_link_settle(&L, &M.h, m->ack);
+    if (SETTLED) core_outbox_settle(FP, &M.h, SETTLED);
+  }
+  return r;
+}
+static CoreMsg js(uint32_t batch, uint16_t has) {
+  CoreMsg m;
+  memset(&m, 0, sizeof m);
+  m.has = MSG_BATCH | has;
+  m.batch = batch;
+  return m;
+}
+static int js_link(uint32_t b, int link, uint32_t pair) {
+  CoreMsg m = js(b, MSG_LINK | MSG_PAIR);
+  m.link = link;
+  m.pair = pair;
+  return deliver(&m);
+}
+static int js_part(uint32_t b, int part, int parts, const uint8_t *bytes, size_t n) {
+  CoreMsg m = js(b, MSG_PART | MSG_PARTS | MSG_PLAN);
+  m.part = part;
+  m.parts = parts;
+  m.plan = bytes;
+  m.plan_len = n;
+  return deliver(&m);
+}
+static int js_plan(uint32_t b, const uint8_t *bytes, size_t n) {
+  int parts = (int)((n + CORE_PART_MAX - 1) / CORE_PART_MAX), r = 0;
+  for (int i = 0; i < parts; i++) {
+    size_t at = (size_t)i * CORE_PART_MAX;
+    r = js_part(b, i, parts, bytes + at, n - at < CORE_PART_MAX ? n - at : CORE_PART_MAX);
+  }
+  return r;
+}
+static int js_ack(uint32_t b, const char *csv) {
+  CoreMsg m = js(b, MSG_ACK);
+  m.ack = csv;
+  SETTLED = -1;
+  return deliver(&m);
+}
+
+static void reseal(uint8_t *b, size_t n) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i + 4 < n; i++) { h ^= b[i]; h *= 16777619u; }
+  b[n - 4] = (uint8_t)h; b[n - 3] = (uint8_t)(h >> 8); b[n - 2] = (uint8_t)(h >> 16); b[n - 1] = (uint8_t)(h >> 24);
+}
+
+// The stored plan is still `name`'s.
+static bool stored_is(const char *name) {
+  static uint8_t A[CORE_PLAN_MAX + 16], B[CORE_PLAN_MAX + 16];
+  size_t na = fixture(name, A), nb = core_plan_load(FP, B, sizeof B);
+  return na == nb && memcmp(A, B, na) == 0;
+}
+
+// on_active, then three ticks: pb-3, pb-4, pb-5.
+static void three_unsent(void) {
+  on_active();
+  CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);
+  CHECK(tick(1, 0, SIDE_NONE, 6000, 8, T0 + 60) == OB_OK);
+  CHECK(tick(2, 0, SIDE_NONE, 6000, 8, T0 + 120) == OB_OK);
+}
+
+TEST(lost_reply_then_retry_settles_exactly) {
+  three_unsent();
+  CHECK(sync_begin(T0 + 130) && L.sent_n == 3);
+  uint32_t b1 = L.batch;
+  CHECK(core_link_expired(&L, T0 + 160));  // no answer in 30 s
+  core_link_cancel(&L);
+  CHECK(tick(3, 0, SIDE_NONE, 6000, 8, T0 + 170) == OB_OK);  // pb-6
+  CHECK(sync_begin(T0 + 180) && L.batch == b1 + 1 && L.sent_n == 4);
+  CHECK(strcmp(L.sent_ids[0], "pb-3") == 0 && strcmp(L.sent_ids[3], "pb-6") == 0);  // every unsent one again
+  size_t n = fixture("plan-active", BYTES);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY && L.plan_ok);
+  CHECK(js_ack(L.batch, "pb-3,pb-4,pb-5") == LK_ACK && SETTLED == 3);  // the server took three
+  CHECK(M.h.end - M.h.sent == 1);
+  CoreEvent e;
+  CHECK(core_outbox_read(FP, &M.h, M.h.sent, &e) && strcmp(e.id, "pb-6") == 0);
+  launch();
+  CHECK(M.h.end - M.h.sent == 1);  // as stored
+}
+
+TEST(stale_answer_ignored_during_next) {
+  on_active();
+  CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);  // pb-3
+  CHECK(sync_begin(T0));
+  uint32_t b1 = L.batch;
+  core_link_cancel(&L);  // it timed out
+  CHECK(sync_begin(T0 + 40));
+  uint32_t b2 = L.batch;
+  size_t n = fixture("plan-newer", BYTES);
+  CHECK(js_link(b2, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_part(b2, 0, 2, BYTES, 1000) == 0);
+  static uint8_t OLD[CORE_PLAN_MAX + 16];
+  size_t no = fixture("plan-untick", OLD);
+  uint32_t sent = M.h.sent;
+  CHECK(js_link(b1, LINK_OK, 7) == 0);  // exchange 1's answer, late
+  CHECK(js_plan(b1, OLD, no) == 0);
+  CHECK(js_ack(b1, "pb-3") == 0);
+  CHECK(L.batch == b2 && L.active && L.next == 1 && L.len == 1000 && memcmp(ASSEMBLY, BYTES, 1000) == 0);
+  CHECK(M.h.sent == sent && stored_is("plan-active"));
+  CHECK(js_part(b2, 1, 2, BYTES + 1000, n - 1000) == LK_PLAN_READY && stored_is("plan-newer"));
+  CHECK(js_ack(b2, "pb-3") == LK_ACK && SETTLED == 1);
+}
+
+TEST(ack_prefix_only) {
+  three_unsent();
+  CHECK(sync_begin(T0 + 130));
+  size_t n = fixture("plan-active", BYTES);
+  js_link(L.batch, LINK_OK, 7);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY);
+  CHECK(js_ack(L.batch, "pb-3,pb-5") == LK_ACK && SETTLED == 1);
+  CHECK(M.h.end - M.h.sent == 2);
+}
+
+TEST(empty_ack_settles_nothing) {
+  three_unsent();
+  CHECK(sync_begin(T0 + 130));
+  size_t n = fixture("plan-active", BYTES);
+  js_link(L.batch, LINK_OK, 7);
+  js_plan(L.batch, BYTES, n);
+  uint32_t sent = M.h.sent;
+  CHECK(js_ack(L.batch, "") == LK_ACK && SETTLED == 0 && !L.active);
+  CHECK(js_ack(L.batch, "pb-3") == 0 && M.h.sent == sent);
+}
+
+TEST(repeated_ack_settles_once) {
+  three_unsent();
+  CHECK(sync_begin(T0 + 130));
+  size_t n = fixture("plan-active", BYTES);
+  js_link(L.batch, LINK_OK, 7);
+  js_plan(L.batch, BYTES, n);
+  CHECK(js_ack(L.batch, "pb-3") == LK_ACK && SETTLED == 1);
+  uint32_t sent = M.h.sent;
+  CHECK(js_ack(L.batch, "pb-3") == 0 && M.h.sent == sent);
+}
+
+TEST(no_snapshot_still_settles) {
+  three_unsent();
+  CHECK(sync_begin(T0 + 130));
+  size_t n = fixture("plan-null", BYTES);
+  js_link(L.batch, LINK_OK, 7);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY && L.plan_ok);
+  CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w1") == 0 && is_done(0, 1));  // the old plan kept
+  CHECK(stored_is("plan-active"));
+  CHECK(js_ack(L.batch, "pb-3,pb-4,pb-5") == LK_ACK && SETTLED == 3 && M.h.sent == M.h.end);
+}
+
+TEST(pick_answer_takes_template_only) {
+  on_active();
+  uint8_t acked = M.plan.n_acked;
+  CHECK(pick_begin(T0));
+  size_t n = fixture("plan-other", BYTES);
+  static CoreWorkout T;
+  CHECK(core_plan_decode_template(BYTES, n, &T));
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_plan(L.batch, BYTES, n) == (LK_PLAN_READY | LK_DONE));
+  CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w1") == 0 && M.plan.n_acked == acked);
+  CHECK(strcmp(M.plan.template_.name, T.name) == 0);
+  CHECK(stored_is("plan-active"));
+  CHECK(core_own_load(FP, "", TMP, sizeof TMP) == n);
+}
+
+TEST(cancelled_pick_ignores_late_parts) {
+  on_active();
+  char name[CORE_NAME_LEN];
+  strcpy(name, M.plan.template_.name);
+  CHECK(pick_begin(T0));
+  size_t n = fixture("plan-other", BYTES);
+  js_link(L.batch, LINK_OK, 7);
+  CHECK(js_part(L.batch, 0, 2, BYTES, 400) == 0);
+  core_link_cancel(&L);  // Back on "Asking your phone…"
+  CHECK(js_part(L.batch, 1, 2, BYTES + 400, n - 400) == 0);
+  CHECK(strcmp(M.plan.template_.name, name) == 0 && core_own_load(FP, "", TMP, sizeof TMP) == 0);
+}
+
+TEST(plan_of_other_pairing_not_installed) {
+  three_unsent();
+  CHECK(sync_begin(T0 + 130));
+  size_t n = fixture("plan-newer", BYTES);
+  BYTES[2] = 9;
+  reseal(BYTES, n);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY && !L.plan_ok);
+  CHECK(stored_is("plan-active") && row(0, 1)->w == 6000);
+  uint32_t sent = M.h.sent;
+  CHECK(js_ack(L.batch, "pb-3") == LK_ACK && SETTLED == 0 && M.h.sent == sent);
+}
+
+TEST(plan_failure_settles_nothing) {
+  for (int how = 0; how < 2; how++) {
+    three_unsent();
+    CHECK(sync_begin(T0 + 130));
+    size_t n = fixture("plan-newer", BYTES);
+    if (how == 0) {
+      BYTES[30] ^= 1;  // the checksum fails
+    } else {
+      // the plan store's last write, the pointer, fails: counted on a copy of the storage first
+      static FakeValue SAVED[FAKE_KEYS];
+      memcpy(SAVED, FAKE, sizeof FAKE);
+      int before = fake_writes;
+      CHECK(core_plan_store(FP, BYTES, n));
+      int writes = fake_writes - before;
+      memcpy(FAKE, SAVED, sizeof FAKE);
+      fake_fail_once = fake_writes + writes;
+    }
+    js_link(L.batch, LINK_OK, 7);
+    CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY && !L.plan_ok);
+    fake_fail_once = 0;
+    CHECK(stored_is("plan-active") && strcmp(M.plan.workout.id, "w1") == 0 && row(0, 1)->w == 6000);
+    uint32_t sent = M.h.sent;
+    CHECK(js_ack(L.batch, "pb-3") == LK_ACK && SETTLED == 0 && M.h.sent == sent);
+    launch();
+    CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w1") == 0);
+  }
+}
+
+TEST(tick_during_exchange_not_settled) {
+  on_active();
+  CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);       // pb-3
+  CHECK(tick(1, 0, SIDE_NONE, 6000, 8, T0 + 60) == OB_OK);  // pb-4
+  CHECK(sync_begin(T0 + 70) && L.sent_n == 2);
+  CHECK(tick(2, 0, SIDE_NONE, 6000, 8, T0 + 80) == OB_OK);  // pb-5, during the exchange
+  size_t n = fixture("plan-active", BYTES);
+  js_link(L.batch, LINK_OK, 7);
+  js_plan(L.batch, BYTES, n);
+  CHECK(js_ack(L.batch, "pb-3,pb-4,pb-5") == LK_ACK && SETTLED == 2);
+  CHECK(M.h.end - M.h.sent == 1);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   RUN(offline_start_ticks_survive_cuts);
@@ -520,6 +784,17 @@ int main(void) {
   RUN(untick_on_phone_sticks);
   RUN(phone_ends_workout_detected);
   RUN(pairing_change_prompts_then_sends);
+  RUN(lost_reply_then_retry_settles_exactly);
+  RUN(stale_answer_ignored_during_next);
+  RUN(ack_prefix_only);
+  RUN(empty_ack_settles_nothing);
+  RUN(repeated_ack_settles_once);
+  RUN(no_snapshot_still_settles);
+  RUN(pick_answer_takes_template_only);
+  RUN(cancelled_pick_ignores_late_parts);
+  RUN(plan_of_other_pairing_not_installed);
+  RUN(plan_failure_settles_nothing);
+  RUN(tick_during_exchange_not_settled);
   printf("%d failed\n", failures);
   return failures ? 1 : 0;
 }

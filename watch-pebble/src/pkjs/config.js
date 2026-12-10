@@ -1,0 +1,63 @@
+// config.js: the settings page the Pebble app opens for this watch app. It is a data: URL, so no web
+// server is needed, and it hands back what was chosen through "pebblejs://close#<json>".
+//
+// PEBBLE: Pebble.openURL shows the page when "Settings" is tapped (the 'showConfiguration' event);
+// the answer arrives in 'webviewclosed' as e.response, "CANCELLED" or empty when the page was closed.
+
+const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ESCAPES[c])
+
+function stateText (o) {
+  if (o.state === 'failed') return 'That code did not work. Make a new one in openGym and try again.'
+  if (o.paired) return o.name ? 'Paired with ' + o.name + '.' : 'Paired.'
+  return 'Not paired yet. In openGym, open Settings, Watches, Zepp OS watch, Pair a watch, and type the code here.'
+}
+
+// The page's own script: each button closes the page with what it means.
+const SCRIPT = [
+  'function close (o) { location.href = "pebblejs://close#" + encodeURIComponent(JSON.stringify(o)) }',
+  'function val (id) { return document.getElementById(id).value.trim() }',
+  'document.getElementById("pair").onclick = function () { close({ server: val("server"), code: val("code") }) }',
+  'var u = document.getElementById("unpair"); if (u) u.onclick = function () { close({ unpair: true }) }',
+  'document.getElementById("setdebug").onclick = function () { close({ debug: val("debug") }) }',
+].join('\n')
+
+const STYLE = 'body{font:16px sans-serif;margin:16px;max-width:30em}label{display:block;margin:12px 0 4px}' +
+  'input{width:100%;box-sizing:border-box;font-size:16px;padding:8px}button{font-size:16px;padding:10px 16px;margin:16px 8px 0 0}' +
+  'details{margin-top:32px;color:#666}'
+
+/** The page, for { server, paired, name, state: 'paired' | 'none' | 'failed' }. */
+function configUrl (o) {
+  const html = '<!DOCTYPE html><html><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1"><title>openGym</title>' +
+    '<style>' + STYLE + '</style></head><body>' +
+    '<h1>openGym</h1>' +
+    '<p id="state">' + esc(stateText(o)) + '</p>' +
+    '<label for="server">Your openGym address</label>' +
+    '<input id="server" type="url" autocapitalize="none" autocorrect="off" placeholder="gym.example.com" value="' + esc(o.server) + '">' +
+    '<label for="code">Pairing code</label>' +
+    '<input id="code" autocapitalize="characters" autocomplete="off" autocorrect="off">' +
+    '<button id="pair">Pair</button>' +
+    (o.paired ? '<button id="unpair">Unpair</button>' : '') +
+    '<details><summary>For testing</summary><label for="debug">Test code</label>' +
+    '<input id="debug" autocapitalize="none" autocomplete="off" autocorrect="off"><button id="setdebug">Set</button></details>' +
+    '<script>' + SCRIPT + '</script></body></html>'
+  return 'data:text/html;charset=utf-8,' + encodeURIComponent(html)
+}
+
+/** What the page handed back: { server, code }, { unpair: true }, { debug }, or null (closed, or not ours). */
+function parseConfigResponse (str) {
+  if (typeof str !== 'string' || !str) return null
+  let text = str
+  try { text = decodeURIComponent(str) } catch (e) { text = str }
+  let o
+  try { o = JSON.parse(text) } catch (e) { return null }
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return null
+  if (o.unpair === true) return { unpair: true }
+  if (typeof o.debug === 'string') return { debug: o.debug.trim() }
+  const server = typeof o.server === 'string' ? o.server.trim() : ''
+  const code = typeof o.code === 'string' ? o.code.trim() : ''
+  return server && code ? { server: server, code: code } : null
+}
+
+module.exports = { configUrl: configUrl, parseConfigResponse: parseConfigResponse }

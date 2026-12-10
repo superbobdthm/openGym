@@ -677,7 +677,9 @@ bool core_own_running(const CorePersist *p, const CoreOutboxHeader *h, const Cor
   CoreEvent e;
   for (uint32_t pos = h->first; pos < h->end; pos++) {
     if (!read_event(p, pos, &e) || e.confirmed) continue;
-    if (e.type == EV_START && !plan_shows(plan, e.wid) && ss->adopted != core_fnv(e.wid) && !core_is_ended(ss, plan, e.wid))
+    // A Start the phone runs was adopted by the confirm before this (so the plan as the overlay left
+    // it, with the own workout in the phone's place, gives the same answer as the phone's own plan).
+    if (e.type == EV_START && ss->adopted != core_fnv(e.wid) && !core_is_ended(ss, plan, e.wid))
       copy_str(out, CORE_WID_LEN, e.wid);
     else if (ends(e.type) && strcmp(e.wid, out) == 0)
       out[0] = 0;
@@ -1012,3 +1014,142 @@ bool core_pair_resolve(const CorePersist *p, CoreOutboxHeader *h, CoreSession *s
   return true;
 }
 
+
+// --- The exchange with the phone half (Task 6) ------------------------------------------------------
+
+// The next exchange number, stored before anything is sent: after a relaunch an answer to an earlier
+// exchange still carries an older number, and is never taken for the new one's.
+static bool next_batch(CoreSession *ss, const CorePersist *p) {
+  if (ss->prompt) return false;  // the pairing question comes first
+  uint32_t was = ss->batch;
+  ss->batch = was + 1 ? was + 1 : 1;  // 0 is JS's "unasked"
+  if (core_session_save(p, ss)) return true;
+  ss->batch = was;
+  return false;
+}
+
+static void link_start(CoreLink *l, const CoreSession *ss, const CoreOutboxHeader *h, int kind, uint32_t now) {
+  uint8_t *buf = l->buf;
+  memset(l, 0, sizeof *l);
+  l->buf = buf;
+  l->batch = ss->batch;
+  l->pair = h->pair;
+  l->sent_from = h->sent;
+  l->kind = (uint8_t)kind;
+  l->deadline = now + CORE_LINK_SECONDS;
+  l->active = true;
+}
+
+bool core_link_begin(CoreLink *l, CoreSession *ss, const CorePersist *p, const CoreOutboxHeader *h, uint32_t now) {
+  if (!next_batch(ss, p)) return false;
+  link_start(l, ss, h, XCH_SYNC, now);
+  CoreEvent e;
+  for (uint32_t pos = h->sent; pos < h->end && l->sent_n < CORE_BATCH_MAX; pos++) {
+    if (!read_event(p, pos, &e)) break;  // the rest wait behind one that cannot be read
+    copy_str(l->sent_ids[l->sent_n++], CORE_ID_LEN, e.id);
+  }
+  return true;
+}
+
+bool core_link_begin_pick(CoreLink *l, CoreSession *ss, const CorePersist *p, const CoreOutboxHeader *h, uint32_t now) {
+  if (!next_batch(ss, p)) return false;
+  link_start(l, ss, h, XCH_PICK, now);
+  return true;
+}
+
+void core_link_cancel(CoreLink *l) { l->active = false; }
+
+bool core_link_expired(const CoreLink *l, uint32_t now) { return l->active && now >= l->deadline; }
+
+static int link_end(CoreLink *l, int bits) {
+  l->active = false;
+  return bits | LK_DONE;
+}
+static int link_fail(CoreLink *l, int bits) { return link_end(l, bits | LK_FAILED); }
+
+static int link_part(CoreLink *l, const CoreMsg *m) {
+  const uint16_t need = MSG_PART | MSG_PARTS | MSG_PLAN;
+  if ((m->has & need) != need || !l->linked || !l->buf) return link_fail(l, 0);
+  if (l->next > 0 && m->part >= 0 && m->part < l->next && m->parts == l->parts) return 0;  // one it has: sent again
+  if (m->parts < 1 || m->parts > CORE_PARTS_MAX || (l->next > 0 && m->parts != l->parts) || m->part != l->next)
+    return link_fail(l, 0);
+  if (!m->plan || m->plan_len == 0 || m->plan_len > CORE_PART_MAX || l->len + m->plan_len > CORE_PLAN_MAX)
+    return link_fail(l, 0);
+  memcpy(l->buf + l->len, m->plan, m->plan_len);
+  l->len += m->plan_len;
+  l->parts = (uint8_t)m->parts;
+  l->next++;
+  if (l->next < l->parts) return 0;
+  return l->kind == XCH_PICK ? link_end(l, LK_PLAN_READY) : LK_PLAN_READY;  // a sync's ACK is still to come
+}
+
+int core_link_on_message(CoreLink *l, const CoreMsg *m) {
+  if (!l->active || !(m->has & MSG_BATCH) || m->batch != l->batch) return 0;
+  if (m->has & MSG_LINK) {
+    if (l->linked) return 0;  // a status again: the first stands
+    l->linked = true;
+    l->link = (uint8_t)(m->link == LINK_OK || m->link == LINK_UNPAIRED ? m->link : LINK_AWAY);
+    l->link_pair = (m->has & MSG_PAIR) ? m->pair : 0;
+    if (l->link == LINK_AWAY) return link_fail(l, LK_STATUS);
+    // unpaired, or paired to another account than these events': JS asked the server nothing
+    if (l->link == LINK_UNPAIRED || l->link_pair != l->pair) return link_end(l, LK_STATUS);
+    return LK_STATUS;
+  }
+  if (m->has & MSG_PART) return link_part(l, m);
+  if (m->has & MSG_ACK) return l->kind == XCH_SYNC && m->ack ? LK_ACK : link_fail(l, 0);
+  if (m->has & MSG_PICKED) return l->kind == XCH_PICK ? link_end(l, LK_PICK_MISSING) : link_fail(l, 0);
+  return 0;
+}
+
+int core_link_plan_use(const CoreLink *l) {
+  if (!l->buf || l->parts == 0 || l->next != l->parts || !core_plan_decode(l->buf, l->len, NULL)) return USE_BAD;
+  const uint8_t *b = l->buf;
+  uint32_t pair = (uint32_t)b[2] | (uint32_t)b[3] << 8 | (uint32_t)b[4] << 16 | (uint32_t)b[5] << 24;
+  if (pair != l->pair) return USE_BAD;  // JS re-paired during the exchange: not these events' account
+  uint8_t flags = b[1];
+  if (l->kind == XCH_PICK)
+    return (flags & PLAN_HAS_TEMPLATE) && !(flags & (PLAN_DEBUG | PLAN_NO_SNAPSHOT)) ? USE_TEMPLATE : USE_BAD;
+  if (flags & PLAN_DEBUG) return USE_DEBUG;
+  if (flags & PLAN_NO_SNAPSHOT) return USE_KEEP;
+  return USE_INSTALL;
+}
+
+int core_link_settle(CoreLink *l, const CoreOutboxHeader *h, const char *csv) {
+  bool ok = l->active && l->kind == XCH_SYNC && l->plan_ok && csv && l->pair == h->pair && l->sent_from == h->sent;
+  l->active = false;
+  if (!ok) return 0;
+  int n = 0;
+  const char *c = csv;
+  while (n < l->sent_n && *c) {
+    size_t k = strlen(l->sent_ids[n]);
+    if (strncmp(c, l->sent_ids[n], k) != 0 || (c[k] != ',' && c[k] != 0)) break;
+    c += k;
+    if (*c == ',') c++;
+    n++;
+  }
+  return n;
+}
+
+bool core_plan_install(const CorePersist *p, const uint8_t *bytes, size_t len, CorePlan *plan) {
+  // checked whole before anything is written: a plan that does not hold changes nothing
+  if (!core_plan_decode(bytes, len, NULL) || !core_plan_store(p, bytes, len)) return false;
+  return core_plan_decode(bytes, len, plan);
+}
+
+int core_plan_show(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, CorePlan *plan, int *live,
+                   const char *old_wid, CoreOwnTemplate own_template, void *ctx) {
+  core_outbox_confirm(p, h, plan, ss);  // against the phone's workout, before the overlay replaces it
+  *live = core_overlay(plan, p, h, ss, own_template, ctx);
+  int tr = core_plan_transition(old_wid, plan, *live, ss);
+  core_session_for(ss, *live != LIVE_NONE ? plan->workout.id : "");
+  core_session_save(p, ss);
+  return tr;
+}
+
+bool core_pick_take(const CorePersist *p, const CoreOutboxHeader *h, const CoreSession *ss, CorePlan *plan,
+                    const uint8_t *bytes, size_t len) {
+  char own[CORE_WID_LEN];
+  if (core_own_running(p, h, plan, ss, own) || !core_plan_decode_template(bytes, len, NULL)) return false;
+  if (!core_own_store(p, bytes, len, "")) return false;
+  return core_plan_decode_template(bytes, len, &plan->template_);
+}
