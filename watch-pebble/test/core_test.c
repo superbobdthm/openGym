@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "core.h"
+#include "fake_persist.h"
 
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
@@ -692,6 +693,458 @@ TEST(decode_template_only) {
   CHECK(!core_plan_decode_template(BUF, n, &T));
 }
 
+// --- Task 5: what the watch keeps -----------------------------------------------------------------
+
+static const CorePersist *FP = &FAKE_PERSIST;
+static CoreOutboxHeader H;
+
+static void ob_new(void) {
+  fake_reset();
+  memset(&H, 0, sizeof H);
+  strcpy(H.prefix, "pb");
+  H.pair = 7;
+}
+
+static int add_ev(int type, const char *wid, const char *sid, int ei, int si, int side, uint32_t at) {
+  CoreEvent ev;
+  memset(&ev, 0, sizeof ev);
+  ev.type = (uint8_t)type;
+  strcpy(ev.wid, wid);
+  if (sid) strcpy(ev.sid, sid);
+  snprintf(ev.ex_id, sizeof ev.ex_id, "ex%d", ei);
+  ev.ei = (uint8_t)ei;
+  ev.si = (uint8_t)si;
+  ev.side = (uint8_t)side;
+  ev.at = at;
+  ev.has = HAS_R;
+  ev.r = 5;
+  return core_outbox_append(FP, &H, &ev);
+}
+static int add_set(int ei, int si) { return add_ev(EV_SET_DONE, "w1", NULL, ei, si, SIDE_NONE, 100); }
+
+static CoreEvent EVR;
+static CoreEvent *ev_at(uint32_t pos) {
+  memset(&EVR, 0, sizeof EVR);
+  if (fake_read(KEY_EVENTS + pos % CORE_OUTBOX_MAX, &EVR, sizeof EVR) != (int)sizeof EVR) EVR.type = 0;
+  return &EVR;
+}
+static void mark_confirmed(uint32_t pos) {
+  CoreEvent e = *ev_at(pos);
+  e.confirmed = 1;
+  fake_write(KEY_EVENTS + pos % CORE_OUTBOX_MAX, &e, sizeof e);
+}
+static bool same_header(const CoreOutboxHeader *a, const CoreOutboxHeader *b) {
+  return a->first == b->first && a->sent == b->sent && a->end == b->end && a->seq == b->seq &&
+         a->pair == b->pair && strcmp(a->prefix, b->prefix) == 0;
+}
+
+// A plan whose workout `wid` has n entries ex0.. of `sets` open rows.
+static void plan_with(const char *wid, int n, int sets) {
+  memset(&P, 0, sizeof P);
+  P.flags = PLAN_HAS_WORKOUT;
+  strcpy(P.workout.id, wid);
+  P.workout.n_entries = (uint8_t)n;
+  for (int i = 0; i < n; i++) {
+    snprintf(P.workout.entries[i].ex_id, CORE_EXID_LEN, "ex%d", i);
+    P.workout.entries[i].n_sets = (uint8_t)sets;
+  }
+}
+
+TEST(append_full_refuses_set_keeps_finish) {
+  ob_new();
+  int n = 0;
+  while (add_set(0, 0) == OB_OK) n++;
+  CHECK(n == 596);
+  CHECK(add_set(0, 0) == OB_FULL);
+  CHECK(add_ev(EV_START, "w2", NULL, 0, 0, 0, 1) == OB_FULL);
+  CHECK(add_ev(EV_FINISH, "w1", NULL, 0, 0, 0, 1) == OB_OK);  // the last slots
+  CHECK(add_ev(EV_DISCARD, "w1", NULL, 0, 0, 0, 1) == OB_OK);
+  CHECK(H.end - H.first == 598 && H.sent == 0);
+  ob_new();
+  for (int i = 0; i < 591; i++) add_set(0, 0);
+  CHECK(add_ev(EV_START, "w2", NULL, 0, 0, 0, 1) == OB_OK);  // a start leaves room for finishes
+  CHECK(add_ev(EV_START, "w3", NULL, 0, 0, 0, 1) == OB_FULL);
+}
+
+TEST(append_reclaims_confirmed_first) {
+  ob_new();
+  for (int i = 0; i < 500; i++) add_set(0, 0);
+  CHECK(core_outbox_settle(FP, &H, 500));
+  for (uint32_t i = 0; i < 10; i++) mark_confirmed(i);
+  CHECK(add_set(0, 0) == OB_OK);
+  CHECK(H.first == 10 && H.sent == 500 && H.end == 501);
+  CoreOutboxHeader d;
+  CHECK(core_outbox_load(FP, &d));
+  CHECK(same_header(&d, &H));
+  for (int i = 0; i < 100; i++) CHECK(add_set(0, 0) == OB_OK);  // short of room, accepted ones give way
+  CHECK(H.end == 601 && H.end - H.first <= 551);
+  CHECK(H.first <= H.sent);
+}
+
+TEST(append_never_drops_live_start) {
+  ob_new();
+  CHECK(add_ev(EV_START, "watch-pb-1", NULL, 0, 0, 0, 1) == OB_OK);
+  for (int i = 0; i < 595; i++) add_set(0, 0);
+  CHECK(core_outbox_settle(FP, &H, 596));
+  CHECK(add_set(0, 0) == OB_FULL);  // the unconfirmed start holds the front
+  CHECK(H.first == 0);
+  CHECK(ev_at(0)->type == EV_START);
+  CHECK(add_ev(EV_FINISH, "watch-pb-1", NULL, 0, 0, 0, 1) == OB_OK);
+}
+
+TEST(append_failed_write_changes_nothing) {
+  ob_new();
+  add_set(0, 0);
+  add_set(0, 1);
+  CoreOutboxHeader before = H, d;
+  CoreEvent ev;
+  memset(&ev, 0, sizeof ev);
+  ev.type = EV_SET_DONE;
+  fake_fail_once = fake_writes + 1;  // the event's own value
+  CHECK(core_outbox_append(FP, &H, &ev) == OB_FAIL);
+  CHECK(same_header(&H, &before));
+  CHECK(core_outbox_load(FP, &d) && same_header(&d, &before));
+  fake_fail_once = fake_writes + 2;  // the header after it
+  CHECK(core_outbox_append(FP, &H, &ev) == OB_FAIL);
+  CHECK(same_header(&H, &before));
+  CHECK(core_outbox_load(FP, &d) && same_header(&d, &before));
+  CHECK(add_set(0, 2) == OB_OK);
+  CHECK(H.end == 3 && H.seq == 3);
+}
+
+TEST(append_after_failed_header_keeps_old_event) {
+  ob_new();
+  for (int i = 0; i < 596; i++) add_ev(EV_SET_DONE, "w1", NULL, 0, 0, 0, (uint32_t)i + 1);
+  for (int i = 0; i < 4; i++) add_ev(EV_FINISH, "w1", NULL, 0, 0, 0, 1000);
+  CHECK(H.end == 600);
+  CHECK(core_outbox_settle(FP, &H, 600));
+  for (uint32_t i = 0; i < 10; i++) mark_confirmed(i);
+  // the next event goes into slot 0, still position 0's while the header on disk names it
+  fake_fail_once = fake_writes + 1;  // the header that would free it
+  CHECK(add_set(0, 0) == OB_FAIL);
+  CoreOutboxHeader d;
+  CHECK(core_outbox_load(FP, &d) && d.first == 0);
+  CHECK(ev_at(0)->at == 1 && ev_at(0)->type == EV_SET_DONE);  // intact
+  fake_fail_once = fake_writes + 2;  // header written, the event's value fails
+  CHECK(add_set(0, 0) == OB_FAIL);
+  CHECK(core_outbox_load(FP, &d) && d.first == H.first && d.first >= 50);  // memory follows what is on disk
+  CHECK(d.end == 600 && H.end == 600);
+  CHECK(add_set(0, 0) == OB_OK);
+  CHECK(core_outbox_load(FP, &d) && d.end == 601 && same_header(&d, &H));
+}
+
+TEST(counts_row_once_and_lifecycle) {
+  ob_new();
+  int us, uo, ac;
+  add_ev(EV_START, "watch-pb-1", NULL, 0, 0, 0, 1);
+  add_ev(EV_SET_DONE, "watch-pb-1", NULL, 1, 0, SIDE_L, 2);
+  add_ev(EV_SET_DONE, "watch-pb-1", NULL, 1, 0, SIDE_R, 3);
+  add_ev(EV_SET_DONE, "watch-pb-1", NULL, 0, 0, SIDE_NONE, 4);
+  add_ev(EV_SET_DONE, "watch-pb-1", "p0-0", 0, 0, SIDE_NONE, 5);  // the same row again, by its id now
+  core_outbox_counts(FP, &H, &us, &uo, &ac);
+  CHECK(us == 2 && uo == 1 && ac == 0);
+  core_outbox_settle(FP, &H, 2);
+  core_outbox_counts(FP, &H, &us, &uo, &ac);
+  CHECK(us == 2 && uo == 0 && ac == 2);
+  core_outbox_settle(FP, &H, 3);
+  core_outbox_counts(FP, &H, &us, &uo, &ac);
+  CHECK(us == 0 && uo == 0 && ac == 5);
+  for (uint32_t i = 0; i < 5; i++) mark_confirmed(i);
+  core_outbox_counts(FP, &H, &us, &uo, &ac);
+  CHECK(ac == 0);
+  add_ev(EV_FINISH, "watch-pb-1", NULL, 0, 0, 0, 6);
+  core_outbox_counts(FP, &H, &us, &uo, &ac);
+  CHECK(us == 0 && uo == 1);
+}
+
+TEST(confirm_by_acked_persists) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  S.wid_hash = core_fnv("w1");
+  add_ev(EV_SET_DONE, "w1", NULL, 0, 0, 0, 100);  // pb-1: not shown yet
+  add_ev(EV_SET_DONE, "w1", NULL, 0, 1, 0, 100);  // pb-2
+  core_outbox_settle(FP, &H, 2);
+  plan_with("w1", 1, 2);
+  P.n_acked = 1;
+  strcpy(P.acked[0], "pb-2");
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 1);
+  CHECK(ev_at(1)->confirmed == 1 && ev_at(0)->confirmed == 0);
+  CHECK(H.first == 0);
+  P.n_acked = 0;  // the id has left the 80
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 0);
+  CHECK(ev_at(1)->confirmed == 1);
+  CHECK(core_overlay(&P, FP, &H, &S, NULL, NULL) == LIVE_PHONE);
+  CHECK(P.workout.entries[0].sets[0].flags & SET_DONE);    // re-applied
+  CHECK(!(P.workout.entries[0].sets[1].flags & SET_DONE)); // confirmed: the phone's row stands
+}
+
+TEST(confirm_by_side_stamp) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  S.wid_hash = core_fnv("w1");
+  add_ev(EV_SET_DONE, "w1", NULL, 0, 0, SIDE_L, 4);
+  add_ev(EV_SET_DONE, "w1", NULL, 0, 0, SIDE_R, 4);
+  add_ev(EV_SET_DONE, "w1", NULL, 0, 1, SIDE_NONE, 4);
+  add_ev(EV_SET_DONE, "w1", NULL, 0, 1, SIDE_NONE, 9);  // later than the phone's stamp
+  core_outbox_settle(FP, &H, 4);
+  plan_with("w1", 1, 2);
+  P.workout.entries[0].sets[0].flags = SET_SIDES | SET_R_DONE;
+  P.workout.entries[0].sets[0].at = 5000;
+  P.workout.entries[0].sets[1].flags = SET_DONE;
+  P.workout.entries[0].sets[1].at = 5000;
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 2);
+  CHECK(ev_at(0)->confirmed == 0);  // the left side is not done there
+  CHECK(ev_at(1)->confirmed == 1);
+  CHECK(ev_at(2)->confirmed == 1);
+  CHECK(ev_at(3)->confirmed == 0);  // newer than the phone's
+  P.workout.entries[0].sets[1].at = 0;  // done there with no stamp: the phone's stands
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 1);
+  CHECK(ev_at(3)->confirmed == 1);
+}
+
+TEST(confirm_not_by_order) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  S.wid_hash = core_fnv("watch-pb-1");
+  add_ev(EV_START, "watch-pb-1", NULL, 0, 0, 0, 1);
+  add_ev(EV_SET_DONE, "watch-pb-1", NULL, 0, 0, 0, 2);  // pb-2
+  core_outbox_settle(FP, &H, 2);
+  plan_with("w2", 1, 1);
+  P.n_acked = 1;
+  strcpy(P.acked[0], "pb-2");
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 1);
+  CHECK(ev_at(0)->confirmed == 0 && ev_at(1)->confirmed == 1);
+  CHECK(H.first == 0);
+  plan_with("w3", 1, 1);  // an old workout of the watch's, not live and not the phone's: let go
+  add_ev(EV_SET_DONE, "old", NULL, 0, 0, 0, 3);
+  core_outbox_settle(FP, &H, 1);
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 1);
+  CHECK(ev_at(2)->confirmed == 1);
+}
+
+TEST(confirm_keeps_unsent) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  add_ev(EV_SET_DONE, "old", NULL, 0, 0, 0, 1);
+  plan_with("w1", 1, 1);
+  P.n_acked = 1;
+  strcpy(P.acked[0], "pb-1");
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 0);
+  CHECK(ev_at(0)->confirmed == 0);
+  CHECK(H.sent == 0 && H.end == 1);
+}
+
+static CoreWorkout OWN_T;
+static bool own_from_global(const char *wid, CoreWorkout *out, void *ctx) {
+  (void)wid; (void)ctx;
+  *out = OWN_T;
+  return true;
+}
+
+TEST(end_event_ends_only_its_workout) {
+  plan_with("B", 1, 1);
+  memset(&S, 0, sizeof S);
+  CoreEvent ev;
+  memset(&ev, 0, sizeof ev);
+  ev.type = EV_DISCARD;
+  strcpy(ev.wid, "A");
+  CHECK(core_apply_event(&P, LIVE_PHONE, &ev, &S, NULL, NULL) == LIVE_PHONE);
+  ev.type = EV_FINISH;
+  CHECK(core_apply_event(&P, LIVE_PHONE, &ev, &S, NULL, NULL) == LIVE_PHONE);
+  strcpy(ev.wid, "B");
+  CHECK(core_apply_event(&P, LIVE_PHONE, &ev, &S, NULL, NULL) == LIVE_OVER);
+  CHECK(core_apply_event(&P, LIVE_NONE, &ev, &S, NULL, NULL) == LIVE_NONE);
+}
+
+TEST(ended_workout_not_revived) {
+  memset(&S, 0, sizeof S);
+  core_mark_finished(&S, "A");
+  ob_new();
+  plan_with("A", 1, 1);
+  CHECK(core_is_ended(&S, &P, "A"));
+  CHECK(core_overlay(&P, FP, &H, &S, NULL, NULL) == LIVE_NONE);
+  CHECK(P.workout.n_entries == 0);
+  plan_with("C", 1, 1);
+  P.n_discarded = 1;
+  strcpy(P.discarded[0], "C");
+  CHECK(core_overlay(&P, FP, &H, &S, NULL, NULL) == LIVE_NONE);
+  memset(&OWN_T, 0, sizeof OWN_T);
+  OWN_T.n_entries = 1;
+  OWN_T.entries[0].n_sets = 1;
+  add_ev(EV_START, "A", NULL, 0, 0, 0, 1);  // its start still in the outbox
+  plan_with("w9", 1, 1);
+  CHECK(core_overlay(&P, FP, &H, &S, own_from_global, NULL) == LIVE_PHONE);
+  CHECK(strcmp(P.workout.id, "w9") == 0);
+  add_ev(EV_START, "D", NULL, 0, 0, 0, 2);  // a start not ended is rebuilt
+  CHECK(core_overlay(&P, FP, &H, &S, own_from_global, NULL) == LIVE_OWN);
+  CHECK(strcmp(P.workout.id, "D") == 0);
+  core_mark_finished(&S, "A");  // already there: not twice
+  const char *more[] = { "x1", "x2", "x3", "x4" };
+  for (int i = 0; i < 4; i++) core_mark_finished(&S, more[i]);
+  CHECK(core_is_ended(&S, NULL, "A"));
+  core_mark_finished(&S, "x5");
+  CHECK(!core_is_ended(&S, NULL, "A"));  // a ring of five
+  CHECK(core_is_ended(&S, NULL, "x1") && core_is_ended(&S, NULL, "x5"));
+}
+
+TEST(session_one_value_roundtrip) {
+  fake_reset();
+  memset(&S, 0, sizeof S);
+  S.wid_hash = 11; S.adopted = 12; S.batch = 13; S.pair = 14; S.sel_row = 15;
+  S.n_skips = 2; S.skips[0] = 21; S.skips[1] = 22; S.rest_end = 31; S.rest_total = 90;
+  S.rest_changed_ms = 1800000000123ull; S.rest_gen = 5; S.wakeup_id = -1; S.hr_sum = 999; S.hr_n = 9;
+  core_mark_finished(&S, "A");
+  int before = fake_writes;
+  CHECK(core_session_save(FP, &S));
+  CHECK(fake_writes == before + 1);
+  static CoreSession L;
+  memset(&L, 0x55, sizeof L);
+  CHECK(core_session_load(FP, &L));
+  CHECK(memcmp(&L, &S, sizeof S) == 0);
+  FAKE[KEY_SESSION].data[0] ^= 0xff;  // another layout
+  CHECK(!core_session_load(FP, &L));
+  fake_reset();
+  CHECK(!core_session_load(FP, &L));
+}
+
+TEST(session_for_other_workout_starts_over) {
+  memset(&S, 0, sizeof S);
+  core_session_for(&S, "A");
+  CHECK(S.wid_hash == core_fnv("A"));
+  core_skip(&S, 77);
+  S.sel_row = 5; S.rest_end = 100; S.rest_total = 90; S.rest_left = 30; S.rest_paused = 1; S.edit_reps = 1;
+  S.hr_sum = 500; S.hr_n = 4; S.hr_max = 150; S.batch = 9; S.pair = 7; S.rest_gen = 3; S.adopted = 44;
+  core_mark_finished(&S, "Z");
+  core_session_for(&S, "A");  // the same workout: kept
+  CHECK(S.n_skips == 1 && S.sel_row == 5 && S.hr_n == 4);
+  core_session_for(&S, "B");
+  CHECK(S.wid_hash == core_fnv("B"));
+  CHECK(S.n_skips == 0 && S.sel_row == 0 && S.rest_end == 0 && S.rest_total == 0 && S.rest_left == 0);
+  CHECK(S.rest_paused == 0 && S.edit_reps == 0 && S.hr_sum == 0 && S.hr_n == 0 && S.hr_max == 0);
+  CHECK(S.batch == 9 && S.pair == 7 && S.rest_gen == 3 && S.adopted == 44);
+  CHECK(core_is_ended(&S, NULL, "Z"));
+  core_session_for(&S, "");
+  CHECK(S.wid_hash == 0);
+}
+
+TEST(adopt_keys_moves_skips_to_sids) {
+  make(2, 2);
+  CHECK(core_skip(&S, core_row_key(&W, 0, 1)));
+  S.sel_row = core_row_key(&W, 1, 0);
+  CHECK(core_pass_entry(&S, &W, 1));
+  // the phone's copy: the same rows, with ids
+  strcpy(W.entries[0].sets[0].sid, "p0-0"); strcpy(W.entries[0].sets[1].sid, "p0-1");
+  strcpy(W.entries[1].sets[0].sid, "p1-0"); strcpy(W.entries[1].sets[1].sid, "p1-1");
+  core_adopt_keys(&S, &W);
+  CHECK(core_is_skipped(&S, core_fnv("p0-1")));
+  CHECK(!core_is_skipped(&S, core_fnv("ex0#0#1")));
+  CHECK(S.sel_row == core_fnv("p1-0"));
+  CHECK(core_is_passed(&S, &W, 1));  // passes do not depend on set ids
+  CHECK(core_set_index(&W, &S, 0, -1) == 0);
+  CHECK(S.n_skips == 2);
+}
+
+TEST(own_store_tied_to_wid) {
+  size_t n = load("plan-asleep.bin");
+  static uint8_t OUT[CORE_PLAN_MAX];
+  fake_reset();
+  CHECK(core_own_store(FP, BUF, n, "watch-pb-1"));
+  CHECK(core_own_load(FP, "watch-pb-1", OUT, sizeof OUT) == n && memcmp(OUT, BUF, n) == 0);
+  CHECK(core_own_load(FP, "watch-pb-2", OUT, sizeof OUT) == 0);
+  CHECK(core_own_load(FP, "", OUT, sizeof OUT) == 0);
+  // a cut before the pointer: no template for anybody
+  int k = fake_writes;
+  CHECK(core_own_store(FP, BUF, n, "watch-pb-2"));
+  int per_store = fake_writes - k;
+  fake_reset();
+  CHECK(core_own_store(FP, BUF, n, "watch-pb-1"));
+  fake_cut_at = fake_writes + per_store;  // the last write, the pointer
+  CHECK(!core_own_store(FP, BUF, n, "watch-pb-2"));
+  CHECK(core_own_load(FP, "watch-pb-1", OUT, sizeof OUT) == 0);
+  CHECK(core_own_load(FP, "watch-pb-2", OUT, sizeof OUT) == 0);
+  // a picked template, claimed by the Start
+  fake_reset();
+  CHECK(core_own_store(FP, BUF, n, ""));
+  CHECK(core_own_load(FP, "watch-pb-3", OUT, sizeof OUT) == 0);
+  CHECK(core_own_claim(FP, "watch-pb-3"));
+  CHECK(core_own_load(FP, "watch-pb-3", OUT, sizeof OUT) == n);
+  CHECK(core_own_claim(FP, "watch-pb-3"));
+  CHECK(!core_own_claim(FP, "watch-pb-4"));
+  // the plan in use as the template
+  fake_reset();
+  CHECK(core_plan_store(FP, BUF, n));
+  CHECK(core_own_copy_active(FP, "watch-pb-5"));
+  CHECK(core_own_load(FP, "watch-pb-5", OUT, sizeof OUT) == n && memcmp(OUT, BUF, n) == 0);
+}
+
+TEST(plan_store_ab_survives_cut) {
+  static uint8_t P1[CORE_PLAN_MAX], P2[CORE_PLAN_MAX], OUT[CORE_PLAN_MAX];
+  size_t n1 = load("plan-asleep.bin");
+  memcpy(P1, BUF, n1);
+  size_t n2 = load("plan-active.bin");
+  memcpy(P2, BUF, n2);
+  static FakeValue SAVED[FAKE_KEYS];
+  fake_reset();
+  CHECK(core_plan_load(FP, OUT, sizeof OUT) == 0);
+  CHECK(core_plan_store(FP, P1, n1));
+  memcpy(SAVED, FAKE, sizeof FAKE);
+  bool done = false;
+  for (int k = 1; k < 100 && !done; k++) {
+    memcpy(FAKE, SAVED, sizeof FAKE);
+    fake_writes = 0;
+    fake_cut_at = k;
+    fake_fail_once = 0;
+    done = core_plan_store(FP, P2, n2);
+    fake_cut_at = 0;
+    size_t n = core_plan_load(FP, OUT, sizeof OUT);
+    CHECK((n == n1 && memcmp(OUT, P1, n1) == 0) || (n == n2 && memcmp(OUT, P2, n2) == 0));
+    CHECK(done == (n == n2));
+  }
+  CHECK(done);
+}
+
+TEST(plan_store_writes_only_changed_values) {
+  static uint8_t P3[CORE_PLAN_MAX], OUT[CORE_PLAN_MAX];
+  fake_reset();
+  size_t na = load("plan-active.bin");
+  memcpy(P3, BUF, na);
+  CHECK(core_plan_store(FP, BUF, na));  // slot A
+  size_t nb = load("plan-asleep.bin");
+  CHECK(core_plan_store(FP, BUF, nb));  // slot B
+  CHECK(P3[51] == 8);
+  // one set's flags: entry 0's second row of plan-active, found by its sid "s2"
+  size_t at = 0;
+  for (size_t i = 0; i + 3 < na; i++) if (P3[i] == 2 && P3[i + 1] == 's' && P3[i + 2] == '2' && P3[i + 3] == 0) { at = i; break; }
+  CHECK(at > 0);
+  P3[at + 3 + 8] |= SET_DONE;  // after the sid: 8 bytes of stamp, then the flags
+  memcpy(BUF, P3, na);
+  reseal(na);
+  memcpy(P3, BUF, na);
+  CHECK(core_plan_decode(P3, na, &P));
+  CHECK(P.workout.entries[0].sets[1].flags & SET_DONE);
+  int before = fake_writes;
+  CHECK(core_plan_store(FP, P3, na));
+  CHECK(fake_writes - before <= 3);
+  CHECK(core_plan_load(FP, OUT, sizeof OUT) == na && memcmp(OUT, P3, na) == 0);
+}
+
+TEST(transition_cases) {
+  memset(&S, 0, sizeof S);
+  plan_with("A", 1, 1);
+  CHECK(core_plan_transition("A", &P, LIVE_PHONE, &S) == 0);
+  CHECK(core_plan_transition("", &P, LIVE_PHONE, &S) == 0);
+  CHECK(core_plan_transition("A", &P, LIVE_OWN, &S) == 0);   // own and unconfirmed: still ours
+  CHECK(core_plan_transition("A", &P, LIVE_OVER, &S) == 2);  // its finish in the outbox
+  memset(&P, 0, sizeof P);
+  CHECK(core_plan_transition("A", &P, LIVE_NONE, &S) == 1);  // A → none
+  plan_with("B", 1, 1);
+  CHECK(core_plan_transition("A", &P, LIVE_PHONE, &S) == 1); // A → B
+  core_mark_finished(&S, "A");
+  CHECK(core_plan_transition("A", &P, LIVE_PHONE, &S) == 2); // finished here
+  memset(&P, 0, sizeof P);
+  CHECK(core_plan_transition("A", &P, LIVE_NONE, &S) == 2);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);  // a crash still shows the results before it
   RUN(set_index_first_open);
@@ -732,6 +1185,25 @@ int main(void) {
   RUN(plan_decode_paused);
   RUN(plan_decode_rejects);
   RUN(decode_template_only);
+  RUN(append_full_refuses_set_keeps_finish);
+  RUN(append_reclaims_confirmed_first);
+  RUN(append_never_drops_live_start);
+  RUN(append_failed_write_changes_nothing);
+  RUN(append_after_failed_header_keeps_old_event);
+  RUN(counts_row_once_and_lifecycle);
+  RUN(confirm_by_acked_persists);
+  RUN(confirm_by_side_stamp);
+  RUN(confirm_not_by_order);
+  RUN(confirm_keeps_unsent);
+  RUN(end_event_ends_only_its_workout);
+  RUN(ended_workout_not_revived);
+  RUN(session_one_value_roundtrip);
+  RUN(session_for_other_workout_starts_over);
+  RUN(adopt_keys_moves_skips_to_sids);
+  RUN(own_store_tied_to_wid);
+  RUN(plan_store_ab_survives_cut);
+  RUN(plan_store_writes_only_changed_values);
+  RUN(transition_cases);
   printf("%d failed\n", failures);
   return failures;
 }

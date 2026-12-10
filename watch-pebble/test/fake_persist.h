@@ -1,0 +1,51 @@
+// fake_persist.h: the watch's storage for the host tests, over an array. It counts writes and can
+// cut the power at the k-th write (that write and every later one fail, as if the watch died) or fail
+// one single write (a full flash, a busy bus: the next works again). Reads always work: after a cut
+// the test "relaunches" by reading back what got written.
+#pragma once
+
+#include <string.h>
+
+#include "core.h"
+
+#define FAKE_KEYS 1700
+
+typedef struct {
+  bool used;
+  uint16_t len;
+  uint8_t data[256];
+} FakeValue;
+
+static FakeValue FAKE[FAKE_KEYS];
+static int fake_writes;      // writes tried since fake_reset
+static int fake_cut_at;      // 0: never; else the write number that dies, with all after it
+static int fake_fail_once;   // 0: never; else the one write number that fails
+
+static void fake_reset(void) {
+  memset(FAKE, 0, sizeof FAKE);
+  fake_writes = fake_cut_at = fake_fail_once = 0;
+}
+
+static bool fake_write(uint32_t key, const void *data, size_t len) {
+  fake_writes++;
+  if (fake_cut_at && fake_writes >= fake_cut_at) return false;
+  if (fake_fail_once && fake_writes == fake_fail_once) return false;
+  if (key >= FAKE_KEYS || len > 256) return false;
+  FAKE[key].used = true;
+  FAKE[key].len = (uint16_t)len;
+  memcpy(FAKE[key].data, data, len);
+  return true;
+}
+
+static int fake_read(uint32_t key, void *buf, size_t len) {
+  if (key >= FAKE_KEYS || !FAKE[key].used) return -1;
+  size_t n = FAKE[key].len < len ? FAKE[key].len : len;
+  memcpy(buf, FAKE[key].data, n);
+  return (int)n;
+}
+
+static void fake_remove(uint32_t key) {
+  if (key < FAKE_KEYS && !(fake_cut_at && fake_writes >= fake_cut_at)) FAKE[key].used = false;
+}
+
+static const CorePersist FAKE_PERSIST = { fake_write, fake_read, fake_remove };

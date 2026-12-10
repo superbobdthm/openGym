@@ -16,13 +16,18 @@ uint32_t core_fnv(const char *s) {
   return h ? h : 1;  // 0 is kept for "none"
 }
 
+// A row's key by its place: "<ex_id>#<ei>#<si>".
+static uint32_t place_key(const char *ex_id, int ei, int si) {
+  char buf[CORE_EXID_LEN + 16];
+  snprintf(buf, sizeof buf, "%s#%d#%d", ex_id, ei, si);
+  return core_fnv(buf);
+}
+
 uint32_t core_row_key(const CoreWorkout *w, int ei, int si) {
   const CoreEntry *e = &w->entries[ei];
   const CoreSet *s = &e->sets[si];
   if (s->sid[0]) return core_fnv(s->sid);
-  char buf[CORE_EXID_LEN + 16];
-  snprintf(buf, sizeof buf, "%s#%d#%d", e->ex_id, ei, si);
-  return core_fnv(buf);
+  return place_key(e->ex_id, ei, si);
 }
 
 bool core_is_skipped(const CoreSession *ss, uint32_t key) {
@@ -229,7 +234,7 @@ void core_assign_id(CoreOutboxHeader *h, CoreEvent *ev) {
 }
 
 void core_start_from(CoreWorkout *dst, const CoreWorkout *tmpl, const char *wid, uint32_t at) {
-  *dst = *tmpl;
+  if (dst != tmpl) *dst = *tmpl;
   copy_str(dst->id, sizeof dst->id, wid);
   dst->start = at;
   dst->rest_state = REST_NONE;
@@ -504,4 +509,465 @@ bool core_plan_decode_template(const uint8_t *buf, size_t len, CoreWorkout *out)
   // checked whole first (buf[1] is the flags then), so `out` is only written when it will hold
   if (!plan_pass(buf, len, NULL, NULL) || !(buf[1] & PLAN_HAS_TEMPLATE)) return false;
   return plan_pass(buf, len, NULL, out);
+}
+
+// --- What the watch keeps (Task 5) ------------------------------------------------------------------
+
+#define SESSION_LAYOUT 1
+#define ROOM_SET (CORE_OUTBOX_MAX - 4)    // the last 4 slots are kept for Finish and Discard
+#define ROOM_START (CORE_OUTBOX_MAX - 8)  // and a Start leaves room for the finish it will need
+#define FREE_MIN 50                       // with fewer free slots, accepted events give way
+#define N_FINISHED ((int)(sizeof ((CoreSession *)0)->finished / sizeof ((CoreSession *)0)->finished[0]))
+
+_Static_assert(1 + sizeof(CoreSession) <= 256, "the session and its layout byte must fit one storage value");
+
+typedef struct { uint32_t slot, len; } PlanPtr;
+typedef struct { uint32_t len; char wid[CORE_WID_LEN]; } OwnPtr;
+
+bool core_live_running(int live) { return live == LIVE_PHONE || live == LIVE_OWN; }
+
+static uint64_t event_ms(const CoreEvent *e) { return (uint64_t)e->at * 1000u + e->ms; }
+static bool ends(int type) { return type == EV_FINISH || type == EV_DISCARD; }
+
+static bool plan_shows(const CorePlan *plan, const char *wid) {
+  return plan && (plan->flags & PLAN_HAS_WORKOUT) && wid[0] && strcmp(plan->workout.id, wid) == 0;
+}
+
+static bool in_acked(const CorePlan *plan, const char *id) {
+  if (!id[0]) return false;
+  for (int i = 0; i < plan->n_acked; i++)
+    if (strcmp(plan->acked[i], id) == 0) return true;
+  return false;
+}
+
+// The row an event names: by its sid when it has one (the page's rowOf), else by its place when
+// the exercise there is the same.
+static bool event_row(const CoreWorkout *w, const CoreEvent *e, int *ei, int *si) {
+  if (e->sid[0]) {
+    for (int i = 0; i < w->n_entries; i++)
+      for (int j = 0; j < w->entries[i].n_sets; j++)
+        if (strcmp(w->entries[i].sets[j].sid, e->sid) == 0) { *ei = i; *si = j; return true; }
+    return false;
+  }
+  if (e->ei >= w->n_entries || e->si >= w->entries[e->ei].n_sets) return false;
+  if (strcmp(w->entries[e->ei].ex_id, e->ex_id) != 0) return false;
+  *ei = e->ei;
+  *si = e->si;
+  return true;
+}
+
+// Whether the row already has the event's side done at the event's time or later: then that edit
+// is the newer one and wins. A row done with no time counts as newer (Zepp's applySnapshot).
+static bool row_has_it(const CoreSet *s, const CoreEvent *e) {
+  uint8_t need = SET_DONE;
+  if (e->side != SIDE_NONE && (s->flags & SET_SIDES)) need = e->side == SIDE_L ? SET_L_DONE : SET_R_DONE;
+  return (s->flags & need) && (s->at == 0 || s->at >= event_ms(e));
+}
+
+// --- The outbox
+
+static uint32_t slot_key(uint32_t pos) { return KEY_EVENTS + pos % CORE_OUTBOX_MAX; }
+
+static bool read_event(const CorePersist *p, uint32_t pos, CoreEvent *ev) {
+  if (p->read(slot_key(pos), ev, sizeof *ev) != (int)sizeof *ev) return false;
+  ev->id[sizeof ev->id - 1] = ev->wid[sizeof ev->wid - 1] = ev->ex_id[sizeof ev->ex_id - 1] = 0;
+  ev->sid[sizeof ev->sid - 1] = ev->rids[sizeof ev->rids - 1] = 0;
+  return true;
+}
+
+bool core_outbox_load(const CorePersist *p, CoreOutboxHeader *h) {
+  CoreOutboxHeader t;
+  if (p->read(KEY_OUTBOX, &t, sizeof t) != (int)sizeof t) return false;
+  if (t.first > t.sent || t.sent > t.end || t.end - t.first > CORE_OUTBOX_MAX) return false;
+  t.prefix[sizeof t.prefix - 1] = 0;
+  *h = t;
+  return true;
+}
+
+bool core_outbox_save(const CorePersist *p, const CoreOutboxHeader *h) { return p->write(KEY_OUTBOX, h, sizeof *h); }
+
+bool core_outbox_read(const CorePersist *p, const CoreOutboxHeader *h, uint32_t pos, CoreEvent *ev) {
+  return pos >= h->first && pos < h->end && read_event(p, pos, ev);
+}
+
+// A Start nothing has confirmed and no finish or discard followed: the watch's own open workout,
+// kept until the phone has it.
+static bool open_start(const CorePersist *p, const CoreOutboxHeader *h, uint32_t pos, const CoreEvent *ev) {
+  if (ev->type != EV_START || ev->confirmed) return false;
+  CoreEvent e;
+  for (uint32_t q = pos + 1; q < h->end; q++)
+    if (read_event(p, q, &e) && ends(e.type) && strcmp(e.wid, ev->wid) == 0) return false;
+  return true;
+}
+
+int core_outbox_append(const CorePersist *p, CoreOutboxHeader *h, CoreEvent *ev) {
+  CoreEvent e;
+  uint32_t first = h->first;
+  while (first < h->sent && read_event(p, first, &e) && e.confirmed) first++;
+  while (first < h->sent && CORE_OUTBOX_MAX - (h->end - first) < FREE_MIN) {
+    if (read_event(p, first, &e) && open_start(p, h, first, &e)) break;
+    first++;
+  }
+  uint32_t room = ev->type == EV_SET_DONE ? ROOM_SET : ev->type == EV_START ? ROOM_START : CORE_OUTBOX_MAX;
+  if (h->end + 1 - first > room) return OB_FULL;
+  CoreOutboxHeader nh = *h;
+  nh.first = first;
+  // When the stored header spans every slot, the new event's slot still holds the oldest event it
+  // names: the header that lets go of it is written first.
+  if (h->end - h->first == CORE_OUTBOX_MAX) {
+    if (!core_outbox_save(p, &nh)) return OB_FAIL;
+    h->first = first;  // memory follows what is stored
+  }
+  core_assign_id(&nh, ev);
+  ev->confirmed = 0;
+  if (!p->write(slot_key(nh.end), ev, sizeof *ev)) return OB_FAIL;
+  nh.end++;
+  if (!core_outbox_save(p, &nh)) return OB_FAIL;
+  *h = nh;
+  return OB_OK;
+}
+
+bool core_outbox_settle(const CorePersist *p, CoreOutboxHeader *h, int n) {
+  if (n <= 0) return true;
+  CoreOutboxHeader nh = *h;
+  uint32_t k = (uint32_t)n < h->end - h->sent ? (uint32_t)n : h->end - h->sent;
+  nh.sent += k;
+  if (!core_outbox_save(p, &nh)) return false;
+  *h = nh;
+  return true;
+}
+
+static uint32_t COUNTED[CORE_OUTBOX_MAX];  // rows counted so far (static: the watch's stack is small)
+
+void core_outbox_counts(const CorePersist *p, const CoreOutboxHeader *h, int *unsent_sets, int *unsent_other, int *accepted) {
+  int sets = 0, other = 0, acc = 0;
+  CoreEvent e;
+  for (uint32_t pos = h->first; pos < h->end; pos++) {
+    if (!read_event(p, pos, &e)) continue;
+    if (pos < h->sent) {
+      if (!e.confirmed) acc++;
+      continue;
+    }
+    if (e.type != EV_SET_DONE) {
+      other++;
+      continue;
+    }
+    // a row once: its two sides, and its events from before and after the phone gave it an id
+    char buf[CORE_WID_LEN + 16];
+    snprintf(buf, sizeof buf, "%s#%d#%d", e.wid, e.ei, e.si);
+    uint32_t k = core_fnv(buf);
+    bool seen = false;
+    for (int i = 0; i < sets && !seen; i++) seen = COUNTED[i] == k;
+    if (!seen) COUNTED[sets++] = k;
+  }
+  *unsent_sets = sets;
+  *unsent_other = other;
+  *accepted = acc;
+}
+
+// The watch's own running workout as the overlay finds it: the last Start the phone has not shown,
+// adopted or ended, with no finish or discard after it; "" when there is none.
+static void own_running(const CorePersist *p, const CoreOutboxHeader *h, const CorePlan *plan, const CoreSession *ss, char *out) {
+  out[0] = 0;
+  CoreEvent e;
+  for (uint32_t pos = h->first; pos < h->end; pos++) {
+    if (!read_event(p, pos, &e) || e.confirmed) continue;
+    if (e.type == EV_START && !plan_shows(plan, e.wid) && ss->adopted != core_fnv(e.wid) && !core_is_ended(ss, plan, e.wid))
+      copy_str(out, CORE_WID_LEN, e.wid);
+    else if (ends(e.type) && strcmp(e.wid, out) == 0)
+      out[0] = 0;
+  }
+}
+
+static bool mark_confirmed(const CorePersist *p, uint32_t pos, CoreEvent *e) {
+  e->confirmed = 1;
+  return p->write(slot_key(pos), e, sizeof *e);
+}
+
+int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePlan *plan, CoreSession *ss) {
+  int marked = 0;
+  bool ok = true;
+  CoreEvent e;
+  // What the phone shows: an acked id, a row done there at that time or later, a Start of the
+  // workout it runs (which adopts it).
+  for (uint32_t pos = h->first; ok && pos < h->sent; pos++) {
+    if (!read_event(p, pos, &e) || e.confirmed) continue;
+    bool shown = in_acked(plan, e.id);
+    if (e.type == EV_START && plan_shows(plan, e.wid)) {
+      shown = true;
+      uint32_t k = core_fnv(e.wid);
+      if (ss->adopted != k) {
+        ss->adopted = k;
+        if (ss->wid_hash == k) core_adopt_keys(ss, &plan->workout);
+      }
+    } else if (!shown && e.type == EV_SET_DONE && plan_shows(plan, e.wid)) {
+      int ei, si;
+      shown = event_row(&plan->workout, &e, &ei, &si) && row_has_it(&plan->workout.entries[ei].sets[si], &e);
+    }
+    if (shown) {
+      ok = mark_confirmed(p, pos, &e);
+      marked += ok;
+    }
+  }
+  // What belongs to no running workout, neither the phone's nor the watch's own.
+  char own[CORE_WID_LEN];
+  own_running(p, h, plan, ss, own);
+  for (uint32_t pos = h->first; ok && pos < h->sent; pos++) {
+    if (!read_event(p, pos, &e) || e.confirmed) continue;
+    if (plan_shows(plan, e.wid) || strcmp(e.wid, own) == 0) continue;
+    ok = mark_confirmed(p, pos, &e);
+    marked += ok;
+  }
+  uint32_t first = h->first;
+  while (first < h->sent && read_event(p, first, &e) && e.confirmed) first++;
+  if (first != h->first) {
+    CoreOutboxHeader nh = *h;
+    nh.first = first;
+    if (core_outbox_save(p, &nh)) *h = nh;
+  }
+  return marked;
+}
+
+// --- The session
+
+bool core_session_save(const CorePersist *p, const CoreSession *ss) {
+  uint8_t buf[1 + sizeof(CoreSession)];
+  buf[0] = SESSION_LAYOUT;
+  memcpy(buf + 1, ss, sizeof *ss);
+  return p->write(KEY_SESSION, buf, sizeof buf);
+}
+
+bool core_session_load(const CorePersist *p, CoreSession *ss) {
+  uint8_t buf[1 + sizeof(CoreSession)];
+  if (p->read(KEY_SESSION, buf, sizeof buf) != (int)sizeof buf || buf[0] != SESSION_LAYOUT) return false;
+  memcpy(ss, buf + 1, sizeof *ss);
+  if (ss->n_skips > CORE_MAX_SKIPS) ss->n_skips = CORE_MAX_SKIPS;
+  if (ss->finished_next >= N_FINISHED) ss->finished_next = 0;
+  return true;
+}
+
+void core_session_for(CoreSession *ss, const char *live_wid) {
+  uint32_t k = live_wid && live_wid[0] ? core_fnv(live_wid) : 0;
+  if (ss->wid_hash == k) return;
+  CoreSession keep = *ss;
+  memset(ss, 0, sizeof *ss);
+  ss->wid_hash = k;
+  ss->adopted = keep.adopted;
+  ss->batch = keep.batch;
+  ss->pair = keep.pair;
+  ss->prompt = keep.prompt;
+  ss->rest_gen = keep.rest_gen;
+  ss->wakeup_id = keep.wakeup_id;  // the app cancels the old rest's wakeup with it
+  memcpy(ss->finished, keep.finished, sizeof ss->finished);
+  ss->finished_next = keep.finished_next;
+}
+
+void core_mark_finished(CoreSession *ss, const char *wid) {
+  if (!wid || !wid[0]) return;
+  uint32_t k = core_fnv(wid);
+  for (int i = 0; i < N_FINISHED; i++)
+    if (ss->finished[i] == k) return;
+  ss->finished[ss->finished_next % N_FINISHED] = k;
+  ss->finished_next = (uint8_t)((ss->finished_next + 1) % N_FINISHED);
+}
+
+bool core_is_ended(const CoreSession *ss, const CorePlan *plan, const char *wid) {
+  if (!wid || !wid[0]) return false;
+  if (ss) {
+    uint32_t k = core_fnv(wid);
+    for (int i = 0; i < N_FINISHED; i++)
+      if (ss->finished[i] == k) return true;
+  }
+  if (plan)
+    for (int i = 0; i < plan->n_discarded; i++)
+      if (strcmp(plan->discarded[i], wid) == 0) return true;
+  return false;
+}
+
+void core_adopt_keys(CoreSession *ss, const CoreWorkout *w) {
+  for (int ei = 0; ei < w->n_entries; ei++) {
+    const CoreEntry *e = &w->entries[ei];
+    for (int si = 0; si < e->n_sets; si++) {
+      if (!e->sets[si].sid[0]) continue;
+      // the place key carries the exercise id: a key moves only where the same exercise is
+      uint32_t place = place_key(e->ex_id, ei, si), id = core_fnv(e->sets[si].sid);
+      for (int i = 0; i < ss->n_skips; i++)
+        if (ss->skips[i] == place) ss->skips[i] = id;
+      if (ss->sel_row == place) ss->sel_row = id;
+    }
+  }
+}
+
+// --- Plan storage
+
+static uint32_t plan_slot(uint32_t slot) { return slot ? KEY_SLOT_B : KEY_SLOT_A; }
+static bool fits_slot(size_t len) { return len > 0 && len <= (size_t)CORE_SLOT_VALUES * 256; }
+
+// `bytes` into the values from `key` on, leaving each value that already holds the same bytes.
+static bool write_values(const CorePersist *p, uint32_t key, const uint8_t *bytes, size_t len) {
+  uint8_t old[256];
+  for (size_t off = 0; off < len; off += 256, key++) {
+    size_t n = len - off < 256 ? len - off : 256;
+    if (p->read(key, old, sizeof old) == (int)n && memcmp(old, bytes + off, n) == 0) continue;
+    if (!p->write(key, bytes + off, n)) return false;
+  }
+  return true;
+}
+
+static bool read_values(const CorePersist *p, uint32_t key, uint8_t *buf, size_t len) {
+  for (size_t off = 0; off < len; off += 256, key++) {
+    size_t n = len - off < 256 ? len - off : 256;
+    if (p->read(key, buf + off, n) != (int)n) return false;
+  }
+  return true;
+}
+
+static bool read_plan_ptr(const CorePersist *p, PlanPtr *ptr) {
+  return p->read(KEY_PLAN_PTR, ptr, sizeof *ptr) == (int)sizeof *ptr && ptr->slot <= 1 && fits_slot(ptr->len);
+}
+
+static bool read_own_ptr(const CorePersist *p, OwnPtr *op) {
+  if (p->read(KEY_OWN_PTR, op, sizeof *op) != (int)sizeof *op) return false;
+  op->wid[sizeof op->wid - 1] = 0;
+  return fits_slot(op->len);
+}
+
+static bool write_own_ptr(const CorePersist *p, uint32_t len, const char *wid) {
+  OwnPtr op;
+  memset(&op, 0, sizeof op);
+  op.len = len;
+  copy_str(op.wid, sizeof op.wid, wid);
+  return p->write(KEY_OWN_PTR, &op, sizeof op);
+}
+
+bool core_plan_store(const CorePersist *p, const uint8_t *bytes, size_t len) {
+  if (!fits_slot(len)) return false;
+  PlanPtr cur;
+  uint32_t slot = read_plan_ptr(p, &cur) && cur.slot == 0 ? 1 : 0;
+  if (!write_values(p, plan_slot(slot), bytes, len)) return false;
+  PlanPtr ptr = { slot, (uint32_t)len };
+  return p->write(KEY_PLAN_PTR, &ptr, sizeof ptr);
+}
+
+size_t core_plan_load(const CorePersist *p, uint8_t *buf, size_t max) {
+  PlanPtr ptr;
+  if (!read_plan_ptr(p, &ptr) || ptr.len > max) return 0;
+  return read_values(p, plan_slot(ptr.slot), buf, ptr.len) ? ptr.len : 0;
+}
+
+bool core_own_store(const CorePersist *p, const uint8_t *bytes, size_t len, const char *wid) {
+  if (!fits_slot(len)) return false;
+  p->remove(KEY_OWN_PTR);
+  return write_values(p, KEY_OWN, bytes, len) && write_own_ptr(p, (uint32_t)len, wid);
+}
+
+bool core_own_copy_active(const CorePersist *p, const char *wid) {
+  PlanPtr ptr;
+  if (!read_plan_ptr(p, &ptr)) return false;
+  p->remove(KEY_OWN_PTR);
+  uint8_t buf[256];
+  uint32_t i = 0;
+  for (size_t off = 0; off < ptr.len; off += 256, i++) {
+    size_t n = ptr.len - off < 256 ? ptr.len - off : 256;
+    if (p->read(plan_slot(ptr.slot) + i, buf, n) != (int)n) return false;
+    if (!write_values(p, KEY_OWN + i, buf, n)) return false;
+  }
+  return write_own_ptr(p, ptr.len, wid);
+}
+
+bool core_own_claim(const CorePersist *p, const char *wid) {
+  OwnPtr op;
+  if (!read_own_ptr(p, &op)) return false;
+  if (strcmp(op.wid, wid) == 0) return true;
+  if (op.wid[0]) return false;
+  return write_own_ptr(p, op.len, wid);
+}
+
+size_t core_own_load(const CorePersist *p, const char *wid, uint8_t *buf, size_t max) {
+  OwnPtr op;
+  if (!read_own_ptr(p, &op) || strcmp(op.wid, wid) != 0 || op.len > max) return 0;
+  return read_values(p, KEY_OWN, buf, op.len) ? op.len : 0;
+}
+
+// --- The live workout
+
+int core_apply_event(CorePlan *plan, int live, const CoreEvent *ev, const CoreSession *ss,
+                     CoreOwnTemplate own_template, void *ctx) {
+  CoreWorkout *w = &plan->workout;
+  bool on_live = core_live_running(live) && strcmp(w->id, ev->wid) == 0;
+  switch (ev->type) {
+    case EV_START:
+      if (on_live || !ev->wid[0] || (ss && ss->adopted == core_fnv(ev->wid)) || core_is_ended(ss, plan, ev->wid)) return live;
+      if (!own_template || !own_template(ev->wid, w, ctx)) return live;
+      core_start_from(w, w, ev->wid, ev->at);
+      plan->flags |= PLAN_HAS_WORKOUT;
+      return LIVE_OWN;
+    case EV_SET_DONE: {
+      int ei, si;
+      if (!on_live || !event_row(w, ev, &ei, &si)) return live;
+      const CoreSet *s = &w->entries[ei].sets[si];
+      if (ev->side != SIDE_NONE && !(s->flags & SET_SIDES)) return live;
+      if (row_has_it(s, ev)) return live;
+      core_tick(w, ei, si, ev->side, ev->w, ev->r, ev->sec, ev->has, event_ms(ev));
+      return live;
+    }
+    case EV_FINISH:
+    case EV_DISCARD:
+      return on_live ? LIVE_OVER : live;
+    default:
+      return live;
+  }
+}
+
+int core_overlay(CorePlan *plan, const CorePersist *p, const CoreOutboxHeader *h, const CoreSession *ss,
+                 CoreOwnTemplate own_template, void *ctx) {
+  int live = LIVE_NONE;
+  if ((plan->flags & PLAN_HAS_WORKOUT) && !core_is_ended(ss, plan, plan->workout.id)) {
+    live = LIVE_PHONE;
+  } else {
+    memset(&plan->workout, 0, sizeof plan->workout);
+    plan->flags &= (uint8_t)~PLAN_HAS_WORKOUT;
+  }
+  CoreEvent e;
+  for (uint32_t pos = h->first; pos < h->end; pos++)
+    if (read_event(p, pos, &e) && !e.confirmed) live = core_apply_event(plan, live, &e, ss, own_template, ctx);
+  return live;
+}
+
+int core_plan_transition(const char *old_wid, const CorePlan *plan, int live, const CoreSession *ss) {
+  if (!old_wid || !old_wid[0]) return 0;
+  bool same = strcmp(plan->workout.id, old_wid) == 0;
+  if (same && core_live_running(live)) return 0;
+  if ((same && live == LIVE_OVER) || core_is_ended(ss, NULL, old_wid)) return 2;
+  return 1;
+}
+
+// --- Pairing
+
+int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair) {
+  if (pair == h->pair) {
+    ss->prompt = 0;
+    return PAIR_SAME;
+  }
+  if (h->sent != h->end) {
+    ss->prompt = 1;
+    return PAIR_PROMPT;
+  }
+  CoreOutboxHeader nh = *h;
+  nh.first = nh.sent;  // what the old pairing's server took is not this one's to confirm
+  nh.pair = pair;
+  if (!core_outbox_save(p, &nh)) return PAIR_FAIL;
+  *h = nh;
+  ss->prompt = 0;
+  return PAIR_ADOPTED;
+}
+
+bool core_pair_resolve(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair, bool send) {
+  CoreOutboxHeader nh = *h;
+  nh.pair = pair;
+  if (!send) nh.first = nh.sent = nh.end;  // the owner chose to delete them
+  if (!core_outbox_save(p, &nh)) return false;
+  *h = nh;
+  ss->prompt = 0;
+  return true;
 }

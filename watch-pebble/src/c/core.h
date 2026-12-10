@@ -221,3 +221,70 @@ enum { RT_PHONE_ONLY = 1 };  // a routine the watch cannot start (its ids do not
 bool core_plan_decode(const uint8_t *buf, size_t len, CorePlan *out);
 // Only the template (a routine picked on the watch); false when the plan has none.
 bool core_plan_decode_template(const uint8_t *buf, size_t len, CoreWorkout *out);
+
+// --- What the watch keeps: outbox, session, plan storage, overlay, pairing (Task 5) --------------
+//
+// PEBBLE: storage is a small key-value store of values up to 256 bytes each. Every value here is
+// written whole or not at all, and the order of writes is chosen so a power cut between any two
+// leaves something the next launch can read back as a whole state, old or new.
+
+enum { OB_OK = 0, OB_FULL = 1, OB_FAIL = 2 };
+enum { LIVE_NONE = 0, LIVE_PHONE = 1, LIVE_OWN = 2, LIVE_OVER = 3 };
+enum { PAIR_SAME = 0, PAIR_ADOPTED = 1, PAIR_PROMPT = 2, PAIR_FAIL = 3 };  // FAIL: a write failed, nothing changed
+enum {
+  KEY_VERSION = 1, KEY_PLAN_PTR = 2, KEY_OWN_PTR = 3, KEY_SESSION = 10, KEY_OUTBOX = 20,
+  KEY_SLOT_A = 100, KEY_SLOT_B = 300, KEY_OWN = 500, KEY_EVENTS = 1000,
+};
+#define CORE_SLOT_VALUES 200  // 256-byte values per plan slot: 51,200 bytes for a plan of at most 40,000
+
+// Fills `out` with the template saved for the watch Start of `wid`; false (and `out` untouched) when
+// there is none.
+typedef bool (*CoreOwnTemplate)(const char *wid, CoreWorkout *out, void *ctx);
+
+bool core_live_running(int live);  // LIVE_PHONE or LIVE_OWN
+
+// The outbox: events in order; [first, sent) the server accepted, [sent, end) are unsent.
+bool core_outbox_load(const CorePersist *p, CoreOutboxHeader *h);
+bool core_outbox_save(const CorePersist *p, const CoreOutboxHeader *h);
+// Appends `ev` (its id assigned here). OB_FULL when there is no room for its kind; OB_FAIL when a
+// write failed, and then the outbox is as it was.
+int core_outbox_append(const CorePersist *p, CoreOutboxHeader *h, CoreEvent *ev);
+bool core_outbox_read(const CorePersist *p, const CoreOutboxHeader *h, uint32_t pos, CoreEvent *ev);
+// The server took the next n unsent events: one header write.
+bool core_outbox_settle(const CorePersist *p, CoreOutboxHeader *h, int n);
+// For the waiting line: unsent sets (a row once), other unsent events (Start, Finish, Discard), and
+// accepted events the phone has not shown yet.
+void core_outbox_counts(const CorePersist *p, const CoreOutboxHeader *h, int *unsent_sets, int *unsent_other, int *accepted);
+// Marks the accepted events the plan shows as confirmed (written into each), records a watch start the
+// plan shows as adopted, then lets go of confirmed events at the front. Returns how many it marked.
+int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePlan *plan, CoreSession *ss);
+
+// The session: one storage value.
+bool core_session_save(const CorePersist *p, const CoreSession *ss);
+bool core_session_load(const CorePersist *p, CoreSession *ss);
+void core_session_for(CoreSession *ss, const char *live_wid);  // another workout's session starts over
+void core_mark_finished(CoreSession *ss, const char *wid);
+bool core_is_ended(const CoreSession *ss, const CorePlan *plan, const char *wid);
+// A watch-started workout seen with the phone's set ids: skips and the selection made by position
+// move to those rows' ids (`w` is the phone's copy, in the same order as the watch's own).
+void core_adopt_keys(CoreSession *ss, const CoreWorkout *w);
+
+// Plan bytes in two slots, a pointer written last; the own template in a third.
+bool core_plan_store(const CorePersist *p, const uint8_t *bytes, size_t len);
+size_t core_plan_load(const CorePersist *p, uint8_t *buf, size_t max);
+bool core_own_store(const CorePersist *p, const uint8_t *bytes, size_t len, const char *wid);
+bool core_own_copy_active(const CorePersist *p, const char *wid);  // the plan in use, as Start's template
+bool core_own_claim(const CorePersist *p, const char *wid);
+size_t core_own_load(const CorePersist *p, const char *wid, uint8_t *buf, size_t max);
+
+// The live workout: the plan's, with what the watch did and the phone has not shown yet.
+int core_overlay(CorePlan *plan, const CorePersist *p, const CoreOutboxHeader *h, const CoreSession *ss,
+                 CoreOwnTemplate own_template, void *ctx);
+int core_apply_event(CorePlan *plan, int live, const CoreEvent *ev, const CoreSession *ss,
+                     CoreOwnTemplate own_template, void *ctx);
+// What became of the workout that was live (old_wid): 0 the same, 1 ended on the phone, 2 ended here.
+int core_plan_transition(const char *old_wid, const CorePlan *plan, int live, const CoreSession *ss);
+
+// Pairing: the pairing number JS reports. Unsent events of another pairing wait for the owner.
+int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair);
+bool core_pair_resolve(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair, bool send);
