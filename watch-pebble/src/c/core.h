@@ -44,7 +44,8 @@ typedef struct {
   char sid[CORE_SID_LEN];
   uint64_t at;
   int32_t w, wl, wr;
-  int16_t r, rl, rr, sec;
+  int32_t r;  // a per-side row's reps are its sides' sum, which can pass a side's range
+  int16_t rl, rr, sec;
   uint8_t flags, has;
 } CoreSet;
 
@@ -59,7 +60,8 @@ typedef struct {
   int32_t step;
   int32_t best_w;
   int16_t best_r, best_sec;
-  uint8_t n_sets, more_sets;  // more_sets: rows cut by CORE_MAX_SETS
+  uint8_t n_sets;
+  uint16_t more_sets;  // rows cut by CORE_MAX_SETS
   CoreSet sets[CORE_MAX_SETS];
 } CoreEntry;
 
@@ -74,7 +76,8 @@ typedef struct {
   uint64_t phone_rest_end_ms, rest_at_ms;
   uint8_t cur;
   int16_t rest_s;
-  uint8_t n_entries, more_entries;
+  uint8_t n_entries;
+  uint16_t more_entries;
   CoreEntry entries[CORE_MAX_ENTRIES];
 } CoreWorkout;
 
@@ -91,7 +94,8 @@ typedef struct {
   uint32_t pair;
   CoreWorkout workout;    // after the overlay: the live workout
   CoreWorkout template_;  // today's routine, or the picked one
-  uint8_t n_others, more_others;
+  uint8_t n_others;
+  uint16_t more_others;
   CoreRoutine others[CORE_MAX_ROUTINES];
   uint8_t n_acked;
   char acked[CORE_MAX_ACKED][CORE_ID_LEN];
@@ -150,8 +154,9 @@ typedef struct {
   uint16_t sets;
   int64_t volume;
   uint32_t duration_s;
-  uint8_t prs, hr_avg, hr_max, cut_entries;
-  uint16_t cut_sets;
+  uint8_t prs, hr_avg, hr_max;
+  uint16_t cut_entries;
+  uint32_t cut_sets;
 } CoreSummary;
 
 // Storage behind a small interface, so the tests can cut the power after any write.

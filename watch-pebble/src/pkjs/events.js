@@ -7,8 +7,10 @@
 // become the page's plain numbers. Only ES2015 and CommonJS: the SDK's bundler is webpack 1.
 
 const KEYS = ['T', 'ID', 'WID', 'AT', 'MS', 'EX', 'EI', 'SI', 'SID', 'SIDE', 'W', 'R', 'SEC', 'HRA', 'HRM', 'RIDS']
-const TYPES = { 1: 'start', 2: 'setDone', 3: 'finish', 4: 'discard' }
-const SIDES = { 1: 'L', 2: 'R' }
+const TYPES = [null, 'start', 'setDone', 'finish', 'discard']
+const SIDES = [null, 'L', 'R']
+const MAX_ENTRIES = 24, MAX_SETS = 12  // the watch's caps (core.h)
+const SID_RE = /^[A-Za-z0-9_-]{1,40}$/  // the page's (watch-sync.js): any other sid is refused there
 
 /** The event fields of an AppMessage payload, by name; a field the watch did not send is undefined. */
 function fromMessage (payload) {
@@ -17,10 +19,10 @@ function fromMessage (payload) {
   return c
 }
 
-const isNum = v => typeof v === 'number' && isFinite(v)
-const isIndex = v => isNum(v) && v >= 0 && Math.floor(v) === v
+// A whole number from lo to hi, as the watch's C types hold them.
+const isInt = (v, lo, hi) => typeof v === 'number' && Math.floor(v) === v && v >= lo && v <= hi
+const optInt = (v, lo, hi) => v === undefined || isInt(v, lo, hi)
 const isText = v => typeof v === 'string' && v.length > 0
-const optNum = v => v === undefined || isNum(v)
 
 /**
  * The JSON event for a compact one, or null when it is malformed (the watch only makes valid
@@ -28,13 +30,15 @@ const optNum = v => v === undefined || isNum(v)
  */
 function toJson (c) {
   if (!c) return null
-  const type = TYPES[c.T]
-  if (!type || !isText(c.ID) || !isText(c.WID) || !isNum(c.AT) || c.AT <= 0 || !optNum(c.MS)) return null
+  const type = isInt(c.T, 1, 4) ? TYPES[c.T] : null
+  if (!type || !isText(c.ID) || !isText(c.WID) || !isInt(c.AT, 1, 0xffffffff) || !optInt(c.MS, 0, 999)) return null
   const ev = { id: c.ID, type: type, wid: c.WID }
   const at = c.AT * 1000 + (c.MS || 0)
   if (type === 'start') {
     if (!isText(c.RIDS)) return null
-    ev.routineIds = c.RIDS.split(',')
+    const rids = c.RIDS.split(',')
+    for (let i = 0; i < rids.length; i++) if (!rids[i]) return null
+    ev.routineIds = rids
     ev.at = at
     return ev
   }
@@ -42,15 +46,17 @@ function toJson (c) {
     ev.at = at
     return ev
   }
-  if (!isText(c.EX) || !isIndex(c.EI) || !isIndex(c.SI)) return null
-  if (!optNum(c.W) || !optNum(c.R) || !optNum(c.SEC) || !optNum(c.HRA) || !optNum(c.HRM)) return null
-  if (c.SIDE !== undefined && c.SIDE !== 0 && !SIDES[c.SIDE]) return null
+  if (!isText(c.EX) || !isInt(c.EI, 0, MAX_ENTRIES - 1) || !isInt(c.SI, 0, MAX_SETS - 1)) return null
+  if (!optInt(c.W, 0, 0x7fffffff) || !optInt(c.R, 0, 32767) || !optInt(c.SEC, 0, 32767)) return null
+  if (!optInt(c.HRA, 0, 255) || !optInt(c.HRM, 0, 255) || !optInt(c.SIDE, 0, 2)) return null
+  if (c.SEC !== undefined && (c.W !== undefined || c.R !== undefined)) return null  // a hold sends seconds only
+  if (c.SID !== undefined && c.SID !== '' && !(typeof c.SID === 'string' && SID_RE.test(c.SID))) return null
   ev.exId = c.EX
   ev.entryIdx = c.EI
   ev.setIdx = c.SI
   ev.at = at
-  if (isText(c.SID)) ev.sid = c.SID
-  if (SIDES[c.SIDE]) ev.side = SIDES[c.SIDE]
+  if (c.SID) ev.sid = c.SID
+  if (c.SIDE) ev.side = SIDES[c.SIDE]
   if (c.W !== undefined) ev.w = c.W / 100
   if (c.R !== undefined) ev.r = c.R
   if (c.SEC !== undefined) ev.sec = c.SEC

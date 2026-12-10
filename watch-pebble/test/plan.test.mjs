@@ -22,14 +22,14 @@ function reader (bytes) {
   const set = () => { const s = { sid: str() }; s.at = u32() + u32() * 2 ** 32; s.flags = u8(); s.has = u8(); s.w = u32() | 0; s.wl = u32() | 0; s.wr = u32() | 0; s.r = u16() << 16 >> 16; s.rl = u16() << 16 >> 16; s.rr = u16() << 16 >> 16; s.sec = u16() << 16 >> 16; return s }
   const entry = () => {
     const e = { exId: str(), name: str(), last: str(), mode: u8(), flags: u8(), unit: u8(), group: u8(), restSec: u16() << 16 >> 16, step: u32() | 0, bestW: u32() | 0, bestR: u16(), bestSec: u16() }
-    const n = u8(); e.moreSets = u8(); e.sets = []
+    const n = u8(); e.moreSets = u16(); e.sets = []
     for (let i = 0; i < n; i++) e.sets.push(set())
     return e
   }
   const workout = () => {
     const w = { id: str(), name: str(), rids: str(), unit: u8(), flags: u8(), start: u32(), restState: u8(), restLeft: u16(), restTotal: u16() }
     w.restEnd = u32() + u32() * 2 ** 32; w.restAt = u32() + u32() * 2 ** 32; w.cur = u8(); w.restSec = u16() << 16 >> 16
-    const n = u8(); w.moreEntries = u8(); w.entries = []
+    const n = u8(); w.moreEntries = u16(); w.entries = []
     for (let i = 0; i < n; i++) w.entries.push(entry())
     return w
   }
@@ -37,7 +37,7 @@ function reader (bytes) {
     const out = { version: u8(), flags: u8(), pair: u32(), settings: u8(), streak: u8() }
     out.workout = out.flags & 1 ? workout() : null
     out.template = out.flags & 2 ? workout() : null
-    const n = u8(); out.moreOthers = u8(); out.others = []
+    const n = u8(); out.moreOthers = u16(); out.others = []
     for (let i = 0; i < n; i++) out.others.push({ name: str(), folder: str(), rids: str(), flags: u8() })
     out.acked = []; for (let i = 0, k = u8(); i < k; i++) out.acked.push(str())
     out.discarded = []; for (let i = 0, k = u8(); i < k; i++) out.discarded.push(str())
@@ -63,7 +63,7 @@ test('encode_matches_golden', () => {
 
 test('layout_reads_back', () => {
   const p = decode(planFromSnapshot(snapText('active'), OPTS))
-  assert.equal(p.version, 3)
+  assert.equal(p.version, 4)
   assert.equal(p.rest, 0)
   assert.equal(p.workout.id, 'w1')
   assert.equal(p.workout.entries.length, 8)
@@ -191,6 +191,7 @@ test('split_join_roundtrip', () => {
   assert.equal(parts.length, Math.ceil(bytes.length / 2000))
   assert.deepEqual([].concat(...parts), bytes)
   assert.deepEqual(splitParts([1, 2, 3], 2000), [[1, 2, 3]])
+  assert.deepEqual(splitParts(Array(2001).fill(7), 2000).map(x => x.length), [2000, 1])
 })
 
 test('checksum_changes_with_one_byte', () => {
@@ -216,4 +217,58 @@ test('rows_values_and_flags', () => {
   assert.equal(run.mode, 2)
   assert.equal(bench.group, 0)
   assert.equal(w.entries[7].sets[0].flags, 2)                           // warm-up
+})
+
+// --- Task 4 review fixes
+
+test('cut_counts_wide', () => {
+  const snap = JSON.parse(snapText('active'))
+  const e0 = snap.active.entries[0]
+  snap.active.entries = Array.from({ length: 300 }, (_, i) => Object.assign({}, e0, { id: 'x' + i }))
+  snap.active.entries[0] = Object.assign({}, e0, { sets: Array.from({ length: 300 }, () => e0.sets[1]) })
+  snap.active.cur = 0
+  snap.ready.others = Array.from({ length: 280 }, (_, i) => ({ routineIds: ['o' + i], name: 'O' + i, entries: [] }))
+  const p = decode(planFromSnapshot(JSON.stringify(snap), OPTS))
+  assert.equal(p.workout.moreEntries, 276)
+  assert.equal(p.workout.entries[0].moreSets, 288)
+  assert.equal(p.moreOthers, 264)
+})
+
+test('ids_kept_only_when_exact', () => {
+  const snap = JSON.parse(snapText('active'))
+  snap.ready.others = [
+    { routineIds: ['x\uD800'], name: 'Lone high', entries: [] },
+    { routineIds: ['x\uDC00y'], name: 'Lone low', entries: [] },
+    { routineIds: ['x\uFFFD'], name: 'Replacement', entries: [] },
+    { routineIds: ['a', null], name: 'Null id', entries: [] },
+    { routineIds: ['a\u0000b'], name: 'Nul id', entries: [] },
+  ]
+  snap.active.entries[0].id = 'ex\uD800'
+  snap.active.entries[0].sets[0].sid = 'a1!'
+  snap.active.entries[0].sets[1].sid = 's\uDC00'
+  const p = decode(planFromSnapshot(JSON.stringify(snap), OPTS))
+  const by = n => p.others.find(o => o.name === n)
+  for (const n of ['Lone high', 'Lone low', 'Null id', 'Nul id']) assert.deepEqual([by(n).rids, by(n).flags & 1], ['', 1], n)
+  assert.deepEqual([by('Replacement').rids, by('Replacement').flags & 1], ['x\uFFFD', 0])
+  assert.equal(p.workout.entries[0].exId, '')
+  assert.equal(p.workout.entries[0].flags & 16, 16)  // phone only
+  assert.equal(p.workout.entries[0].sets[0].sid, '')  // not one the page would take
+  assert.equal(p.workout.entries[0].sets[1].sid, '')
+  assert.equal(p.workout.entries[1].sets[0].sid, 's3')
+})
+
+test('hundredths_round_half_up', () => {
+  const snap = JSON.parse(snapText('active'))
+  const sets = snap.active.entries[0].sets
+  sets[0].w = 1.005; sets[1].w = 1.0049
+  snap.active.entries[2].sets[0].w = 62.25
+  const w = decode(planFromSnapshot(JSON.stringify(snap), OPTS)).workout
+  assert.equal(w.entries[0].sets[0].w, 101)
+  assert.equal(w.entries[0].sets[1].w, 100)
+  assert.equal(w.entries[2].sets[0].w, 6225)
+})
+
+test('sides_kept_apart_in_bytes', () => {
+  const lunge = decode(planFromSnapshot(snapText('paused'), OPTS)).workout.entries[1].sets[0]
+  assert.deepEqual([lunge.wl, lunge.rl, lunge.wr, lunge.rr], [2000, 10, 2250, 8])
 })

@@ -60,6 +60,30 @@ test('side_and_sid_mapped', () => {
   assert.equal('side' in toJson(fromMessage({ ...base, SIDE: 0 })), false)
   assert.equal(toJson(fromMessage({ ...base, W: 6225 })).w, 62.25)
   assert.deepEqual(toJson(fromMessage({ T: 1, ID: 'x-1', WID: 'watch-x-1', AT: 1, RIDS: 'r1,r2' })).routineIds, ['r1', 'r2'])
+  assert.equal('side' in toJson(fromMessage({ ...base, SIDE: undefined })), false)
+})
+
+test('edges_of_each_range_pass', () => {
+  const top = toJson(fromMessage({ ...base, AT: 2 ** 32 - 1, MS: 999, EI: 23, SI: 11, W: 2 ** 31 - 1, R: 32767, HRA: 255, HRM: 255 }))
+  assert.equal(top.at, (2 ** 32 - 1) * 1000 + 999)
+  assert.equal(top.entryIdx, 23)
+  assert.equal(top.w, (2 ** 31 - 1) / 100)
+  assert.deepEqual(top.hr, { avg: 255, max: 255 })
+  const hold = toJson(fromMessage({ ...base, SEC: 0 }))
+  assert.equal(hold.sec, 0)
+  assert.equal(toJson(fromMessage({ ...base, SID: 'x'.repeat(40) })).sid, 'x'.repeat(40))
+})
+
+test('end_types_exact', () => {
+  const at = { ID: 'x-9', WID: 'w-1', AT: 10, MS: 5 }
+  assert.deepEqual(toJson(fromMessage({ ...at, T: 3 })), { id: 'x-9', type: 'finish', wid: 'w-1', at: 10005 })
+  assert.deepEqual(toJson(fromMessage({ ...at, T: 4 })), { id: 'x-9', type: 'discard', wid: 'w-1', at: 10005 })
+})
+
+test('heart_rate_needs_both', () => {
+  assert.equal('hr' in toJson(fromMessage({ ...base, HRA: 0, HRM: 140 })), false)
+  assert.equal('hr' in toJson(fromMessage({ ...base, HRA: 131, HRM: 0 })), false)
+  assert.deepEqual(toJson(fromMessage({ ...base, HRA: 131, HRM: 140 })).hr, { avg: 131, max: 140 })
 })
 
 test('malformed_is_null', () => {
@@ -68,6 +92,17 @@ test('malformed_is_null', () => {
     { ...base, WID: '' }, { ...base, AT: undefined }, { ...base, AT: 0 }, { ...base, EX: undefined },
     { ...base, EI: undefined }, { ...base, SI: -1 }, { ...base, EI: 1.5 }, { ...base, W: 'x' },
     { ...base, SIDE: 3 }, { T: 1, ID: 'x-1', WID: 'watch-x-1', AT: 1 }, { T: 1, ID: 'x-1', WID: 'watch-x-1', AT: 1, RIDS: '' },
+    // review T3 R1: types by number only
+    { ...base, T: '2' }, { ...base, T: 'constructor' }, { ...base, SIDE: '1' }, { ...base, SIDE: 'toString' }, { ...base, SIDE: null },
+    // R2: each number in the range the watch can send
+    { ...base, MS: -1 }, { ...base, MS: 1000 }, { ...base, MS: 2.5 }, { ...base, AT: Number.MAX_VALUE }, { ...base, AT: 2 ** 32 }, { ...base, AT: 1.5 },
+    { ...base, EI: 24 }, { ...base, SI: 12 }, { ...base, W: 2 ** 31 }, { ...base, W: -1 }, { ...base, W: 1.5 }, { ...base, R: -1 }, { ...base, R: 32768 },
+    { ...base, SEC: 1.5 }, { ...base, SEC: -1 }, { ...base, HRA: 256, HRM: 140 }, { ...base, HRA: 120, HRM: -1 },
+    { ...base, SEC: 45, W: 2000 }, { ...base, SEC: 45, R: 10 },
+    // R3: a supplied sid the page would not take
+    { ...base, SID: 'a1!' }, { ...base, SID: 7 }, { ...base, SID: 'x'.repeat(41) },
+    // R4: every routine id present
+    { T: 1, ID: 'x-1', WID: 'watch-x-1', AT: 1, RIDS: ',' }, { T: 1, ID: 'x-1', WID: 'watch-x-1', AT: 1, RIDS: 'r-push,' }, { T: 1, ID: 'x-1', WID: 'watch-x-1', AT: 1, RIDS: ',r-push' },
   ]
   for (const c of bad) assert.equal(toJson(fromMessage(c)), null, JSON.stringify(c))
   assert.equal(toJson(null), null)

@@ -6,13 +6,13 @@
 // sends fixed-size numbers and short strings the C side can copy straight into its structs.
 // Only ES2015 and CommonJS: the SDK's bundler is webpack 1.
 //
-// Layout, version 3. Integers little-endian; i = signed. A string is a length byte and that many
+// Layout, version 4. Integers little-endian; i = signed. A string is a length byte and that many
 // UTF-8 bytes (text cut on a character boundary; ids never cut: one too long is left out).
 //
-//   u8 version (3)  u8 flags (1 workout, 2 template, 4 no snapshot, 8 has ready)  u32 pair
+//   u8 version (4)  u8 flags (1 workout, 2 template, 4 no snapshot, 8 has ready)  u32 pair
 //   u8 settings (1 rest haptics, 2 show heart rate, 4 show last, 8 show next, 16 streak)  u8 streak weeks
 //   [workout] if flags & 1; [workout] (the template) if flags & 2
-//   u8 n_others (≤ 16)  u8 more_others  n × { str name ≤ 32, str folder ≤ 32, str rids ≤ 95, u8 flags (1 phone only) }
+//   u8 n_others (≤ 16)  u16 more_others  n × { str name ≤ 32, str folder ≤ 32, str rids ≤ 95, u8 flags (1 phone only) }
 //   u8 n_acked (≤ 80)  n × str id ≤ 23
 //   u8 n_discarded (≤ 8)  n × str workout id ≤ 47
 //   u32 FNV-1a of every byte before it
@@ -20,17 +20,18 @@
 //   workout: str id ≤ 47, str name ≤ 32, str rids ≤ 95, u8 unit (0 kg, 1 lb), u8 flags (1 phone only),
 //     u32 start (s), u8 rest state (0 none, 1 running, 2 paused), u16 rest left (s), u16 rest total (s),
 //     u64 rest end (ms), u64 rest changed at (ms, restAt), u8 cur, i16 default rest (s),
-//     u8 n_entries (≤ 24), u8 more_entries, n × entry
+//     u8 n_entries (≤ 24), u16 more_entries, n × entry
 //   entry: str exercise id ≤ 23, str name ≤ 32, str last ≤ 24, u8 mode (0 reps, 1 time, 2 cardio),
 //     u8 flags (1 bodyweight, 2 assisted, 4 per side, 8 has best, 16 phone only), u8 unit, u8 group
 //     (0 none, 1.. superset), i16 rest (s, 0 none), i32 step, i32 best weight, i16 best reps,
-//     i16 best seconds, u8 n_sets (≤ 12), u8 more_sets, n × set
+//     i16 best seconds, u8 n_sets (≤ 12), u16 more_sets, n × set
 //   set: str sid ≤ 15, u64 at (ms), u8 flags (1 done, 2 warm-up, 4 per side, 8 left done, 16 right
 //     done), u8 has (1 weight, 2 reps, 4 seconds), i32 w, i32 w left, i32 w right, i16 r, i16 r left,
 //     i16 r right, i16 sec
 //   Weights are hundredths of the exercise's own unit (unit); a value not in `has` is 0.
 
-const VERSION = 3
+const VERSION = 4
+const SID_RE = /^[A-Za-z0-9_-]{1,40}$/  // the page's (watch-sync.js): a sid it would refuse is left out
 const PLAN_MAX = 40000
 const CAPS = { entries: 24, sets: 12, others: 16, acked: 80, discarded: 8 }
 const LEN = { name: 32, last: 24, wid: 47, exId: 23, sid: 15, rids: 95, id: 23 }
@@ -39,7 +40,12 @@ const OPT = { REST_HAPTICS: 1, SHOW_HR: 2, SHOW_LAST: 4, SHOW_NEXT: 8, STREAK: 1
 
 const isNum = v => typeof v === 'number' && isFinite(v)
 const num = v => (isNum(v) ? v : null)
-const hund = v => (v == null ? 0 : Math.round(v * 100))
+// Hundredths, rounded on the decimal value the page wrote (1.005 is 101, not 100.49999999999999).
+function hund (v) {
+  if (v == null) return 0
+  const d = Math.round(Number(v + 'e2'))
+  return isFinite(d) ? d : Math.round(v * 100)
+}
 const int = v => (v == null ? 0 : Math.round(v))
 
 /** UTF-8 bytes of `s`, at most `max`, cut before a character that would not fit; NULs left out. */
@@ -70,13 +76,15 @@ function bytesText (b) {
   for (let i = 0; i < b.length; i++) s += '%' + (b[i] < 16 ? '0' : '') + b[i].toString(16)
   return decodeURIComponent(s)
 }
-// An id is kept whole or not at all: a cut id would name something else.
-const fits = (s, max) => typeof s === 'string' && s.length > 0 && s.indexOf('\u0000') < 0 && utf8(s, max + 4).length <= max
+// An id is kept whole or not at all: a cut id, or one whose UTF-8 is not exact (a lone surrogate
+// becomes U+FFFD), would name something else.
+const exact = s => { try { encodeURIComponent(s); return true } catch (e) { return false } }
+const fits = (s, max) => typeof s === 'string' && s.length > 0 && s.indexOf('\u0000') < 0 && exact(s) && utf8(s, max + 4).length <= max
 const ridsOf = ids => {
-  const list = Array.isArray(ids) ? ids.map(String) : []
-  const joined = list.join(',')
-  const ok = list.length > 0 && list.every(id => id.length > 0 && id.indexOf(',') < 0) && fits(joined, LEN.rids)
-  return ok ? { rids: joined, flags: 0 } : { rids: '', flags: 1 }
+  const list = Array.isArray(ids) ? ids : []
+  const ok = list.length > 0 && list.every(id => typeof id === 'string' && id.length > 0 && id.indexOf(',') < 0)
+  const joined = ok ? list.join(',') : ''
+  return ok && fits(joined, LEN.rids) ? { rids: joined, flags: 0 } : { rids: '', flags: 1 }
 }
 
 function setView (s) {
@@ -87,7 +95,7 @@ function setView (s) {
   if (w != null) has |= 1
   if (r != null) has |= 2
   if (sec != null) has |= 4
-  const v = { sid: fits(s.sid, LEN.sid) ? s.sid : '', at: num(s.at) > 0 ? Math.round(s.at) : 0, flags: 0, has: has,
+  const v = { sid: fits(s.sid, LEN.sid) && SID_RE.test(s.sid) ? s.sid : '', at: num(s.at) > 0 ? Math.round(s.at) : 0, flags: 0, has: has,
     w: hund(w), wl: 0, wr: 0, r: int(r), rl: 0, rr: 0, sec: int(sec) }
   const sides = s.sides
   if (sides && sides.L && sides.R) {
@@ -251,12 +259,12 @@ function writeWorkout (W, w) {
   W.id(w.id, LEN.wid); W.text(w.name, LEN.name); W.id(w.rids, LEN.rids)
   W.u8(w.unit); W.u8(w.flags); W.u32(w.start); W.u8(w.restState); W.u16(w.restLeft); W.u16(w.restTotal)
   W.u64(w.restEnd); W.u64(w.restAt); W.u8(w.cur); W.i16(w.restSec)
-  W.count(w.entries, CAPS.entries, 'exercises'); W.u8(w.moreEntries)
+  W.count(w.entries, CAPS.entries, 'exercises'); W.u16(w.moreEntries)
   for (const e of w.entries) {
     W.id(e.exId, LEN.exId); W.text(e.name, LEN.name); W.text(e.last, LEN.last)
     W.u8(e.mode); W.u8(e.flags); W.u8(e.unit); W.u8(e.group); W.i16(e.restSec)
     W.i32(e.step); W.i32(e.bestW); W.i16(e.bestR); W.i16(e.bestSec)
-    W.count(e.sets, CAPS.sets, 'sets'); W.u8(e.moreSets)
+    W.count(e.sets, CAPS.sets, 'sets'); W.u16(e.moreSets)
     for (const s of e.sets) {
       W.id(s.sid, LEN.sid); W.u64(s.at); W.u8(s.flags); W.u8(s.has)
       W.i32(s.w); W.i32(s.wl); W.i32(s.wr); W.i16(s.r); W.i16(s.rl); W.i16(s.rr); W.i16(s.sec)
@@ -269,12 +277,12 @@ function encodePlan (view) {
   const W = writer()
   if (view.noSnapshot) {
     W.u8(VERSION); W.u8(F.NO_SNAPSHOT); W.u32(view.pair); W.u8(0); W.u8(0)
-    W.u8(0); W.u8(0); W.u8(0); W.u8(0)
+    W.u8(0); W.u16(0); W.u8(0); W.u8(0)
   } else {
     W.u8(VERSION); W.u8(view.flags); W.u32(view.pair); W.u8(view.settings); W.u8(view.streak)
     if (view.flags & F.WORKOUT) writeWorkout(W, view.workout)
     if (view.flags & F.TEMPLATE) writeWorkout(W, view.template)
-    W.count(view.others, CAPS.others, 'routines'); W.u8(view.moreOthers)
+    W.count(view.others, CAPS.others, 'routines'); W.u16(view.moreOthers)
     for (const r of view.others) { W.text(r.name, LEN.name); W.text(r.folder, LEN.name); W.id(r.rids, LEN.rids); W.u8(r.flags) }
     W.count(view.acked, CAPS.acked, 'acked ids')
     for (const id of view.acked) W.id(id, LEN.id)

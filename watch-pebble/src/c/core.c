@@ -161,8 +161,10 @@ void core_tick(CoreWorkout *w, int ei, int si, int side, int32_t wt, int r, int 
       if (has & HAS_W) s->wr = wt;
       if (has & HAS_R) s->rr = (int16_t)r;
     }
+    // done only when both sides are: a phone row marked done with a side open is not
     if ((s->flags & SET_L_DONE) && (s->flags & SET_R_DONE)) s->flags |= SET_DONE;
-    s->r = (int16_t)(s->rl + s->rr);
+    else s->flags &= (uint8_t)~SET_DONE;
+    s->r = (int32_t)s->rl + s->rr;
     s->w = s->wl > s->wr ? s->wl : s->wr;
     s->has |= has & (HAS_W | HAS_R);
     if (at_ms > s->at) s->at = at_ms;
@@ -170,7 +172,7 @@ void core_tick(CoreWorkout *w, int ei, int si, int side, int32_t wt, int r, int 
   }
   s->flags |= SET_DONE;
   if (has & HAS_W) s->w = wt;
-  if (has & HAS_R) s->r = (int16_t)r;
+  if (has & HAS_R) s->r = r;
   if (has & HAS_SEC) s->sec = (int16_t)sec;
   s->has |= has & (HAS_W | HAS_R | HAS_SEC);
   s->at = at_ms;
@@ -190,9 +192,10 @@ void core_make_set_event(CoreEvent *ev, const CoreWorkout *w, int ei, int si, in
   ev->si = (uint8_t)si;
   ev->side = (uint8_t)(side != SIDE_NONE && (s->flags & SET_SIDES) ? side : SIDE_NONE);
   ev->has = has & (HAS_W | HAS_R | HAS_SEC);
-  if (ev->has & HAS_W) ev->w = wt;
-  if (ev->has & HAS_R) ev->r = (int16_t)r;
-  if (ev->has & HAS_SEC) ev->sec = (int16_t)sec;
+  // only values the phone half passes on (events.js): an event it refused would hold up the outbox
+  if (ev->has & HAS_W) ev->w = wt < 0 ? 0 : wt;
+  if (ev->has & HAS_R) ev->r = (int16_t)(r < 0 ? 0 : r > INT16_MAX ? INT16_MAX : r);
+  if (ev->has & HAS_SEC) ev->sec = (int16_t)(sec < 0 ? 0 : sec > INT16_MAX ? INT16_MAX : sec);
   if (hr_avg > 0 && hr_max > 0) {
     ev->has |= HAS_HR;
     ev->hr_avg = (uint8_t)(hr_avg > 255 ? 255 : hr_avg);
@@ -257,15 +260,16 @@ int32_t core_step_weight(int32_t w, int32_t step, int unit, int steps) {
   if (steps == 0) return w;
   if (step <= 0) step = unit == UNIT_LB ? 500 : 250;
   // an off-grid weight lands on the grid first: down to it going up, up to it going down
-  int64_t k = steps > 0 ? w / step : (w + step - 1) / step;
-  int64_t v = (k + steps) * step;
+  int64_t wv = w, sv = step;
+  int64_t k = steps > 0 ? wv / sv : (wv + sv - 1) / sv;
+  int64_t v = (k + (int64_t)steps) * sv;
   if (v < 0) return 0;
   return v > INT32_MAX ? INT32_MAX : (int32_t)v;
 }
 
 int core_step_reps(int r, int steps) {
-  int v = r + steps;
-  return v < 0 ? 0 : v > 999 ? 999 : v;
+  int64_t v = (int64_t)r + steps;
+  return v < 0 ? 0 : v > 999 ? 999 : (int)v;
 }
 
 void core_fmt_weight(char *buf, size_t n, int32_t hundredths) {
@@ -381,7 +385,8 @@ static void rd_str(Rd *r, char *dst, size_t cap) {
   uint8_t n = rd_u8(r);
   if (n >= cap) r->ok = false;
   const uint8_t *p = rd_take(r, n);
-  if (dst && p) { memcpy(dst, p, n); dst[n] = 0; }
+  if (p && memchr(p, 0, n)) r->ok = false;  // a NUL inside would cut the string short: another id
+  if (dst && p && r->ok) { memcpy(dst, p, n); dst[n] = 0; }
 }
 // A count up to `cap`.
 static uint8_t rd_count(Rd *r, int cap) {
@@ -427,7 +432,7 @@ static void rd_entry(Rd *r, CoreEntry *e) {
   PUT(e, best_sec, rd_i16(r));
   uint8_t n = rd_count(r, CORE_MAX_SETS);
   PUT(e, n_sets, n);
-  PUT(e, more_sets, rd_u8(r));
+  PUT(e, more_sets, rd_u16(r));
   for (int i = 0; i < n && r->ok; i++) rd_set(r, e ? &e->sets[i] : NULL);
 }
 
@@ -449,7 +454,7 @@ static void rd_workout(Rd *r, CoreWorkout *w) {
   if (n ? cur >= n : cur != 0) r->ok = false;
   PUT(w, cur, cur);
   PUT(w, n_entries, n);
-  PUT(w, more_entries, rd_u8(r));
+  PUT(w, more_entries, rd_u16(r));
   for (int i = 0; i < n && r->ok; i++) rd_entry(r, w ? &w->entries[i] : NULL);
 }
 
@@ -464,7 +469,7 @@ static uint32_t fnv_bytes(const uint8_t *b, size_t n) {
 
 // One pass over the plan. `plan` gets everything, `tmpl` only the template; both NULL checks.
 static bool plan_pass(const uint8_t *buf, size_t len, CorePlan *plan, CoreWorkout *tmpl) {
-  if (!buf || len < 16 || buf[0] != 3) return false;
+  if (!buf || len < 16 || buf[0] != 4) return false;
   const uint8_t *end = buf + len - 4;
   uint32_t sum = (uint32_t)end[0] | (uint32_t)end[1] << 8 | (uint32_t)end[2] << 16 | (uint32_t)end[3] << 24;
   if (fnv_bytes(buf, len - 4) != sum) return false;
@@ -482,7 +487,7 @@ static bool plan_pass(const uint8_t *buf, size_t len, CorePlan *plan, CoreWorkou
   if (flags & PLAN_HAS_TEMPLATE) rd_workout(r, plan ? &plan->template_ : tmpl);
   uint8_t n = rd_count(r, CORE_MAX_ROUTINES);
   PUT(plan, n_others, n);
-  PUT(plan, more_others, rd_u8(r));
+  PUT(plan, more_others, rd_u16(r));
   for (int i = 0; i < n && r->ok; i++) {
     CoreRoutine *o = plan ? &plan->others[i] : NULL;
     rd_str(r, o ? o->name : NULL, CORE_NAME_LEN);

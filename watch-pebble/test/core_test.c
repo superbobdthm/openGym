@@ -532,6 +532,61 @@ TEST(summary_huge_volume_no_overflow) {
   CHECK(core_summary(&W, 0, &S).volume == 1268592767555LL);
 }
 
+// --- Task 2 review fixes ------------------------------------------------------------------------
+
+TEST(step_extremes_no_overflow) {
+  CHECK(core_step_weight(INT32_MAX, 250, UNIT_KG, -1) == 2147483500);
+  CHECK(core_step_weight(INT32_MAX, 250, UNIT_KG, 1) == INT32_MAX);
+  CHECK(core_step_reps(999, INT32_MAX) == 999);
+  CHECK(core_step_reps(5, INT32_MIN) == 0);
+}
+
+TEST(side_reps_sum_wide) {
+  make(1, 1);
+  CoreSet *s = &W.entries[0].sets[0];
+  s->flags = SET_SIDES | SET_L_DONE;
+  s->rl = 32000;
+  s->wl = 1000;
+  core_tick(&W, 0, 0, SIDE_R, 1000, 999, 0, HAS_W | HAS_R, 1000);
+  CHECK(s->r == 32999);
+}
+
+TEST(side_tick_done_from_both_sides) {
+  make(1, 1);
+  CoreSet *s = &W.entries[0].sets[0];
+  s->flags = SET_SIDES | SET_DONE;  // the phone's row says done, neither side is
+  core_tick(&W, 0, 0, SIDE_L, 1000, 5, 0, HAS_W | HAS_R, 1000);
+  CHECK(!(s->flags & SET_DONE));
+  core_tick(&W, 0, 0, SIDE_R, 1000, 5, 0, HAS_W | HAS_R, 2000);
+  CHECK(s->flags & SET_DONE);
+}
+
+TEST(summary_cut_counts_wide) {
+  make(2, 1);
+  W.more_entries = 300;
+  W.entries[1].flags = EX_PHONE_ONLY;
+  W.entries[0].more_sets = 300;
+  CoreSummary m = core_summary(&W, 0, NULL);
+  CHECK(m.cut_entries == 301);
+  CHECK(m.cut_sets == 300);
+}
+
+TEST(set_event_values_the_page_takes) {
+  make(3, 3);
+  CoreEvent ev;
+  core_make_set_event(&ev, &W, 2, 1, SIDE_NONE, -5, -3, 0, HAS_W | HAS_R, 10, 0, 0, 0);
+  CHECK(ev.ei == 2 && ev.si == 1);
+  CHECK(strcmp(ev.ex_id, "ex2") == 0);
+  CHECK(ev.w == 0 && ev.r == 0);
+  core_make_set_event(&ev, &W, 2, 1, SIDE_NONE, 0, 0, -1, HAS_SEC, 10, 0, 0, 0);
+  CHECK(ev.sec == 0);
+  core_make_set_event(&ev, &W, 2, 1, SIDE_NONE, 0, 70000, 0, HAS_R, 10, 0, 131, 0);
+  CHECK(ev.r == 32767);
+  CHECK(!(ev.has & HAS_HR));
+  core_make_set_event(&ev, &W, 2, 1, SIDE_NONE, 0, 5, 0, HAS_R, 10, 0, 0, 141);
+  CHECK(!(ev.has & HAS_HR));
+}
+
 // --- Task 4: the plan decoder, on the golden bytes plan.js made (test/fixtures/plan-*.bin) ------
 
 static uint8_t BUF[CORE_PLAN_MAX + 16];
@@ -645,8 +700,10 @@ TEST(plan_decode_paused) {
   CHECK(P.workout.phone_rest_left_s == 40);
   CHECK(P.workout.phone_rest_end_ms == 0 && P.workout.phone_rest_total_s == 0);
   CHECK(P.workout.rest_at_ms == 1800000060000ull);
+  const CoreSet *lunge = &P.workout.entries[1].sets[0];  // its sides differ: a swap shows
+  CHECK(lunge->wl == 2000 && lunge->rl == 10 && lunge->wr == 2250 && lunge->rr == 8);
   n = load("plan-null.bin");
-  CHECK(n == 16);
+  CHECK(n == 17);
   CHECK(core_plan_decode(BUF, n, &P));
   CHECK(P.flags == PLAN_NO_SNAPSHOT && P.pair == 7);
 }
@@ -658,7 +715,7 @@ TEST(plan_decode_rejects) {
   CHECK(!core_plan_decode(BUF, 3, NULL));
   CHECK(!core_plan_decode(BUF, n - 1, &P));     // cut
   CHECK(!core_plan_decode(BUF, n - 1, NULL));
-  BUF[0] = 2; reseal(n);                        // version 2
+  BUF[0] = 3; reseal(n);                        // version 3, before the cut counts were widened
   CHECK(!core_plan_decode(BUF, n, &P));
   CHECK(!core_plan_decode(BUF, n, NULL));
   n = load("plan-active.bin");
@@ -691,6 +748,37 @@ TEST(decode_template_only) {
   n = load("plan-active.bin");
   BUF[300] ^= 1;
   CHECK(!core_plan_decode_template(BUF, n, &T));
+}
+
+// --- Task 4 review fixes
+
+TEST(decode_rejects_embedded_nul) {
+  // a "no snapshot" plan with one acked id, "a?b", then "a\0b"
+  static const uint8_t bytes[] = { 4, PLAN_NO_SNAPSHOT, 7, 0, 0, 0, 0x0f, 0, 0, 0, 0, 1, 3, 'a', '?', 'b', 0, 0, 0, 0, 0 };
+  size_t n = sizeof bytes;
+  memcpy(BUF, bytes, n);
+  reseal(n);
+  CHECK(core_plan_decode(BUF, n, &P));
+  CHECK(P.n_acked == 1 && strcmp(P.acked[0], "a?b") == 0);
+  BUF[14] = 0;
+  reseal(n);
+  static CorePlan before;
+  memset(&P, 0x55, sizeof P);
+  before = P;
+  CHECK(!core_plan_decode(BUF, n, &P));
+  CHECK(memcmp(&P, &before, sizeof P) == 0);
+  CoreWorkout t;
+  memset(&t, 0x55, sizeof t);
+  CHECK(!core_plan_decode_template(BUF, n, &t));
+}
+
+TEST(decode_cut_counts_wide) {
+  size_t n = load("plan-active.bin");
+  CHECK(BUF[51] == 8);
+  BUF[52] = 0x2c; BUF[53] = 0x01;  // 300 exercises left out
+  reseal(n);
+  CHECK(core_plan_decode(BUF, n, &P));
+  CHECK(P.workout.more_entries == 300);
 }
 
 // --- Task 5: what the watch keeps -----------------------------------------------------------------
@@ -1180,11 +1268,18 @@ int main(void) {
   RUN(beats_best_cases);
   RUN(hr_drops_outliers_and_rounds);
   RUN(summary_huge_volume_no_overflow);
+  RUN(step_extremes_no_overflow);
+  RUN(side_reps_sum_wide);
+  RUN(side_tick_done_from_both_sides);
+  RUN(summary_cut_counts_wide);
+  RUN(set_event_values_the_page_takes);
   RUN(plan_decode_active);
   RUN(plan_decode_asleep);
   RUN(plan_decode_paused);
   RUN(plan_decode_rejects);
   RUN(decode_template_only);
+  RUN(decode_rejects_embedded_nul);
+  RUN(decode_cut_counts_wide);
   RUN(append_full_refuses_set_keeps_finish);
   RUN(append_reclaims_confirmed_first);
   RUN(append_never_drops_live_start);

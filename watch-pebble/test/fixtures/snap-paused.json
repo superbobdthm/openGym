@@ -232,8 +232,8 @@
                 "done": true
               },
               "R": {
-                "w": null,
-                "r": null,
+                "w": 22.5,
+                "r": 8,
                 "done": false
               }
             }
