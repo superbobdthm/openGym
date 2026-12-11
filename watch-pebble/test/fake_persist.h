@@ -1,7 +1,7 @@
 // fake_persist.h: the watch's storage for the host tests, over an array. It counts writes (a removal
 // is one) and can
 // cut the power at the k-th write (that write and every later one fail, as if the watch died) or fail
-// one single write (a full flash, a busy bus: the next works again). Reads always work: after a cut
+// one single write (a full flash, a busy bus: the next works again), or one read of a key. After a cut
 // the test "relaunches" by reading back what got written.
 #pragma once
 
@@ -22,11 +22,13 @@ static int fake_writes;      // writes tried since fake_reset
 static int fake_cut_at;      // 0: never; else the write number that dies, with all after it
 static int fake_fail_once;   // 0: never; else the one write number that fails
 static int fake_fail_key = -1; // -1: never; else the next write (or removal) of this key fails, once
+static int fake_read_fail_key = -1; // -1: never; else the next read of this key fails, once (a busy bus)
 
 static void fake_reset(void) {
   memset(FAKE, 0, sizeof FAKE);
   fake_writes = fake_cut_at = fake_fail_once = 0;
   fake_fail_key = -1;
+  fake_read_fail_key = -1;
 }
 
 static bool fake_write(uint32_t key, const void *data, size_t len) {
@@ -45,6 +47,10 @@ static bool fake_write(uint32_t key, const void *data, size_t len) {
 }
 
 static int fake_read(uint32_t key, void *buf, size_t len) {
+  if (fake_read_fail_key >= 0 && key == (uint32_t)fake_read_fail_key) {
+    fake_read_fail_key = -1;
+    return -1;
+  }
   if (key >= FAKE_KEYS || !FAKE[key].used) return -1;
   size_t n = FAKE[key].len < len ? FAKE[key].len : len;
   memcpy(buf, FAKE[key].data, n);

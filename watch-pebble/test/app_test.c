@@ -419,7 +419,8 @@ TEST(pick_dropped_when_repair_question_answered) {
   CHECK(strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
 }
 
-// A cut between dropping the pick and saving the new pairing: never the old pick under the new one.
+// A cut anywhere in adopting the new pairing: never the old pick under the new one. (The pick may stay
+// stored: it carries account 7, so it is not 9's; Task 7 fixes review, split 1.)
 TEST(pick_dropped_before_repair_saved) {
   for (int k = 1; k <= 4; k++) {
     fresh();
@@ -429,8 +430,52 @@ TEST(pick_dropped_before_repair_saved) {
     js_status(0, LINK_OK, 9);
     fake_cut_at = 0;
     relaunch();
-    if (app_get()->h.pair == 9) CHECK(!own_pick_stored());
+    char wid[CORE_WID_LEN];
+    if (app_get()->h.pair == 9) CHECK(!app_get()->picked && !core_own_pick(&STORE, &app_get()->h, wid));
+    else CHECK(app_get()->picked);
   }
+}
+
+// The new pairing's header can't be saved: the watch stays on account 7, and so does its pick
+// (Task 7 fixes review R1).
+static void start_is(const char *name, const char *rids);
+TEST(failed_repair_keeps_the_pick) {
+  picked_on_7();
+  fake_fail_key = KEY_OUTBOX;
+  js_status(0, LINK_OK, 9);
+  CHECK(app_get()->h.pair == 7);
+  CHECK(app_get()->picked && own_pick_stored());
+  relaunch();
+  CHECK(app_get()->picked && strcmp(app_get()->plan->template_.name, PICK_NAME) == 0);
+  fake_connected = false;
+  start_is(PICK_NAME, PICK_RIDS);
+}
+
+// The pick can't be removed, or its pointer can't be read, when account 9 is adopted: the old pick
+// is never shown under 9, now or after a relaunch.
+TEST(old_pick_never_shown_under_new_pairing) {
+  for (int how = 0; how < 2; how++) {
+    fresh();
+    picked_on_7();
+    if (how == 0) fake_fail_key = KEY_OWN_PTR;
+    else fake_read_fail_key = KEY_OWN_PTR;
+    js_status(0, LINK_OK, 9);
+    fake_fail_key = fake_read_fail_key = -1;
+    CHECK(app_get()->h.pair == 9);
+    CHECK(!app_get()->picked);
+    js_sync("plan-asleep", 9, -1);
+    CHECK(!app_get()->picked && strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+    relaunch();
+    CHECK(!app_get()->picked && strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+  }
+}
+
+// A pick for another account than the watch's (the phone re-paired mid-pick) is not taken.
+TEST(pick_for_another_pairing_not_taken) {
+  paired(7, "plan-asleep");
+  app_pick(PICK_RIDS);
+  js_pick("plan-asleep", 9);
+  CHECK(!app_get()->picked && !own_pick_stored());
 }
 
 // --- Review T7 R2, R3: the routine shown, the routine Start sends and the template the watch rebuilds
@@ -541,6 +586,26 @@ TEST(pick_survives_cut_during_start) {
   }
 }
 
+// The same cut, and at the next launch the write that makes the claim a pick again fails: the pick
+// is still shown, and Start still starts it (Task 7 fixes review R3).
+TEST(pick_survives_failed_unclaim) {
+  for (int k = 2; k <= 3; k++) {
+    fresh();
+    picked_on_7();
+    fake_connected = false;
+    fake_writes = 0;
+    fake_cut_at = k;
+    app_start();
+    fake_cut_at = 0;
+    fake_fail_key = KEY_OWN_PTR;
+    relaunch();
+    fake_fail_key = -1;
+    if (app_get()->live == LIVE_OWN) continue;
+    CHECK(app_get()->picked && strcmp(app_get()->plan->template_.name, PICK_NAME) == 0);
+    start_is(PICK_NAME, PICK_RIDS);
+  }
+}
+
 // The same cut during a Start from today's routine (not a pick): it never comes back as a pick, or a
 // later day's plan would be shown under yesterday's routine.
 TEST(cut_today_start_not_taken_for_a_pick) {
@@ -578,6 +643,37 @@ TEST(failed_second_pick_leaves_a_startable_routine) {
   }
 }
 
+// A second pick fails to save and the watch is short of memory to look again: Start is not offered
+// until it knows what can be started (Task 7 fixes review R3).
+TEST(failed_pick_short_of_memory_offers_no_start) {
+  for (int k = 1; k <= 3; k++) {
+    fresh();
+    picked_on_7();
+    app_pick(PICK_RIDS);
+    phone_takes_all();
+    fake_writes = 0;
+    fake_fail_once = k;
+    fake_malloc_fail_from = CORE_PLAN_MAX;
+    fake_malloc_fails = -1;
+    js_pick("plan-asleep", 7);
+    fake_fail_once = 0;
+    fake_connected = false;
+    char shown[sizeof app_get()->plan->template_.name];
+    snprintf(shown, sizeof shown, "%s", app_get()->plan->template_.name);
+    bool started = app_start();
+    fake_malloc_fails = 0;
+    if (started) {  // then it is the workout a relaunch rebuilds
+      relaunch();
+      CHECK(app_get()->live == LIVE_OWN && strcmp(app_get()->plan->workout.name, shown) == 0);
+    } else {
+      CHECK(!(app_get()->plan->flags & PLAN_HAS_TEMPLATE));  // a Start that can't work isn't offered
+      fake_connected = true;
+      app_sync();  // memory back: what can be started is known again
+      CHECK(app_get()->plan->flags & PLAN_HAS_TEMPLATE);
+    }
+  }
+}
+
 // --- Review T7 R4: a failed write leaves what the watch shows as it was, and says so.
 
 TEST(failed_plan_save_keeps_summary_and_says_so) {
@@ -607,6 +703,35 @@ TEST(failed_last_session_save_same_after_relaunch) {
   }
 }
 
+// The answer to the pairing question is saved, but the session after it is not: a relaunch never
+// asks again under the account already adopted (Task 7 fixes review R4).
+TEST(answered_pairing_question_not_asked_again) {
+  for (int k = 1; k <= 4; k++) {
+    fresh();
+    paired(7, "plan-asleep");
+    fake_connected = false;
+    CHECK(app_start());
+    CoreEvent ev;
+    core_make_end_event(&ev, EV_DISCARD, app_get()->plan->workout.id, 1800000100, 0);
+    CHECK(app_record(&ev) == OB_OK);
+    fake_connected = true;
+    js_status(0, LINK_OK, 9);
+    CHECK(app_get()->ss.prompt);
+    fake_writes = 0;
+    fake_cut_at = k;
+    app_resolve_prompt(false);
+    fake_cut_at = 0;
+    fake_connected = false;
+    relaunch();
+    CHECK(!(app_get()->ss.prompt && app_get()->h.pair == 9));
+    if (app_get()->h.pair == 7) {  // the answer didn't stick: the question comes again
+      fake_connected = true;
+      js_status(0, LINK_OK, 9);
+      CHECK(app_get()->ss.prompt);
+    }
+  }
+}
+
 // --- Review T7 R5: short of memory is not taken for "no such workout".
 
 TEST(launch_short_of_memory_reconciles_before_next_exchange) {
@@ -628,14 +753,40 @@ TEST(own_workout_kept_when_plan_comes_short_of_memory) {
   app_sync();
   fake_malloc_fail_from = CORE_PLAN_MAX;
   fake_malloc_fails = -1;  // no 40 KB for the own template while the plan is taken
+  CoreSession ss = app_get()->ss;
   js_sync("plan-asleep", 7, -1);  // the phone took the Start but runs nothing yet
   fake_malloc_fails = 0;
+  CHECK(app_get()->live == LIVE_OWN);  // still shown, at once (Task 7 fixes review R5)
+  CHECK(memcmp(&app_get()->ss.wid_hash, &ss.wid_hash, sizeof ss.wid_hash) == 0);
+  CHECK(app_get()->ss.sel_row == ss.sel_row && app_get()->ss.n_skips == ss.n_skips);
   CHECK(app_get()->transition == 0);  // not "ended on your phone"
   CHECK(app_get()->unsent_other == 1);  // nothing settled while the watch could not show it right
   CHECK(app_get()->unconfirmed);
   app_sync();  // rebuilt first, with memory back
   CHECK(app_get()->live == LIVE_OWN);
   relaunch();
+  CHECK(app_get()->live == LIVE_OWN);
+}
+
+// The own template's bytes can't be read while a plan is shown: the workout is not taken for gone.
+TEST(own_workout_kept_when_its_template_read_fails) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(app_start());
+  CoreWorkout *w = &app_get()->plan->workout;
+  CoreEvent ev;
+  core_make_set_event(&ev, w, 0, 0, SIDE_NONE, 1000, 5, 0, 3, 1800000050, 0, 0, 0);
+  CHECK(app_record(&ev) == OB_OK);
+  CHECK(w->entries[0].sets[0].flags & SET_DONE);
+  fake_connected = true;
+  app_sync();
+  fake_read_fail_key = KEY_OWN;
+  js_sync("plan-asleep", 7, -1);
+  fake_read_fail_key = -1;
+  CHECK(app_get()->live == LIVE_OWN && app_get()->transition == 0);
+  CHECK(app_get()->plan->workout.entries[0].sets[0].flags & SET_DONE);
+  CHECK(app_get()->unsent_sets + app_get()->unsent_other == 2);  // nothing settled
+  app_sync();
   CHECK(app_get()->live == LIVE_OWN);
 }
 
@@ -751,6 +902,13 @@ int main(void) {
   RUN(pick_survives_cut_during_start);
   RUN(failed_second_pick_leaves_a_startable_routine);
   RUN(cut_today_start_not_taken_for_a_pick);
+  RUN(failed_repair_keeps_the_pick);
+  RUN(old_pick_never_shown_under_new_pairing);
+  RUN(pick_for_another_pairing_not_taken);
+  RUN(pick_survives_failed_unclaim);
+  RUN(failed_pick_short_of_memory_offers_no_start);
+  RUN(answered_pairing_question_not_asked_again);
+  RUN(own_workout_kept_when_its_template_read_fails);
   RUN(failed_plan_save_keeps_summary_and_says_so);
   RUN(failed_last_session_save_same_after_relaunch);
   RUN(launch_short_of_memory_reconciles_before_next_exchange);

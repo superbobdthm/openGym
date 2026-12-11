@@ -298,7 +298,7 @@ The app can close at any moment. Every change is written before it shows:
 
 - A set: its event is written to its outbox slot, then the outbox header; only then does the live
   workout change, the session save and Done buzz. A failed write changes nothing ("Couldn't save.
-  Try again."). Finish and Discard the same way; at launch they are re-applied from the outbox
+  Try again."), except that on a full outbox the room for it may already have been made (below). Finish and Discard the same way; at launch they are re-applied from the outbox
   with the ticks, so a closed app cannot bring a finished workout back.
 - The session (the workout it belongs to, selected row, skipped sets, passed exercises, the rest
   and its wakeup, exchange and pairing numbers, heart-rate totals, finished and adopted workouts as
@@ -313,13 +313,19 @@ The app can close at any moment. Every change is written before it shows:
   settles nothing.
 - At Start, the template the workout started from is copied to a third slot (its pointer removed
   first, written last with the Start's workout id), so a relaunch can rebuild a workout the phone
-  has not seen yet, and only that one.
+  has not seen yet, and only that one. A routine picked on the watch waits in the same slot, with
+  no workout id, until Start claims it. It carries the pairing it was made for and is shown only
+  under that pairing, so a re-pair cut short at any write never shows it under another account. A
+  claim whose Start never got into the outbox (a failed write, a closed app) is a pick again.
 
 At launch: the pointed plan is decoded, the outbox re-applied, the session read. A version key lets
 a later layout clear old data.
 
 The outbox holds 600 events (a 24 × 12 per-side workout is 576 ticks). Accepted events give way when
-room is short, since the server has them. When unsent events fill it, a new set is refused with
+room is short, since the server has them. Room is made before the new event is written, so an
+accepted event can give way even when that write then fails. Until the phone shows that event, its
+tick may be missing on the watch, and the next plan brings it back. This is the one failed write
+that changes something; a spare slot to avoid it was weighed and declined (Task 7 review). When unsent events fill it, a new set is refused with
 "Watch is full. Open the Pebble app on your phone to sync."; Start needs room for its finish, and
 the last slots are kept for Finish and Discard. The set screen and the summary say "3 sets waiting
 to sync" (unsent; a per-side set counts once), "Sent, waiting for your phone" (accepted, not yet

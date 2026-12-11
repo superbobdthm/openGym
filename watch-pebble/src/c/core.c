@@ -918,6 +918,31 @@ static bool claim_unstarted(const CoreOutboxHeader *h, const OwnPtr *op, bool fr
   return strcmp(op->wid, next) == 0;
 }
 
+// The pairing a template's bytes were made for (plan bytes 2..5, little-endian).
+static uint32_t bytes_pair(const uint8_t *b) {
+  return (uint32_t)b[2] | (uint32_t)b[3] << 8 | (uint32_t)b[4] << 16 | (uint32_t)b[5] << 24;
+}
+
+// A pick is the pairing's it was made for: under any other it is not shown, claimed or restored
+// (Task 7 fixes review R1). A Start's template (a committed Start) is not bound: the overlay decides.
+bool core_own_pick(const CorePersist *p, const CoreOutboxHeader *h, char *wid) {
+  OwnPtr op;
+  bool from_pick;
+  uint8_t head[6];
+  if (!read_own_ptr_from(p, &op, &from_pick)) return false;
+  if (op.wid[0] && !claim_unstarted(h, &op, from_pick)) return false;
+  if (op.len < sizeof head || p->read(KEY_OWN, head, sizeof head) != (int)sizeof head) return false;
+  if (!h->pair || bytes_pair(head) != h->pair) return false;
+  copy_str(wid, CORE_WID_LEN, op.wid);
+  return true;
+}
+
+bool core_own_readable(const CorePersist *p, uint8_t *buf, size_t cap) {
+  OwnPtr op;
+  if (!read_own_ptr(p, &op) || !op.wid[0]) return true;  // no Start's template to rebuild from
+  return op.len <= cap && read_values(p, KEY_OWN, buf, op.len) && core_plan_decode_template(buf, op.len, NULL);
+}
+
 bool core_own_unclaim_unstarted(const CorePersist *p, const CoreOutboxHeader *h) {
   OwnPtr op;
   bool from_pick;
@@ -1042,15 +1067,16 @@ int core_plan_transition(const char *old_wid, const CorePlan *plan, int live, co
 
 // --- Pairing
 
-// A routine picked but not started (own-template slot, wid "") is the old account's: it goes before
-// the new pairing is saved, so a cut between the two never leaves it under the new one (Task 7 review
-// R1). A Start's template (wid set) stays: the overlay decides what of it the new pairing keeps.
-static bool drop_unclaimed_pick(const CorePersist *p, const CoreOutboxHeader *h) {
+// A routine picked but not started is the old account's: once the new pairing is saved it is let go.
+// Only tidying: the pick carries its pairing (core_own_pick), so if this fails, or a cut comes first,
+// it is never shown under the new one; and until the new pairing is saved it stays the old one's
+// (Task 7 fixes review R1). A Start's template (wid set) stays: the overlay decides.
+static void drop_unclaimed_pick(const CorePersist *p, const CoreOutboxHeader *old) {
   OwnPtr op;
   bool from_pick;
-  if (!read_own_ptr_from(p, &op, &from_pick)) return true;
-  if (op.wid[0] && !claim_unstarted(h, &op, from_pick)) return true;
-  return p->remove(KEY_OWN_PTR);
+  if (!read_own_ptr_from(p, &op, &from_pick)) return;
+  if (op.wid[0] && !claim_unstarted(old, &op, from_pick)) return;
+  p->remove(KEY_OWN_PTR);
 }
 
 int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair) {
@@ -1065,7 +1091,8 @@ int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, 
   CoreOutboxHeader nh = *h;
   nh.first = nh.sent;  // what the old pairing's server took is not this one's to confirm
   nh.pair = pair;
-  if (!drop_unclaimed_pick(p, h) || !core_outbox_save(p, &nh)) return PAIR_FAIL;
+  if (!core_outbox_save(p, &nh)) return PAIR_FAIL;
+  drop_unclaimed_pick(p, h);
   *h = nh;
   ss->prompt = 0;
   return PAIR_ADOPTED;
@@ -1077,7 +1104,15 @@ bool core_pair_resolve(const CorePersist *p, CoreOutboxHeader *h, CoreSession *s
   // what the old pairing's server took is not this one's to confirm; Delete drops the rest too
   if (!send) nh.sent = nh.end;
   nh.first = nh.sent;
-  if (!drop_unclaimed_pick(p, h) || !core_outbox_save(p, &nh)) return false;
+  // The answer is saved before the pairing it adopts: if the header then fails, the question is
+  // gone from storage but the old pairing's events still wait, so the new pairing's next status asks
+  // again (core_pair_heard); never the question again under the pairing it already adopted (Task 7
+  // fixes review R4). The phone half sends nothing of another pairing's (sync.js).
+  CoreSession ns = *ss;
+  ns.prompt = 0;
+  if (!core_session_save(p, &ns)) return false;
+  if (!core_outbox_save(p, &nh)) return false;
+  drop_unclaimed_pick(p, h);
   *h = nh;
   ss->prompt = 0;
   return true;
@@ -1225,6 +1260,7 @@ bool core_pick_take(const CorePersist *p, const CoreOutboxHeader *h, const CoreS
                     const uint8_t *bytes, size_t len) {
   char own[CORE_WID_LEN];
   if (core_own_running(p, h, plan, ss, own) || !core_plan_decode_template(bytes, len, NULL)) return false;
+  if (len < 6 || bytes_pair(bytes) != h->pair) return false;  // made for another pairing
   if (!core_own_store(p, bytes, len, "") || !core_plan_decode_template(bytes, len, &plan->template_)) return false;
   plan->flags |= PLAN_HAS_TEMPLATE;  // a pick on a day with no routine can be started too (review R2)
   return true;

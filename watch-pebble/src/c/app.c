@@ -15,7 +15,6 @@
 static App s_app;
 static uint8_t *s_buf;            // where the plan's parts are put together, while an exchange needs it
 static AppTimer *s_every, *s_expiry, *s_next;
-static bool s_short;                      // own_tmpl could not borrow its buffer (not: no template)
 static const CoreWorkout *s_start_tmpl;   // while a Start is recorded: its template, already in memory
 static const char *s_start_wid;
 
@@ -57,7 +56,6 @@ static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
   bool borrowed = !buf;
   if (borrowed && !(buf = malloc(CORE_PLAN_MAX))) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "no memory for the own template");
-    s_short = true;  // the workout is still there: this must not read as "no such template"
     return false;
   }
   size_t n = core_own_load(&STORE, wid, buf, CORE_PLAN_MAX);
@@ -66,12 +64,16 @@ static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
   return ok;
 }
 
-// A routine picked on the watch waits in the own-template slot (wid "") until Start: shown as the
-// template again over whatever the last sync's plan says is today's.
-static bool restore_picked(void) {
+// A routine picked on the watch waits in the own-template slot until Start: shown as the template
+// again over whatever the last sync's plan says is today's. Only this pairing's pick (core_own_pick).
+// A claim whose Start never got in is a pick still: read under the claim's wid, which the next Start
+// is given again, and made a pick again when that can be written (Task 7 fixes review R3). `buf`
+// lends a CORE_PLAN_MAX buffer.
+static bool restore_picked(uint8_t *buf) {
   CorePlan *p = s_app.plan;
-  core_own_unclaim_unstarted(&STORE, &s_app.h);  // a Start that never got in leaves the pick a pick
-  if (!own_tmpl("", &p->template_, NULL)) return false;
+  char wid[CORE_WID_LEN];
+  if (!core_own_pick(&STORE, &s_app.h, wid) || !own_tmpl(wid, &p->template_, buf)) return false;
+  if (wid[0] && !core_own_unclaim_unstarted(&STORE, &s_app.h)) APP_LOG(APP_LOG_LEVEL_WARNING, "pick still claimed");
   p->flags |= PLAN_HAS_TEMPLATE;
   return true;
 }
@@ -87,17 +89,20 @@ void app_changed(void) {
 
 // The stored plan decoded, the outbox confirmed against it, the overlay: at launch, and again before
 // an exchange while the last confirm could not write.
+// Short of memory, or a Start's template unreadable: nothing is changed, and it is done again before
+// the next exchange (review R5). A pick stays picked meanwhile, so it is put back then.
 static bool reconcile(void) {
   uint8_t *buf = malloc(CORE_PLAN_MAX);
-  if (!buf) {
-    s_app.unconfirmed = true;  // not done: again before the next exchange (review R5)
+  if (!buf || !core_own_readable(&STORE, buf, CORE_PLAN_MAX)) {
+    free(buf);
+    s_app.unconfirmed = true;
     return false;
   }
   bool ok = core_reconcile(&STORE, &s_app.h, &s_app.ss, s_app.plan, &s_app.live, buf, CORE_PLAN_MAX, own_tmpl, buf);
-  free(buf);
   s_app.unconfirmed = !ok;
   // the stored plan's template is today's: a pick waiting for Start goes back over it (review R2)
-  if (s_app.picked) s_app.picked = !core_live_running(s_app.live) && restore_picked();
+  if (s_app.picked) s_app.picked = !core_live_running(s_app.live) && restore_picked(buf);
+  free(buf);
   return ok;
 }
 
@@ -141,8 +146,8 @@ int app_init(void) {
   if (core_plan_load(&STORE, probe, sizeof probe) == 0 && core_plan_store(&STORE, DEMO_PLAN, sizeof DEMO_PLAN))
     core_pair_heard(&STORE, &s_app.h, &s_app.ss, 7);
 #endif
+  s_app.picked = true;  // a pick from before the close, if there is one: reconcile puts it back
   if (!reconcile()) APP_LOG(APP_LOG_LEVEL_WARNING, "launch confirm incomplete: again before the next exchange");
-  s_app.picked = !core_live_running(s_app.live) && restore_picked();  // a pick from before the close
   count_waiting();
   heap_log("start");
   s_every = app_timer_register(SYNC_EVERY_MS, every, NULL);
@@ -161,6 +166,9 @@ void app_deinit(void) {
 // --- Logging
 
 int app_record(CoreEvent *ev) {
+  // A pick read under a claim must be a pick again before another event moves the id the claim is
+  // known by (Task 7 fixes review R3).
+  if (ev->type != EV_START && s_app.picked && !core_own_unclaim_unstarted(&STORE, &s_app.h)) return OB_FAIL;
   int r = core_outbox_append(&STORE, &s_app.h, ev);
   if (r != OB_OK) return r;
   if (ev->type == EV_FINISH || ev->type == EV_DISCARD) core_mark_finished(&s_app.ss, ev->wid);
@@ -356,29 +364,33 @@ void app_on_plan(void) {
         snprintf(old, sizeof old, "%s", p->workout.id);
         ended = core_summary(&p->workout, now_s(NULL), &s_app.ss);
       }
-      bool stored = core_plan_install(&STORE, l->buf, l->len, p);
-      free_buf();  // before the overlay may need memory for the own template
+      // checked whole, then stored; the parts' buffer freed before the one the showing needs
+      bool stored = core_plan_decode(l->buf, l->len, NULL) && core_plan_store(&STORE, l->buf, l->len);
+      free_buf();
       if (!stored) {
         note("Couldn't save the plan");
         return;  // no plan_ok: the ACK settles nothing
       }
-      if (old[0]) s_app.ended = ended;
-      bool confirmed;
-      s_short = false;
-      int tr = core_plan_show(&STORE, &s_app.h, &s_app.ss, p, &s_app.live, old, own_tmpl, NULL, &confirmed);
-      s_app.unconfirmed = !confirmed;
-      if (s_short) {
-        // The watch's own workout could not be rebuilt for want of memory, not for want of a
-        // template: nothing is settled or said to have ended, and it is rebuilt now if memory allows,
-        // else before the next exchange (review R5).
-        APP_LOG(APP_LOG_LEVEL_WARNING, "plan shown short of memory: rebuilt again");
-        s_app.transition = 0;
-        if (!reconcile()) s_app.unconfirmed = true;
-        note("Low on memory, trying again");
+      // Everything the showing needs is had before anything shown changes: a buffer, and the bytes
+      // of a Start's template the watch runs. Without them the plan stays stored but not shown, and
+      // nothing is settled: it is shown before the next exchange (Task 7 fixes review R5).
+      uint8_t *buf = malloc(CORE_PLAN_MAX);
+      size_t n = 0;
+      if (!buf || !core_own_readable(&STORE, buf, CORE_PLAN_MAX) || !(n = core_plan_load(&STORE, buf, CORE_PLAN_MAX)) ||
+          !core_plan_decode(buf, n, p)) {
+        bool had = buf != NULL;
+        APP_LOG(APP_LOG_LEVEL_WARNING, "plan stored, not shown: %s", had ? "unreadable" : "no memory");
+        free(buf);
+        s_app.unconfirmed = true;
+        note(had ? "Couldn't read the watch's storage. Trying again." : "Low on memory. Trying again.");
         break;
       }
-      s_app.transition = tr;
-      if (s_app.picked) s_app.picked = restore_picked();
+      if (old[0]) s_app.ended = ended;
+      bool confirmed;
+      s_app.transition = core_plan_show(&STORE, &s_app.h, &s_app.ss, p, &s_app.live, old, own_tmpl, buf, &confirmed);
+      s_app.unconfirmed = !confirmed;
+      if (s_app.picked) s_app.picked = restore_picked(buf);
+      free(buf);
       l->plan_ok = true;
       {
         const CoreWorkout *w = &p->workout;
@@ -412,8 +424,9 @@ void app_on_plan(void) {
       free_buf();
       if (took) s_app.picked = true;
       // A pick that did not save may have taken the earlier one's storage with it: show what can be
-      // started, the earlier pick if it is still there, else the plan's own (review R3).
-      else if (s_app.picked) reconcile();
+      // started, the earlier pick if it is still there, else the plan's own (review R3). Until that is
+      // known (short of memory) no Start is offered (Task 7 fixes review R3).
+      else if (s_app.picked && !reconcile()) s_app.plan->flags &= (uint8_t)~PLAN_HAS_TEMPLATE;
       APP_LOG(APP_LOG_LEVEL_INFO, "pick %s: '%s'", took ? "taken" : "refused", s_app.plan->template_.name);
       note(took ? "Routine ready to start" : "Couldn't take that routine");
       break;
