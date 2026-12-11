@@ -431,6 +431,7 @@ static struct {
 
 static int rest_kind_at(uint64_t now_ms) {
   App *a = app_get();
+  if (a->unconfirmed) return REST_HIDE;  // whose rest it is is not known yet (review T9 round 2)
   if (!core_resume_in_rest(&a->ss, &a->plan->workout, a->live, (uint32_t)(now_ms / 1000))) return REST_HIDE;
   return core_rest_paused(&a->ss) ? REST_PAUSED_VIEW : REST_RUN;
 }

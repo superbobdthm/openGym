@@ -2090,7 +2090,8 @@ TEST(own_change_after_a_phone_stamp_ahead_stays_newer) {
 }
 
 // A restAt more than 5 minutes past the watch's clock: the two clocks disagree, so its order cannot be
-// trusted; it counts as no restAt (the older phone's rule) and its stamp is never taken (review T9 N1).
+// trusted; it is not followed at all and its stamp is never taken (review T9 N1, round 2: under the
+// older phone's rule a Skip would be undone by the same snapshot again).
 TEST(phone_stamp_far_ahead_counts_as_none) {
   rest_setup();
   uint64_t far = NOW_MS + 30ull * 86400000;
@@ -2098,10 +2099,10 @@ TEST(phone_stamp_far_ahead_counts_as_none) {
   phone_rest(REST_PAUSED, 0, 30, far);
   CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 1000) == FOLLOW_NONE);
   CHECK(core_rest_running(&S) && S.rest_changed_ms == NOW_MS);
-  core_rest_clear(&S, NOW_MS + 2000);  // none on the watch: a running phone rest is taken, not its stamp
+  core_rest_clear(&S, NOW_MS + 2000);  // a Skip; the same running phone rest again: still not taken
   phone_rest(REST_RUNNING, NOW_MS + 60000, 0, far);
-  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 3000) == FOLLOW_RUN);
-  CHECK(S.rest_end == NOW + 60 && S.rest_changed_ms == NOW_MS + 2000);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 3000) == FOLLOW_NONE);
+  CHECK(!core_rest_running(&S) && S.rest_changed_ms == NOW_MS + 2000);
   phone_rest(REST_PAUSED, 0, 30, NOW_MS + 4000);  // the phone's clock put right: its next change counts
   CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 5000) == FOLLOW_PAUSE);
   phone_rest(REST_PAUSED, 0, 20, NOW_MS + 5000 + CORE_REST_AHEAD_MS);  // exactly at the bound: trusted

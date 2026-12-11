@@ -49,7 +49,7 @@ void ui_refresh(void) {
   ui_set_reload();
   ui_rest_reload();
   // a rest's wakeup that ended it (put off with the replay): the app opens on the next set
-  if (!ui_set_shown() && screen_open_on_set(false)) {
+  if (screen_open_on_set(false) && !ui_set_shown()) {  // taken even with Set up, so it never lingers
     ui_set_push();
     ui_refresh();
   }

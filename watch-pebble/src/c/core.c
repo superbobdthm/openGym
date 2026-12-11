@@ -1352,9 +1352,10 @@ void core_rest_clear(CoreSession *ss, uint64_t changed_ms) {
 int core_rest_follow(const CoreWorkout *live, int live_state, CoreSession *ss, uint64_t now_ms) {
   if (!core_rest_owned(ss, live, live_state)) return FOLLOW_NONE;
   bool ours = core_rest_running(ss) || core_rest_paused(ss);
-  // No restAt (an older phone), or one too far past our clock to order by: its running rest only when
-  // the watch has none, and no stamp taken (review T9 N1).
-  if (!live->rest_at_ms || live->rest_at_ms > now_ms + CORE_REST_AHEAD_MS) {
+  // A restAt too far past our clock to order by: not followed at all (review T9 N1, round 2).
+  if (live->rest_at_ms > now_ms + CORE_REST_AHEAD_MS) return FOLLOW_NONE;
+  // No restAt (an older phone): its running rest only when the watch has none, and no stamp taken.
+  if (!live->rest_at_ms) {
     if (ours || live->rest_state != REST_RUNNING || live->phone_rest_end_ms <= now_ms) return FOLLOW_NONE;
     core_rest_set(ss, live->phone_rest_end_ms, live->phone_rest_total_s, 0);  // no stamp to take
     return FOLLOW_RUN;
