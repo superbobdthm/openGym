@@ -22,7 +22,8 @@ typedef struct {
 } App;
 
 App *app_get(void);
-bool app_init(void);    // false: not enough memory
+enum { APP_OK = 0, APP_NO_MEMORY = 1, APP_NO_STORAGE = 2 };
+int app_init(void);     // APP_*: anything but APP_OK, and the app can't run this time
 void app_deinit(void);
 bool app_has_plan(void);
 bool app_needs_pairing(void);  // "Pair me": not paired, and nothing from a phone yet

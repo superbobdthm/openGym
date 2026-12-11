@@ -15,6 +15,9 @@
 static App s_app;
 static uint8_t *s_buf;            // where the plan's parts are put together, while an exchange needs it
 static AppTimer *s_every, *s_expiry, *s_next;
+static bool s_short;                      // own_tmpl could not borrow its buffer (not: no template)
+static const CoreWorkout *s_start_tmpl;   // while a Start is recorded: its template, already in memory
+static const char *s_start_wid;
 
 App *app_get(void) { return &s_app; }
 
@@ -45,10 +48,16 @@ static void free_buf(void) {
 // The template a watch Start was built from, as saved at that Start. `ctx` lends a CORE_PLAN_MAX
 // buffer when the caller has one free; else one is borrowed for the moment.
 static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
+  // the Start being recorded: its template is in memory already, no 40 KB needed (review R5)
+  if (s_start_tmpl && strcmp(wid, s_start_wid) == 0) {
+    if (out != s_start_tmpl) *out = *s_start_tmpl;
+    return true;
+  }
   uint8_t *buf = ctx;
   bool borrowed = !buf;
   if (borrowed && !(buf = malloc(CORE_PLAN_MAX))) {
     APP_LOG(APP_LOG_LEVEL_ERROR, "no memory for the own template");
+    s_short = true;  // the workout is still there: this must not read as "no such template"
     return false;
   }
   size_t n = core_own_load(&STORE, wid, buf, CORE_PLAN_MAX);
@@ -61,6 +70,7 @@ static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
 // template again over whatever the last sync's plan says is today's.
 static bool restore_picked(void) {
   CorePlan *p = s_app.plan;
+  core_own_unclaim_unstarted(&STORE, &s_app.h);  // a Start that never got in leaves the pick a pick
   if (!own_tmpl("", &p->template_, NULL)) return false;
   p->flags |= PLAN_HAS_TEMPLATE;
   return true;
@@ -79,10 +89,15 @@ void app_changed(void) {
 // an exchange while the last confirm could not write.
 static bool reconcile(void) {
   uint8_t *buf = malloc(CORE_PLAN_MAX);
-  if (!buf) return false;
+  if (!buf) {
+    s_app.unconfirmed = true;  // not done: again before the next exchange (review R5)
+    return false;
+  }
   bool ok = core_reconcile(&STORE, &s_app.h, &s_app.ss, s_app.plan, &s_app.live, buf, CORE_PLAN_MAX, own_tmpl, buf);
   free(buf);
   s_app.unconfirmed = !ok;
+  // the stored plan's template is today's: a pick waiting for Start goes back over it (review R2)
+  if (s_app.picked) s_app.picked = !core_live_running(s_app.live) && restore_picked();
   return ok;
 }
 
@@ -108,11 +123,11 @@ static void every(void *data) {
   app_sync();
 }
 
-bool app_init(void) {
-  store_init();
+int app_init(void) {
+  if (!store_init()) return APP_NO_STORAGE;
   // PEBBLE: malloc'd, not a global: a 38 KB global would be counted against the app's size at load.
   s_app.plan = malloc(sizeof(CorePlan));
-  if (!s_app.plan) return false;
+  if (!s_app.plan) return APP_NO_MEMORY;
   memset(s_app.plan, 0, sizeof(CorePlan));
   s_app.js = -1;
   if (!core_outbox_load(&STORE, &s_app.h)) {
@@ -131,7 +146,7 @@ bool app_init(void) {
   count_waiting();
   heap_log("start");
   s_every = app_timer_register(SYNC_EVERY_MS, every, NULL);
-  return true;
+  return APP_OK;
 }
 
 void app_deinit(void) {
@@ -178,7 +193,11 @@ bool app_start(void) {
   uint16_t ms;
   uint32_t at = now_s(&ms);
   core_make_start_event(&ev, wid, p->template_.rids, at, ms);
+  s_start_tmpl = &p->template_;
+  s_start_wid = wid;
   int r = app_record(&ev);
+  s_start_tmpl = NULL;
+  s_start_wid = NULL;
   if (r == OB_OK) s_app.picked = false;
   else note(r == OB_FULL ? "Watch is full. Open the Pebble app on your phone to sync." : "Couldn't save. Try again.");
   return r == OB_OK;
@@ -312,6 +331,7 @@ void app_resolve_prompt(bool send) {
     note("Couldn't save. Try again.");
     return;
   }
+  s_app.picked = false;  // the pick was the earlier pairing's (core_pair_resolve dropped it)
   s_app.live = core_overlay(s_app.plan, &STORE, &s_app.h, &s_app.ss, own_tmpl, NULL);
   core_session_for(&s_app.ss, core_live_running(s_app.live) ? s_app.plan->workout.id : "");
   core_session_save(&STORE, &s_app.ss);
@@ -326,9 +346,11 @@ void app_on_plan(void) {
     case USE_INSTALL: {
       CorePlan *p = s_app.plan;
       char old[CORE_WID_LEN] = "";
+      CoreSummary ended;  // for "Ended on your phone", kept only once the plan is (review R4)
+      memset(&ended, 0, sizeof ended);
       if (core_live_running(s_app.live)) {
         snprintf(old, sizeof old, "%s", p->workout.id);
-        s_app.ended = core_summary(&p->workout, now_s(NULL), &s_app.ss);  // for "Ended on your phone"
+        ended = core_summary(&p->workout, now_s(NULL), &s_app.ss);
       }
       bool stored = core_plan_install(&STORE, l->buf, l->len, p);
       free_buf();  // before the overlay may need memory for the own template
@@ -336,9 +358,22 @@ void app_on_plan(void) {
         note("Couldn't save the plan");
         return;  // no plan_ok: the ACK settles nothing
       }
+      if (old[0]) s_app.ended = ended;
       bool confirmed;
-      s_app.transition = core_plan_show(&STORE, &s_app.h, &s_app.ss, p, &s_app.live, old, own_tmpl, NULL, &confirmed);
+      s_short = false;
+      int tr = core_plan_show(&STORE, &s_app.h, &s_app.ss, p, &s_app.live, old, own_tmpl, NULL, &confirmed);
       s_app.unconfirmed = !confirmed;
+      if (s_short) {
+        // The watch's own workout could not be rebuilt for want of memory, not for want of a
+        // template: nothing is settled or said to have ended, and it is rebuilt now if memory allows,
+        // else before the next exchange (review R5).
+        APP_LOG(APP_LOG_LEVEL_WARNING, "plan shown short of memory: rebuilt again");
+        s_app.transition = 0;
+        if (!reconcile()) s_app.unconfirmed = true;
+        note("Low on memory, trying again");
+        break;
+      }
+      s_app.transition = tr;
       if (s_app.picked) s_app.picked = restore_picked();
       l->plan_ok = true;
       {
@@ -372,6 +407,9 @@ void app_on_plan(void) {
       bool took = core_pick_take(&STORE, &s_app.h, &s_app.ss, s_app.plan, l->buf, l->len);
       free_buf();
       if (took) s_app.picked = true;
+      // A pick that did not save may have taken the earlier one's storage with it: show what can be
+      // started, the earlier pick if it is still there, else the plan's own (review R3).
+      else if (s_app.picked) reconcile();
       APP_LOG(APP_LOG_LEVEL_INFO, "pick %s: '%s'", took ? "taken" : "refused", s_app.plan->template_.name);
       note(took ? "Routine ready to start" : "Couldn't take that routine");
       break;
@@ -385,11 +423,13 @@ void app_on_plan(void) {
 }
 
 void app_on_ack(const char *csv) {
+  bool taken = s_app.link.plan_ok;
   int n = core_link_settle(&s_app.link, &s_app.h, &s_app.ss, csv);
   if (n > 0 && !core_outbox_settle(&STORE, &s_app.h, n)) {
     note("Couldn't save. Try again.");
     return;
   }
+  if (!taken) return;  // the plan was not taken: what went wrong stays said (review R4)
   APP_LOG(APP_LOG_LEVEL_INFO, "%d settled", n);
   snprintf(s_app.note, sizeof s_app.note, "Synced, %d sent", n);
 }

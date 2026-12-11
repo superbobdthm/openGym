@@ -7,3 +7,10 @@ cc -std=c11 -Wall -Wextra -Werror -I src/c src/c/core.c test/core_test.c -o buil
 build/core_test
 cc -std=c11 -Wall -Wextra -Werror -I src/c src/c/core.c test/sim_test.c -o build/sim_test
 build/sim_test
+
+# app.c, link.c and store.c over a stand-in pebble.h (test/pebble), with the message keys made from
+# package.json in the order the SDK numbers them.
+mkdir -p build/test-include
+node -e "const k = require('./package.json').pebble.messageKeys; console.log(k.map((n, i) => '#define MESSAGE_KEY_' + n + ' ' + (10000 + i)).join('\n'))" > build/test-include/message_keys.h
+cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -I test/pebble -I test -I build/test-include -I src/c src/c/core.c test/app_test.c -o build/app_test
+build/app_test

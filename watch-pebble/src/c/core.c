@@ -879,11 +879,19 @@ static bool read_plan_ptr(const CorePersist *p, PlanPtr *ptr) {
   return p->read(KEY_PLAN_PTR, ptr, sizeof *ptr) == (int)sizeof *ptr && ptr->slot <= 1 && fits_slot(ptr->len);
 }
 
-static bool read_own_ptr(const CorePersist *p, OwnPtr *op) {
+// The top bit of the stored length: the template was a pick when a Start claimed it (Task 7 review
+// R3). A template is at most CORE_PLAN_MAX bytes, so the bit was always 0 before; such a pointer reads
+// as not from a pick.
+#define OWN_FROM_PICK 0x80000000u
+
+static bool read_own_ptr_from(const CorePersist *p, OwnPtr *op, bool *from_pick) {
   if (p->read(KEY_OWN_PTR, op, sizeof *op) != (int)sizeof *op) return false;
   op->wid[sizeof op->wid - 1] = 0;
+  if (from_pick) *from_pick = (op->len & OWN_FROM_PICK) != 0;
+  op->len &= ~OWN_FROM_PICK;
   return fits_slot(op->len);
 }
+static bool read_own_ptr(const CorePersist *p, OwnPtr *op) { return read_own_ptr_from(p, op, NULL); }
 
 static bool write_own_ptr(const CorePersist *p, uint32_t len, const char *wid) {
   OwnPtr op;
@@ -891,6 +899,30 @@ static bool write_own_ptr(const CorePersist *p, uint32_t len, const char *wid) {
   op.len = len;
   copy_str(op.wid, sizeof op.wid, wid);
   return p->write(KEY_OWN_PTR, &op, sizeof op);
+}
+
+// The workout id a Start would be given now ("watch-" and the outbox's next event id).
+static void next_start_wid(const CoreOutboxHeader *h, char *wid, size_t n) {
+  CoreOutboxHeader t = *h;
+  CoreEvent ev;
+  core_assign_id(&t, &ev);
+  snprintf(wid, n, "watch-%s", ev.id);
+}
+
+// A pick that a Start claimed, where the Start never got into the outbox (a failed write, or the
+// watch closed between the two): its wid is still the one the next Start would be given.
+static bool claim_unstarted(const CoreOutboxHeader *h, const OwnPtr *op, bool from_pick) {
+  char next[CORE_WID_LEN];
+  if (!op->wid[0] || !from_pick) return false;
+  next_start_wid(h, next, sizeof next);
+  return strcmp(op->wid, next) == 0;
+}
+
+bool core_own_unclaim_unstarted(const CorePersist *p, const CoreOutboxHeader *h) {
+  OwnPtr op;
+  bool from_pick;
+  if (!read_own_ptr_from(p, &op, &from_pick) || !claim_unstarted(h, &op, from_pick)) return true;
+  return write_own_ptr(p, op.len, "");
 }
 
 bool core_plan_store(const CorePersist *p, const uint8_t *bytes, size_t len) {
@@ -931,7 +963,7 @@ bool core_own_claim(const CorePersist *p, const char *wid) {
   if (!read_own_ptr(p, &op)) return false;
   if (strcmp(op.wid, wid) == 0) return true;
   if (op.wid[0]) return false;
-  return write_own_ptr(p, op.len, wid);
+  return write_own_ptr(p, op.len | OWN_FROM_PICK, wid);
 }
 
 size_t core_own_load(const CorePersist *p, const char *wid, uint8_t *buf, size_t max) {
@@ -1010,6 +1042,17 @@ int core_plan_transition(const char *old_wid, const CorePlan *plan, int live, co
 
 // --- Pairing
 
+// A routine picked but not started (own-template slot, wid "") is the old account's: it goes before
+// the new pairing is saved, so a cut between the two never leaves it under the new one (Task 7 review
+// R1). A Start's template (wid set) stays: the overlay decides what of it the new pairing keeps.
+static bool drop_unclaimed_pick(const CorePersist *p, const CoreOutboxHeader *h) {
+  OwnPtr op;
+  bool from_pick;
+  if (!read_own_ptr_from(p, &op, &from_pick)) return true;
+  if (op.wid[0] && !claim_unstarted(h, &op, from_pick)) return true;
+  return p->remove(KEY_OWN_PTR);
+}
+
 int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair) {
   if (pair == h->pair) {
     ss->prompt = 0;
@@ -1022,7 +1065,7 @@ int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, 
   CoreOutboxHeader nh = *h;
   nh.first = nh.sent;  // what the old pairing's server took is not this one's to confirm
   nh.pair = pair;
-  if (!core_outbox_save(p, &nh)) return PAIR_FAIL;
+  if (!drop_unclaimed_pick(p, h) || !core_outbox_save(p, &nh)) return PAIR_FAIL;
   *h = nh;
   ss->prompt = 0;
   return PAIR_ADOPTED;
@@ -1034,7 +1077,7 @@ bool core_pair_resolve(const CorePersist *p, CoreOutboxHeader *h, CoreSession *s
   // what the old pairing's server took is not this one's to confirm; Delete drops the rest too
   if (!send) nh.sent = nh.end;
   nh.first = nh.sent;
-  if (!core_outbox_save(p, &nh)) return false;
+  if (!drop_unclaimed_pick(p, h) || !core_outbox_save(p, &nh)) return false;
   *h = nh;
   ss->prompt = 0;
   return true;
@@ -1182,8 +1225,9 @@ bool core_pick_take(const CorePersist *p, const CoreOutboxHeader *h, const CoreS
                     const uint8_t *bytes, size_t len) {
   char own[CORE_WID_LEN];
   if (core_own_running(p, h, plan, ss, own) || !core_plan_decode_template(bytes, len, NULL)) return false;
-  if (!core_own_store(p, bytes, len, "")) return false;
-  return core_plan_decode_template(bytes, len, &plan->template_);
+  if (!core_own_store(p, bytes, len, "") || !core_plan_decode_template(bytes, len, &plan->template_)) return false;
+  plan->flags |= PLAN_HAS_TEMPLATE;  // a pick on a day with no routine can be started too (review R2)
+  return true;
 }
 
 bool core_reconcile(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, CorePlan *plan, int *live,

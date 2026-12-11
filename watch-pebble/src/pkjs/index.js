@@ -12,22 +12,8 @@ const sync = require('./sync.js')
 const config = require('./config.js')
 const xhr = require('./xhr.js')
 
-const SEND_TRIES = 3  // a message the watch refused is tried twice more
-
-// One message to the watch, as a Promise: settles once the watch has it, rejects after SEND_TRIES.
-function send (message) {
-  return new Promise(function (resolve, reject) {
-    let tries = 0
-    function attempt () {
-      tries++
-      Pebble.sendAppMessage(message, function () { resolve() }, function (e) {
-        if (tries < SEND_TRIES) setTimeout(attempt, 300)
-        else reject(new Error('the watch refused the message' + (e && e.error ? ': ' + JSON.stringify(e.error) : '')))
-      })
-    }
-    attempt()
-  })
-}
+// One message to the watch, with retries (send.js).
+const send = require('./send.js').sendWith(function (m, ok, fail) { Pebble.sendAppMessage(m, ok, fail) })
 
 const phone = sync.createSync({ storage: localStorage, request: xhr.request, send: send })
 let pageState = ''  // what the settings page says next: 'failed' after a code that did not work

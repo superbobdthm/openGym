@@ -1,0 +1,739 @@
+// The watch's own files (store.c, link.c, app.c) on the computer, over the stand-in pebble.h in
+// test/pebble: launch, the phone half's messages, plans, picks, power cuts and relaunches, driven
+// through the same entry points the watch uses. Run by scripts/test-c.sh.
+//
+// The three files are included here, so a "relaunch" can clear their statics the way a real close
+// and reopen does (only storage survives).
+#include <pebble.h>
+
+bool fake_log_on;
+size_t fake_malloc_fail_from;
+int fake_malloc_fails;
+uint64_t fake_now_ms;
+bool fake_connected;
+
+#include "../src/c/store.c"
+#include "../src/c/link.c"
+#include "../src/c/app.c"
+
+static int failures;
+#define CHECK(cond) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
+#define TEST(name) static void name(void)
+#define RUN(name) do { int before = failures; fresh(); name(); printf("%s %s\n", failures == before ? "ok  " : "FAIL", #name); } while (0)
+
+// --- The stand-in's moving parts
+
+struct AppTimer { uint64_t due; AppTimerCallback cb; void *data; bool live; };
+static struct AppTimer TIMERS[64];
+
+AppTimer *app_timer_register(uint32_t ms, AppTimerCallback cb, void *data) {
+  for (int i = 0; i < 64; i++)
+    if (!TIMERS[i].live) {
+      TIMERS[i] = (struct AppTimer){ fake_now_ms + ms, cb, data, true };
+      return &TIMERS[i];
+    }
+  printf("  FAIL out of timers\n");
+  failures++;
+  return NULL;
+}
+void app_timer_cancel(AppTimer *t) { if (t) t->live = false; }
+
+// The clock moves on by `ms`, firing every timer that comes due on the way, in order.
+static void fake_advance(uint64_t ms) {
+  uint64_t end = fake_now_ms + ms;
+  for (;;) {
+    struct AppTimer *next = NULL;
+    for (int i = 0; i < 64; i++)
+      if (TIMERS[i].live && TIMERS[i].due <= end && (!next || TIMERS[i].due < next->due)) next = &TIMERS[i];
+    if (!next) break;
+    fake_now_ms = next->due;
+    next->live = false;
+    next->cb(next->data);
+  }
+  fake_now_ms = end;
+}
+
+DictionaryResult fake_dict_put(DictionaryIterator *it, uint32_t key, TupleType type, const void *data, uint16_t len) {
+  // a tuple costs 7 bytes of header and its value (pebble.h dict_calc_buffer_size)
+  if (it->n >= FAKE_TUPLES || len > FAKE_VALUE_MAX || it->bytes + 7 + len > it->max) return DICT_NOT_ENOUGH_STORAGE;
+  Tuple *t = &it->t[it->n];
+  t->key = key;
+  t->type = type;
+  t->length = len;
+  t->value = &it->v[it->n];
+  memcpy(t->value->data, data, len);
+  it->bytes += 7 + len;
+  it->n++;
+  return DICT_OK;
+}
+
+static void dict_copy(DictionaryIterator *to, const DictionaryIterator *from) {
+  *to = *from;
+  for (int i = 0; i < to->n; i++) to->t[i].value = &to->v[i];
+}
+
+static AppMessageInboxReceived IN_CB;
+static AppMessageOutboxSent SENT_CB;
+static AppMessageOutboxFailed FAILED_CB;
+static uint32_t OUT_SIZE, IN_SIZE;
+static AppMessageResult OPEN_RESULT;
+static DictionaryIterator OUT;
+static bool OUT_BEGUN, IN_FLIGHT;
+static DictionaryIterator FLYING;  // the message on its way
+#define SENT_MAX 256
+static DictionaryIterator SENT[SENT_MAX];  // every message handed to the system, in order
+static int NSENT;
+
+void app_message_register_inbox_received(AppMessageInboxReceived cb) { IN_CB = cb; }
+void app_message_register_inbox_dropped(AppMessageInboxDropped cb) { (void)cb; }
+void app_message_register_outbox_sent(AppMessageOutboxSent cb) { SENT_CB = cb; }
+void app_message_register_outbox_failed(AppMessageOutboxFailed cb) { FAILED_CB = cb; }
+void app_message_deregister_callbacks(void) { IN_CB = NULL; SENT_CB = NULL; FAILED_CB = NULL; }
+AppMessageResult app_message_open(const uint32_t in, const uint32_t out) {
+  IN_SIZE = in;
+  OUT_SIZE = out;
+  return OPEN_RESULT;
+}
+AppMessageResult app_message_outbox_begin(DictionaryIterator **it) {
+  if (IN_FLIGHT) return APP_MSG_BUSY;
+  memset(&OUT, 0, sizeof OUT);
+  OUT.max = OUT_SIZE;
+  OUT_BEGUN = true;
+  *it = &OUT;
+  return APP_MSG_OK;
+}
+AppMessageResult app_message_outbox_send(void) {
+  if (!OUT_BEGUN) return APP_MSG_INVALID_ARGS;
+  OUT_BEGUN = false;
+  IN_FLIGHT = true;
+  dict_copy(&FLYING, &OUT);
+  if (NSENT < SENT_MAX) dict_copy(&SENT[NSENT++], &OUT);
+  return APP_MSG_OK;
+}
+
+// The phone acknowledges the message on its way (outbox_sent), or it fails (outbox_failed).
+static bool phone_takes(void) {
+  if (!IN_FLIGHT) return false;
+  IN_FLIGHT = false;
+  DictionaryIterator it;
+  dict_copy(&it, &FLYING);
+  if (SENT_CB) SENT_CB(&it, NULL);
+  return true;
+}
+static bool phone_refuses(AppMessageResult why) {
+  if (!IN_FLIGHT) return false;
+  IN_FLIGHT = false;
+  DictionaryIterator it;
+  dict_copy(&it, &FLYING);
+  if (FAILED_CB) FAILED_CB(&it, why, NULL);
+  return true;
+}
+// Every message the watch sends from here is acknowledged, with any retry timers run.
+static void phone_takes_all(void) {
+  for (int guard = 0; guard < 200; guard++) {
+    if (!phone_takes()) {
+      fake_advance(1000);
+      if (!IN_FLIGHT) return;
+    }
+  }
+}
+
+void ui_refresh(void) {}
+
+// --- Reading what was sent
+
+static bool num_of(const DictionaryIterator *it, uint32_t key, int32_t *out) {
+  Tuple *t = dict_find(it, key);
+  if (!t || (t->type != TUPLE_UINT && t->type != TUPLE_INT)) return false;
+  *out = t->length == 1 ? t->value->uint8 : t->length == 2 ? t->value->uint16 : t->value->int32;
+  return true;
+}
+// The batch number of the last SYNC (or PICK) sent; 0 if none.
+static uint32_t last_exchange(void) {
+  for (int i = NSENT - 1; i >= 0; i--) {
+    int32_t b;
+    if (num_of(&SENT[i], MESSAGE_KEY_SYNC, &b)) return (uint32_t)b;
+    if (dict_find(&SENT[i], MESSAGE_KEY_PICK) && num_of(&SENT[i], MESSAGE_KEY_BATCH, &b)) return (uint32_t)b;
+  }
+  return 0;
+}
+// The ids of the events sent with exchange `batch`, joined by ','; how many.
+static int ids_sent(uint32_t batch, char *csv, size_t max) {
+  int n = 0;
+  csv[0] = 0;
+  for (int i = 0; i < NSENT; i++) {
+    int32_t b;
+    Tuple *id = dict_find(&SENT[i], MESSAGE_KEY_ID);
+    if (!id || !num_of(&SENT[i], MESSAGE_KEY_BATCH, &b) || (uint32_t)b != batch) continue;
+    // a frame sent again is the same event
+    if (strstr(csv, id->value->cstring)) continue;
+    snprintf(csv + strlen(csv), max - strlen(csv), "%s%s", n ? "," : "", id->value->cstring);
+    n++;
+  }
+  return n;
+}
+
+// --- The phone half's messages
+
+static DictionaryIterator IN;
+static void in_begin(uint32_t batch) {
+  memset(&IN, 0, sizeof IN);
+  IN.max = IN_SIZE;
+  fake_dict_put(&IN, MESSAGE_KEY_BATCH, TUPLE_INT, &(int32_t){ (int32_t)batch }, 4);
+}
+static void in_int(uint32_t key, int32_t v) { fake_dict_put(&IN, key, TUPLE_INT, &v, 4); }
+static void in_deliver(void) {
+  DictionaryIterator it;
+  dict_copy(&it, &IN);
+  if (IN_CB) IN_CB(&it, NULL);
+}
+static void js_status(uint32_t batch, int link, uint32_t pair) {
+  in_begin(batch);
+  in_int(MESSAGE_KEY_LINK, link);
+  in_int(MESSAGE_KEY_PAIR, (int32_t)pair);
+  in_deliver();
+}
+static void js_plan(uint32_t batch, const uint8_t *bytes, size_t n) {
+  int parts = (int)((n + CORE_PART_MAX - 1) / CORE_PART_MAX);
+  for (int i = 0; i < parts; i++) {
+    size_t len = n - (size_t)i * CORE_PART_MAX < CORE_PART_MAX ? n - (size_t)i * CORE_PART_MAX : CORE_PART_MAX;
+    in_begin(batch);
+    in_int(MESSAGE_KEY_PART, i);
+    in_int(MESSAGE_KEY_PARTS, parts);
+    fake_dict_put(&IN, MESSAGE_KEY_PLAN, TUPLE_BYTE_ARRAY, bytes + (size_t)i * CORE_PART_MAX, (uint16_t)len);
+    in_deliver();
+  }
+}
+static void js_ack(uint32_t batch, const char *csv) {
+  in_begin(batch);
+  fake_dict_put(&IN, MESSAGE_KEY_ACK, TUPLE_CSTRING, csv, (uint16_t)(strlen(csv) + 1));
+  in_deliver();
+}
+
+// --- Plans
+
+static uint8_t BYTES[CORE_PLAN_MAX + 16];
+static size_t fixture(const char *name, uint8_t *buf) {
+  char path[128];
+  snprintf(path, sizeof path, "test/fixtures/%s.bin", name);
+  FILE *f = fopen(path, "rb");
+  if (!f) { failures++; printf("  FAIL missing %s\n", path); return 0; }
+  size_t n = fread(buf, 1, CORE_PLAN_MAX + 16, f);
+  fclose(f);
+  return n;
+}
+// The fixtures are pairing 7: the same plan for another pairing, its checksum made again.
+static void rekey(uint8_t *b, size_t n, uint32_t pair) {
+  for (int i = 0; i < 4; i++) b[2 + i] = (uint8_t)(pair >> (8 * i));
+  uint32_t h = 0x811c9dc5;
+  for (size_t i = 0; i < n - 4; i++) h = (h ^ b[i]) * 16777619u;
+  for (int i = 0; i < 4; i++) b[n - 4 + i] = (uint8_t)(h >> (8 * i));
+}
+// The name of `plan`'s template (two kept at a time, so two can be compared).
+static const char *template_name(const char *plan) {
+  static CoreWorkout T;
+  static uint8_t B[CORE_PLAN_MAX + 16];
+  static char names[2][sizeof T.name];
+  static int turn;
+  char *out = names[turn ^= 1];
+  size_t n = fixture(plan, B);
+  snprintf(out, sizeof names[0], "%s", n && core_plan_decode_template(B, n, &T) ? T.name : "?");
+  return out;
+}
+
+// The phone half answers the last sync: OK for `pair`, the plan `plan` (re-keyed to `pair`) in parts,
+// then the first `accept` events sent (-1: all). Returns how many events came with the sync.
+static int js_sync(const char *plan, uint32_t pair, int accept) {
+  phone_takes_all();
+  uint32_t b = last_exchange();
+  char csv[CORE_BATCH_MAX * CORE_ID_LEN + 1];
+  int n = ids_sent(b, csv, sizeof csv);
+  js_status(b, LINK_OK, pair);
+  size_t len = fixture(plan, BYTES);
+  rekey(BYTES, len, pair);
+  js_plan(b, BYTES, len);
+  if (accept >= 0) {
+    char *p = csv;
+    for (int k = 0; k < accept && *p; k++) { p = strchr(p, ','); if (!p) break; p++; }
+    if (accept == 0) csv[0] = 0;
+    else if (p && *p) p[-1] = 0;
+  }
+  js_ack(b, csv);
+  return n;
+}
+// Every fixture's routine is "Pebble test" (routine id r-pt). A picked routine is told apart by
+// renaming it in place: same lengths, the checksum made again by rekey.
+#define PICK_NAME "Picked rout"
+#define PICK_RIDS "r-pk"
+static void rename_routine(uint8_t *b, size_t n) {
+  for (size_t i = 0; i + 11 <= n; i++)
+    if (memcmp(b + i, "Pebble test", 11) == 0) memcpy(b + i, PICK_NAME, 11);
+  for (size_t i = 0; i + 4 <= n; i++)
+    if (memcmp(b + i, "r-pt", 4) == 0) memcpy(b + i, PICK_RIDS, 4);
+}
+// The phone half answers the last PICK with `plan`'s template, as the routine PICK_NAME.
+static void js_pick(const char *plan, uint32_t pair) {
+  phone_takes_all();
+  uint32_t b = last_exchange();
+  js_status(b, LINK_OK, pair);
+  size_t len = fixture(plan, BYTES);
+  rename_routine(BYTES, len);
+  rekey(BYTES, len, pair);
+  js_plan(b, BYTES, len);
+}
+
+// --- Launch and relaunch
+
+static void boot(void) {
+  CHECK(app_init() == APP_OK);
+  link_init();
+}
+// The app closed and opened again: only storage is kept.
+static void relaunch(void) {
+  link_deinit();
+  app_deinit();
+  memset(&s_app, 0, sizeof s_app);
+  s_buf = NULL;
+  s_every = s_expiry = s_next = NULL;
+  memset(&s_out, 0, sizeof s_out);
+  s_retry = NULL;
+  memset(TIMERS, 0, sizeof TIMERS);
+  IN_FLIGHT = OUT_BEGUN = false;
+  boot();
+}
+// A new watch: nothing stored.
+static void fresh(void) {
+  fake_reset();
+  fake_malloc_fail_from = 0;
+  fake_malloc_fails = 0;
+  fake_now_ms = 1800000000000ull;
+  fake_connected = true;
+  OPEN_RESULT = APP_MSG_OK;
+  NSENT = 0;
+  memset(&s_app, 0, sizeof s_app);
+  s_buf = NULL;
+  s_every = s_expiry = s_next = NULL;
+  memset(&s_out, 0, sizeof s_out);
+  s_retry = NULL;
+  memset(TIMERS, 0, sizeof TIMERS);
+  IN_FLIGHT = OUT_BEGUN = false;
+  boot();
+}
+// Paired with `pair` and synced once with `plan`.
+static void paired(uint32_t pair, const char *plan) {
+  js_status(0, LINK_OK, pair);
+  js_sync(plan, pair, -1);
+}
+
+// --- Calibration: what passed on the owner's watch (Task 7 hardware gate) passes here.
+
+TEST(gate_pair_then_plan) {
+  CHECK(app_needs_pairing());
+  js_status(0, LINK_OK, 7);  // the phone half starts, paired
+  CHECK(app_get()->h.pair == 7);
+  CHECK(IN_FLIGHT);  // the first sync went out at once
+  CHECK(!app_has_plan());  // control: nothing yet
+  js_sync("plan-asleep", 7, -1);
+  CHECK(app_has_plan() && !app_needs_pairing());
+  CHECK(!app_get()->link.active);
+  CHECK(strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+  CHECK(strcmp(app_get()->note, "Synced, 0 sent") == 0);
+}
+
+TEST(gate_relaunch_shows_plan_before_sync) {
+  paired(7, "plan-asleep");
+  relaunch();
+  CHECK(app_has_plan());
+  CHECK(strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+}
+
+TEST(gate_offline_start_and_sets_delivered) {
+  paired(7, "plan-asleep");
+  fake_connected = false;  // the phone away: nothing goes out
+  CHECK(app_start());
+  CHECK(app_get()->live == LIVE_OWN);
+  CHECK(app_get()->unsent_other == 1);
+  relaunch();
+  CHECK(app_get()->live == LIVE_OWN);  // the own workout is rebuilt from storage
+  fake_connected = true;
+  app_sync();
+  CHECK(js_sync("plan-asleep", 7, -1) == 1);  // the Start goes, the server takes it
+  CHECK(app_get()->unsent_other == 0);
+  CHECK(app_get()->live == LIVE_OWN);  // the phone has not started it yet: the watch keeps its own
+}
+
+TEST(gate_sync_every_15_seconds) {
+  paired(7, "plan-asleep");
+  int before = NSENT;
+  fake_advance(15000);
+  CHECK(NSENT == before + 1 && IN_FLIGHT);  // one SYNC, nothing waiting to go
+}
+
+// --- Review T7 R1: a routine picked for one account is never shown or started under another.
+
+static bool own_pick_stored(void) {
+  static uint8_t B[CORE_PLAN_MAX];
+  return core_own_load(&STORE, "", B, sizeof B) > 0;
+}
+
+// A pick waiting for Start, on account 7.
+static void picked_on_7(void) {
+  paired(7, "plan-asleep");
+  CHECK(strcmp(template_name("plan-asleep"), PICK_NAME) != 0);  // the test means something
+  app_pick(PICK_RIDS);
+  js_pick("plan-asleep", 7);
+  CHECK(app_get()->picked && own_pick_stored());
+  CHECK(strcmp(app_get()->plan->template_.name, PICK_NAME) == 0);
+}
+
+TEST(pick_dropped_when_repaired) {
+  picked_on_7();
+  js_status(0, LINK_OK, 9);  // paired again, to another account, with nothing waiting
+  CHECK(app_get()->h.pair == 9 && !app_get()->ss.prompt);
+  CHECK(!own_pick_stored());
+  js_sync("plan-asleep", 9, -1);
+  relaunch();
+  CHECK(!app_get()->picked);
+  CHECK(strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+}
+
+TEST(pick_dropped_when_repair_question_answered) {
+  paired(7, "plan-asleep");
+  fake_connected = false;  // a workout started and discarded with the phone away: two events wait
+  CHECK(app_start());
+  CoreEvent ev;
+  core_make_end_event(&ev, EV_DISCARD, app_get()->plan->workout.id, 1800000100, 0);
+  CHECK(app_record(&ev) == OB_OK);
+  fake_connected = true;
+  app_pick(PICK_RIDS);
+  js_pick("plan-asleep", 7);
+  CHECK(app_get()->picked);
+  js_status(0, LINK_OK, 9);
+  CHECK(app_get()->ss.prompt);  // Send or Delete the earlier sets first
+  app_resolve_prompt(false);
+  CHECK(app_get()->h.pair == 9 && !app_get()->ss.prompt);
+  CHECK(!app_get()->picked && !own_pick_stored());
+  js_sync("plan-asleep", 9, -1);
+  relaunch();
+  CHECK(!app_get()->picked);
+  CHECK(strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+}
+
+// A cut between dropping the pick and saving the new pairing: never the old pick under the new one.
+TEST(pick_dropped_before_repair_saved) {
+  for (int k = 1; k <= 4; k++) {
+    fresh();
+    picked_on_7();
+    fake_writes = 0;
+    fake_cut_at = k;  // the k-th write from here dies, and all after it
+    js_status(0, LINK_OK, 9);
+    fake_cut_at = 0;
+    relaunch();
+    if (app_get()->h.pair == 9) CHECK(!own_pick_stored());
+  }
+}
+
+// --- Review T7 R2, R3: the routine shown, the routine Start sends and the template the watch rebuilds
+// the workout from are always the same one.
+
+static CoreEvent last_event(void) {
+  CoreEvent ev;
+  memset(&ev, 0, sizeof ev);
+  CHECK(core_outbox_read(&STORE, &app_get()->h, app_get()->h.end - 1, &ev));
+  return ev;
+}
+// Start, and the workout it began is the one shown, in the event and on the watch, also after a relaunch.
+static void start_is(const char *name, const char *rids) {
+  CHECK(strcmp(app_get()->plan->template_.name, name) == 0);  // shown
+  CHECK(app_start());
+  CoreEvent ev = last_event();
+  CHECK(ev.type == EV_START && strcmp(ev.rids, rids) == 0);  // sent
+  CHECK(app_get()->live == LIVE_OWN && strcmp(app_get()->plan->workout.name, name) == 0);
+  relaunch();
+  CHECK(app_get()->live == LIVE_OWN && strcmp(app_get()->plan->workout.name, name) == 0);  // rebuilt
+}
+
+TEST(pick_kept_through_failed_confirm_and_reload) {
+  paired(7, "plan-asleep");
+  fake_connected = false;  // a Start and its Discard, logged with the phone away
+  CHECK(app_start());
+  CoreEvent ev;
+  core_make_end_event(&ev, EV_DISCARD, app_get()->plan->workout.id, 1800000100, 0);
+  CHECK(app_record(&ev) == OB_OK);
+  fake_connected = true;
+  app_sync();
+  CHECK(js_sync("plan-asleep", 7, -1) == 2);  // the server took both
+  app_pick(PICK_RIDS);
+  js_pick("plan-asleep", 7);
+  CHECK(app_get()->picked);
+  app_sync();
+  fake_fail_key = KEY_EVENTS + app_get()->h.first % CORE_OUTBOX_MAX;  // confirming the Start can't write
+  js_sync("plan-asleep", 7, -1);
+  CHECK(app_get()->unconfirmed);  // the case this test is about
+  fake_connected = true;
+  app_sync();  // reloads the stored plan first, then waits for an answer that never comes
+  CHECK(!app_get()->unconfirmed && app_get()->link.active);
+  start_is(PICK_NAME, PICK_RIDS);
+}
+
+TEST(pick_on_rest_day_can_start) {
+  paired(7, "plan-restday");
+  CHECK(!(app_get()->plan->flags & PLAN_HAS_TEMPLATE));  // nothing for today
+  app_pick(PICK_RIDS);
+  js_pick("plan-asleep", 7);
+  CHECK(app_get()->picked);
+  start_is(PICK_NAME, PICK_RIDS);
+}
+
+// The Start's own writes fail after the pick was claimed for it: the pick is still there.
+TEST(pick_survives_failed_start) {
+  for (int k = 2; k <= 3; k++) {  // write 1 claims the pick; 2 is the event, 3 the outbox header
+    fresh();
+    picked_on_7();
+    fake_connected = false;
+    fake_writes = 0;
+    fake_fail_once = k;
+    CHECK(!app_start());
+    fake_fail_once = 0;
+    CHECK(app_get()->picked && strcmp(app_get()->plan->template_.name, PICK_NAME) == 0);
+    start_is(PICK_NAME, PICK_RIDS);  // tried again, it starts the pick
+  }
+}
+
+TEST(pick_survives_cut_during_start) {
+  for (int k = 2; k <= 3; k++) {
+    fresh();
+    picked_on_7();
+    fake_connected = false;
+    fake_writes = 0;
+    fake_cut_at = k;  // the watch dies at the k-th write
+    app_start();
+    fake_cut_at = 0;
+    relaunch();
+    if (app_get()->live == LIVE_OWN) continue;  // the Start got in after all
+    CHECK(app_get()->picked && strcmp(app_get()->plan->template_.name, PICK_NAME) == 0);
+    start_is(PICK_NAME, PICK_RIDS);
+  }
+}
+
+// The same cut during a Start from today's routine (not a pick): it never comes back as a pick, or a
+// later day's plan would be shown under yesterday's routine.
+TEST(cut_today_start_not_taken_for_a_pick) {
+  for (int k = 1; k <= 12; k++) {
+    fresh();
+    paired(7, "plan-asleep");
+    fake_connected = false;
+    fake_writes = 0;
+    fake_cut_at = k;
+    app_start();
+    fake_cut_at = 0;
+    relaunch();
+    CHECK(!app_get()->picked);
+  }
+}
+
+// A second pick fails to save: what is shown can still be started, and is what a relaunch shows.
+TEST(failed_second_pick_leaves_a_startable_routine) {
+  for (int k = 1; k <= 3; k++) {
+    fresh();
+    picked_on_7();
+    app_pick(PICK_RIDS);
+    phone_takes_all();
+    fake_writes = 0;
+    fake_fail_once = k;  // a write of the second pick's template fails
+    js_pick("plan-asleep", 7);
+    fake_fail_once = 0;
+    char shown[sizeof app_get()->plan->template_.name];
+    snprintf(shown, sizeof shown, "%s", app_get()->plan->template_.name);
+    fake_connected = false;
+    CHECK(app_start());
+    CoreEvent ev = last_event();
+    CHECK(strcmp(app_get()->plan->workout.name, shown) == 0);
+    CHECK(strcmp(ev.rids, strcmp(shown, PICK_NAME) == 0 ? PICK_RIDS : "r-pt") == 0);
+  }
+}
+
+// --- Review T7 R4: a failed write leaves what the watch shows as it was, and says so.
+
+TEST(failed_plan_save_keeps_summary_and_says_so) {
+  paired(7, "plan-active");
+  CHECK(app_get()->live == LIVE_PHONE);
+  CoreSummary before = app_get()->ended;
+  app_sync();
+  fake_fail_key = KEY_PLAN_PTR;  // the next plan can't be stored
+  js_sync("plan-asleep", 7, -1);
+  CHECK(memcmp(&app_get()->ended, &before, sizeof before) == 0);
+  CHECK(strcmp(app_get()->note, "Couldn't save the plan") == 0);  // not "Synced": the ACK settled nothing
+  CHECK(app_get()->live == LIVE_PHONE);
+}
+
+// The session save at the end of a plan's showing fails: a relaunch shows the same thing as without
+// the failure (the session's choices are worked out again from the stored plan).
+TEST(failed_last_session_save_same_after_relaunch) {
+  for (int failing = 0; failing <= 1; failing++) {
+    fresh();
+    paired(7, "plan-asleep");
+    app_sync();
+    if (failing) fake_fail_key = KEY_SESSION;
+    js_sync("plan-active", 7, -1);
+    relaunch();
+    CHECK(app_get()->live == LIVE_PHONE);
+    CHECK(app_get()->ss.wid_hash == core_fnv(app_get()->plan->workout.id));
+  }
+}
+
+// --- Review T7 R5: short of memory is not taken for "no such workout".
+
+TEST(launch_short_of_memory_reconciles_before_next_exchange) {
+  paired(7, "plan-asleep");
+  fake_malloc_fail_from = CORE_PLAN_MAX;
+  fake_malloc_fails = 1;  // the launch's reconcile gets no buffer
+  relaunch();
+  CHECK(app_get()->unconfirmed);
+  int before = NSENT;
+  app_sync();  // done first now, with memory back
+  CHECK(!app_get()->unconfirmed && NSENT == before + 1);
+}
+
+TEST(own_workout_kept_when_plan_comes_short_of_memory) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(app_start());
+  fake_connected = true;
+  app_sync();
+  fake_malloc_fail_from = CORE_PLAN_MAX;
+  fake_malloc_fails = -1;  // no 40 KB for the own template while the plan is taken
+  js_sync("plan-asleep", 7, -1);  // the phone took the Start but runs nothing yet
+  fake_malloc_fails = 0;
+  CHECK(app_get()->transition == 0);  // not "ended on your phone"
+  CHECK(app_get()->unsent_other == 1);  // nothing settled while the watch could not show it right
+  CHECK(app_get()->unconfirmed);
+  app_sync();  // rebuilt first, with memory back
+  CHECK(app_get()->live == LIVE_OWN);
+  relaunch();
+  CHECK(app_get()->live == LIVE_OWN);
+}
+
+TEST(start_short_of_memory_still_starts) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  fake_malloc_fail_from = CORE_PLAN_MAX;
+  fake_malloc_fails = -1;
+  bool started = app_start();
+  fake_malloc_fails = 0;
+  // either nothing happened, or the workout runs: never a Start sent for a workout not shown
+  if (started) CHECK(app_get()->live == LIVE_OWN && strcmp(app_get()->plan->workout.name, template_name("plan-asleep")) == 0);
+  else CHECK(app_get()->unsent_other == 0);
+}
+
+// --- Review T7 R6: the system's "sent" or "failed" for a message is only taken for the message that
+// went out, never for the next exchange's.
+
+static int sent_with_sync(uint32_t batch) {
+  int n = 0;
+  for (int i = 0; i < NSENT; i++) {
+    int32_t b;
+    if (num_of(&SENT[i], MESSAGE_KEY_SYNC, &b) && (uint32_t)b == batch) n++;
+  }
+  return n;
+}
+
+// Sync A's SYNC is on its way when the watch gives up on A (30 s) and begins B, whose SYNC finds the
+// outbox busy. A's late "sent" must not count as B's.
+static uint32_t a_given_up_b_busy(void) {
+  paired(7, "plan-asleep");
+  app_sync();
+  uint32_t a = last_exchange();
+  CHECK(IN_FLIGHT && a);
+  fake_advance(30800);  // A expires at 30.5 s; B begins 0.2 s later and is told BUSY
+  CHECK(app_get()->link.active && app_get()->link.batch != a);
+  CHECK(sent_with_sync(app_get()->link.batch) == 0);  // B has sent nothing yet
+  return a;
+}
+
+TEST(late_sent_of_old_sync_not_taken_for_next) {
+  a_given_up_b_busy();
+  uint32_t b = app_get()->link.batch;
+  CHECK(phone_takes());  // A's "sent" arrives late
+  fake_advance(1000);    // B's retry
+  CHECK(sent_with_sync(b) == 1 && IN_FLIGHT);
+}
+
+TEST(late_failure_of_old_sync_not_counted_for_next) {
+  a_given_up_b_busy();
+  uint32_t b = app_get()->link.batch;
+  CHECK(phone_refuses(APP_MSG_SEND_TIMEOUT));  // A's "failed" arrives late
+  fake_advance(1000);
+  CHECK(sent_with_sync(b) == 1);
+  // B has three tries (RETRIES 2): the BUSY was one, this refusal the second, so one more goes out
+  CHECK(phone_refuses(APP_MSG_SEND_TIMEOUT));
+  fake_advance(1000);
+  CHECK(sent_with_sync(b) == 2);
+  CHECK(app_get()->link.active && app_get()->link.batch == b);
+}
+
+// --- Review T7 R7: storage is used only once its layout check fully succeeded.
+
+// Close, then open with storage as it is; what app_init said.
+static int reopen(void) {
+  link_deinit();
+  app_deinit();
+  memset(&s_app, 0, sizeof s_app);
+  s_buf = NULL;
+  s_every = s_expiry = s_next = NULL;
+  memset(&s_out, 0, sizeof s_out);
+  s_retry = NULL;
+  memset(TIMERS, 0, sizeof TIMERS);
+  IN_FLIGHT = OUT_BEGUN = false;
+  int r = app_init();
+  if (r == APP_OK) link_init();
+  return r;
+}
+
+TEST(version_write_failure_stops_launch) {
+  fake_reset();
+  fake_fail_key = KEY_VERSION;
+  CHECK(reopen() == APP_NO_STORAGE);
+  CHECK(reopen() == APP_OK);  // the next open works
+  CHECK(persist_read_int(KEY_VERSION) == STORE_VERSION);
+}
+
+TEST(old_layout_not_blessed_until_cleared) {
+  paired(7, "plan-asleep");
+  int32_t old = STORE_VERSION + 1;  // data of another layout
+  CHECK(persist_write_int(KEY_VERSION, old) == 4);
+  CHECK(persist_exists(KEY_OUTBOX));
+  fake_fail_key = KEY_OUTBOX;  // its outbox header will not go
+  CHECK(reopen() == APP_NO_STORAGE);
+  CHECK(persist_read_int(KEY_VERSION) == old);  // still marked as the old layout
+  CHECK(reopen() == APP_OK);  // cleared this time
+  CHECK(persist_read_int(KEY_VERSION) == STORE_VERSION);
+  CHECK(app_get()->h.pair == 0 && app_needs_pairing());  // nothing of the old layout was read
+}
+
+int main(void) {
+  RUN(gate_pair_then_plan);
+  RUN(gate_relaunch_shows_plan_before_sync);
+  RUN(gate_offline_start_and_sets_delivered);
+  RUN(gate_sync_every_15_seconds);
+  RUN(pick_dropped_when_repaired);
+  RUN(pick_dropped_when_repair_question_answered);
+  RUN(pick_dropped_before_repair_saved);
+  RUN(pick_kept_through_failed_confirm_and_reload);
+  RUN(pick_on_rest_day_can_start);
+  RUN(pick_survives_failed_start);
+  RUN(pick_survives_cut_during_start);
+  RUN(failed_second_pick_leaves_a_startable_routine);
+  RUN(cut_today_start_not_taken_for_a_pick);
+  RUN(failed_plan_save_keeps_summary_and_says_so);
+  RUN(failed_last_session_save_same_after_relaunch);
+  RUN(launch_short_of_memory_reconciles_before_next_exchange);
+  RUN(own_workout_kept_when_plan_comes_short_of_memory);
+  RUN(start_short_of_memory_still_starts);
+  RUN(late_sent_of_old_sync_not_taken_for_next);
+  RUN(late_failure_of_old_sync_not_counted_for_next);
+  RUN(version_write_failure_stops_launch);
+  RUN(old_layout_not_blessed_until_cleared);
+  printf("%d failed\n", failures);
+  return failures != 0;
+}

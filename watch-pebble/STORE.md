@@ -23,8 +23,8 @@ openGym is self-hosted: everyone runs their own server, at their own address. Th
 only lets a watch app reach websites it names when it is built, and your server's address
 isn't known until you type it in Settings. So the app has to ask for any website.
 
-It only ever connects to the one server address you enter in Settings: to pair, and to sync
-your workouts. It sends nothing anywhere else.
+The app makes requests only to the server address you enter in Settings: one to pair, and one
+each time it syncs your workouts. It has no other addresses built in, no analytics and no ads.
 
 The optional home-network permission is only needed if your openGym server is on your home
 network (an address like 192.168.1.20 or gym.local).
@@ -36,5 +36,8 @@ Keep these true, or change the text above:
 - Every request goes through `src/pkjs/relay.js` (`/api/watch/redeem` and `/api/watch/box`),
   to the server saved at pairing (`og_server` in `src/pkjs/sync.js`). No other code makes a
   request.
+- The text says what the app asks for, not where data can end up: a server can answer with a
+  redirect, and the phone's request code decides whether to follow it (Task 7 review). So no
+  "nothing anywhere else" promise.
 - Permissions are in `package.json` `pebble.usesPermissions`: Internet with no domain list
   (any website, required) and LocalNetwork (optional).

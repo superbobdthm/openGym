@@ -74,9 +74,14 @@ function createSync (o) {
   // One message to the watch, after those before it, and only if `ok()` still holds then. Resolves
   // true once sent, false when it was stale; rejects when the watch never had it.
   function post (m, ok) {
+    let given = false  // given up on (the timeout): not tried again either
     const p = outgoing.then(function () {
       if (!ok()) return false
-      return within(send(m), sendTimeoutMs).then(function () { return true })
+      const keep = function () { return !given && ok() }
+      return within(send(m, keep), sendTimeoutMs).then(function () { return true }, function (e) {
+        given = true
+        throw e
+      })
     })
     outgoing = p.catch(function () {})
     return p

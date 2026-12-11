@@ -1,0 +1,50 @@
+{
+  "v": 1,
+  "unit": "kg",
+  "restSec": 90,
+  "ready": {
+    "today": null,
+    "others": [
+      {
+        "routineIds": [
+          "r-a"
+        ],
+        "name": "Pull day",
+        "entries": []
+      },
+      {
+        "routineIds": [
+          "r-b"
+        ],
+        "name": "Leg day",
+        "entries": [],
+        "folder": "Strength"
+      },
+      {
+        "routineIds": [
+          "r-c"
+        ],
+        "name": "Hips and back",
+        "entries": [],
+        "folder": "Mobility"
+      }
+    ]
+  },
+  "active": null,
+  "settings": {
+    "health": false,
+    "restHaptics": true,
+    "crown": "reps",
+    "show": {
+      "hr": true,
+      "last": false,
+      "next": true
+    },
+    "lang": "en"
+  },
+  "streak": {
+    "weeks": 3,
+    "thisWeekDone": true
+  },
+  "now": 1800000100000
+}

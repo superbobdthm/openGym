@@ -20,6 +20,7 @@ static struct {
   int kind;        // XCH_SYNC or XCH_PICK
   int i, total;    // message i of total: a sync's events, then SYNC; a pick's one PICK
   int tries;
+  bool flying;     // message i was handed to the system and its "sent" or "failed" is still to come
   char rids[CORE_RIDS_LEN];
 } s_out;
 static AppTimer *s_retry;
@@ -75,7 +76,8 @@ static bool send_current(void) {
          dict_write_cstring(it, MESSAGE_KEY_PFX, a->h.prefix) == DICT_OK &&
          dict_write_uint32(it, MESSAGE_KEY_PAIR, a->link.pair) == DICT_OK;
   }
-  return ok && app_message_outbox_send() == APP_MSG_OK;
+  s_out.flying = ok && app_message_outbox_send() == APP_MSG_OK;
+  return s_out.flying;
 }
 
 static void failed_once(void);
@@ -105,6 +107,7 @@ static void start(int kind, int total) {
   s_out.i = 0;
   s_out.total = total;
   s_out.tries = 0;
+  s_out.flying = false;
   if (!send_current()) failed_once();
 }
 
@@ -123,8 +126,21 @@ void link_stop(void) {
   }
 }
 
+// Whether the system's "sent" or "failed" is for the message this exchange has on its way: a
+// cancelled exchange's message can still be on its way when the next exchange begins (Task 7 review
+// R6). PEBBLE: the callback's iterator is the message that was sent; its exchange number is BATCH, or
+// SYNC on the sync's last message.
+static bool num(DictionaryIterator *it, uint32_t key, int32_t *out);
+static bool for_ours(DictionaryIterator *it) {
+  int32_t b;
+  if (!still_ours() || !s_out.flying) return false;
+  if (!num(it, MESSAGE_KEY_BATCH, &b) && !num(it, MESSAGE_KEY_SYNC, &b)) return false;
+  return (uint32_t)b == s_out.batch;
+}
+
 static void on_sent(DictionaryIterator *it, void *ctx) {
-  if (!still_ours()) return;
+  if (!for_ours(it)) return;
+  s_out.flying = false;
   s_out.tries = 0;
   if (++s_out.i >= s_out.total) {
     s_out.on = false;  // all out: JS answers now
@@ -135,7 +151,9 @@ static void on_sent(DictionaryIterator *it, void *ctx) {
 
 static void on_failed(DictionaryIterator *it, AppMessageResult reason, void *ctx) {
   APP_LOG(APP_LOG_LEVEL_WARNING, "message %d not delivered (%d)", s_out.i, (int)reason);
-  if (still_ours()) failed_once();
+  if (!for_ours(it)) return;
+  s_out.flying = false;
+  failed_once();
 }
 
 // A whole number from a tuple, whatever width JS chose (PebbleKit JS sends numbers as 32-bit ints).

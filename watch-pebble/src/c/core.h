@@ -297,6 +297,9 @@ size_t core_plan_load(const CorePersist *p, uint8_t *buf, size_t max);
 bool core_own_store(const CorePersist *p, const uint8_t *bytes, size_t len, const char *wid);
 bool core_own_copy_active(const CorePersist *p, const char *wid);  // the plan in use, as Start's template
 bool core_own_claim(const CorePersist *p, const char *wid);
+// A pick claimed by a Start that never got into the outbox is a pick again (wid ""). True when there
+// was nothing to do or it was done.
+bool core_own_unclaim_unstarted(const CorePersist *p, const CoreOutboxHeader *h);
 size_t core_own_load(const CorePersist *p, const char *wid, uint8_t *buf, size_t max);
 
 // The live workout: the plan's, with what the watch did and the phone has not shown yet. A plan of

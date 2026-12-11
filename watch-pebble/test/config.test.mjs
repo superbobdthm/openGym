@@ -64,7 +64,22 @@ test('page_hands_back_to_return_to', () => {
   // the emulator's `pebble emu-app-config` asks for its local address
   assert.equal(pairGoesTo('?return_to=' + encodeURIComponent('http://localhost:4321/close?')), 'http://localhost:4321/close?' + answer)
   assert.equal(pairGoesTo('?return_to=http://localhost:4321/close?'), 'http://localhost:4321/close?' + answer)
-  // anywhere else would carry the pairing code off the phone: ignored
-  assert.equal(pairGoesTo('?return_to=' + encodeURIComponent('https://evil.example/steal?')), 'pebblejs://close#' + answer)
-  assert.equal(pairGoesTo('?return_to=' + encodeURIComponent('http://localhost.evil.example/close?')), 'pebblejs://close#' + answer)
+  assert.equal(pairGoesTo('?a=1&return_to=http://localhost:4321/close?'), 'http://localhost:4321/close?' + answer)
+  // anywhere else would carry the pairing code off the phone: ignored (Task 7 review)
+  const phone = 'pebblejs://close#' + answer
+  for (const search of [
+    '?return_to=' + encodeURIComponent('https://evil.example/steal?'),
+    '?return_to=' + encodeURIComponent('http://localhost.evil.example/close?'),
+    '?return_to=http://localhost:4321/other?',            // another page on the computer
+    '?return_to=http://localhost:4321/close?x=1',         // more after the address
+    '?return_to=http://localhost/close?',                 // no port: not the emulator's
+    '?xreturn_to=http://localhost:4321/close?',           // a lookalike name
+    '?return_tox',                                        // no value at all
+    '?a=' + encodeURIComponent('&return_to=http://localhost:4321/close?'),  // inside another value
+    '?return_to=%E0%A4%A',                                // a broken escape
+    '',
+  ]) assert.equal(pairGoesTo(search), phone, search)
+  // what the emulator hands back reads as what was chosen
+  const back = pairGoesTo('?return_to=http://localhost:4321/close?')
+  assert.deepEqual(parseConfigResponse(back.slice('http://localhost:4321/close?'.length)), { server: 'gym.example.com', code: 'ABC123' })
 })

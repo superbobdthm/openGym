@@ -35,8 +35,9 @@ function watch (init) {
   const clock = { t: 1800000000000 }
   // send: delivered at once, unless the test holds the next ones ('hold': until released, 'fail',
   // 'never': no callback at all)
-  const gate = { mode: null, held: [] }
-  const send = m => {
+  const gate = { mode: null, held: [], keeps: [] }
+  const send = (m, keep) => {
+    gate.keeps.push(keep)
     if (gate.mode === 'fail') return Promise.reject(new Error('nack'))
     if (gate.mode === 'never') return new Promise(() => {})
     if (gate.mode === 'hold') return new Promise(resolve => gate.held.push(() => { sent.push(m); resolve() }))
@@ -411,6 +412,10 @@ test('send_that_fails_or_never_answers_does_not_wedge', async () => {
   await tick()
   w.srv.ok([], SNAP)
   await two  // released after the send timeout
+  // and the message it gave up on is not tried again (Task 7 review R6)
+  const keep = w.gate.keeps[w.gate.keeps.length - 1]
+  assert.equal(typeof keep, 'function')
+  assert.equal(keep(), false)
   w.gate.mode = null
   const three = w.s.onMessage(syncMsg(3, 0))
   await tick()

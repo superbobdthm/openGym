@@ -25,13 +25,13 @@ void ui_refresh(void) {
   }
 }
 
-static void error_screen(void) {
+static void error_screen(const char *text) {
   s_error = window_create();
   window_set_background_color(s_error, GColorBlack);
   Layer *root = window_get_root_layer(s_error);
   GRect b = layer_get_bounds(root);
   s_error_text = text_layer_create(GRect(8, 40, b.size.w - 16, b.size.h - 48));
-  text_layer_set_text(s_error_text, "Not enough memory to open openGym.");
+  text_layer_set_text(s_error_text, text);
   text_layer_set_font(s_error_text, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD));
   text_layer_set_text_color(s_error_text, GColorWhite);
   text_layer_set_background_color(s_error_text, GColorClear);
@@ -40,8 +40,10 @@ static void error_screen(void) {
 }
 
 static void init(void) {
-  if (!app_init()) {
-    error_screen();
+  int r = app_init();
+  if (r != APP_OK) {
+    error_screen(r == APP_NO_STORAGE ? "Couldn't open the watch's storage. Close openGym and open it again."
+                                     : "Not enough memory to open openGym.");
     return;
   }
   ui_refresh();
