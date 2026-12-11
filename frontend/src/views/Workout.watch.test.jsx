@@ -158,12 +158,4 @@ describe('sets of every kind from the watch', () => {
     act(() => { applyEvents([{ id: 'h', type: 'setDone', wid: 'w-watch', exId: 'plank', entryIdx: 0, setIdx: 0, sec: 52, at: 30 }], () => useStore.getState()) })
     expect(useStore.getState().S.active.entries[0].sets[0]).toMatchObject({ sec: 52, done: true })
   })
-  // The phone keeps no seconds per side: a side's hold lands on the row, as the Pebble watch keeps it.
-  it('a hold on one side of a per-side set: its seconds on the row', () => {
-    load([{ id: 'sideplank', target: { sets: 1, sec: 30, mode: 'time', side: true }, sets: [{ sec: 30, done: false, sides: { L: { done: false }, R: { done: false } } }] }])
-    act(() => { applyEvents([{ id: 'sl', type: 'setDone', wid: 'w-watch', exId: 'sideplank', entryIdx: 0, setIdx: 0, side: 'L', sec: 42, at: 40 }], () => useStore.getState()) })
-    const row = useStore.getState().S.active.entries[0].sets[0]
-    expect(row.sides.L.done).toBe(true)
-    expect(row.sec).toBe(42)
-  })
 })

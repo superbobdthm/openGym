@@ -2525,8 +2525,6 @@ function ActiveWorkout() {
           if (w != null) en.sets[i] = setSideField(en.sets[i], oneSide, 'w', w)
           if (r != null) en.sets[i] = setSideField(en.sets[i], oneSide, 'r', r)
           if (eff) en.sets[i] = setSideField(en.sets[i], oneSide, eff[0], eff[1])
-          // a side's hold: no seconds are kept per side, so they go on the row (the Pebble watch does the same)
-          if (sec != null) en.sets[i].sec = sec
           return
         }
         if (w != null) set.w = w
