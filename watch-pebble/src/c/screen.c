@@ -62,12 +62,12 @@ uint32_t screen_start_sig(void) {
   App *a = app_get();
   const CorePlan *p = a->plan;
   int kind = screen_start_kind();
-  uint32_t h = (uint32_t)kind + 1;
+  uint32_t h = (uint32_t)kind + 1 + a->h.pair * 7u;
   if (kind == START_CONTINUE || kind == START_USE_PHONE) h = mix(h, p->workout.id);
   else if (kind == START_ROUTINE || kind == START_ON_PHONE) h = mix(mix(h, p->template_.rids), p->template_.name);
   for (int i = 0; i < screen_others_count(); i++) {
     const CoreRoutine *r = &p->others[screen_other_at(i)];
-    h = mix(mix(h, r->rids), r->name);
+    h = mix(mix(mix(h, r->folder), r->rids), r->name);
     h = h * 31u + r->flags;
   }
   return h * 31u + (uint32_t)p->more_others;
@@ -82,7 +82,7 @@ uint32_t screen_start_sig(void) {
 // The numbers being edited, and what they belong to: kept while the workout, row and side are the same.
 static struct {
   uint32_t wid_hash, key;
-  int side;
+  int side, unit, has;  // another unit or other boxes: the edit is not for this set (r2 R1)
   int32_t w;
   int r, sec, focus;
 } s_draft;
@@ -116,6 +116,21 @@ static bool find_row(const CoreWorkout *w, const CoreSession *ss, uint32_t key, 
       }
   return false;
 }
+
+// Where row key `key` is now, open or not.
+static bool locate_row(const CoreWorkout *w, uint32_t key, int *ei, int *si) {
+  if (!key) return false;
+  for (int e = 0; e < w->n_entries; e++)
+    for (int s = 0; s < w->entries[e].n_sets; s++)
+      if (core_row_key(w, e, s) == key) {
+        *ei = e;
+        *si = s;
+        return true;
+      }
+  return false;
+}
+
+static uint32_t next_key(int ei, int si);
 
 // An entry the watch cannot log: cardio or phone-only (Select passes over it).
 static bool phone_entry(const CoreEntry *e) { return e->mode == MODE_CARDIO || (e->flags & EX_PHONE_ONLY); }
@@ -159,8 +174,14 @@ static void make(SetView *v, Frame *f, uint32_t *sel) {
   }
   int ei, si;
   if (!find_row(w, ss, ss->sel_row, &ei, &si)) {
-    ei = open_from(w, ss, w->cur);
-    si = ei >= 0 ? core_set_index(w, ss, ei, -1) : -1;
+    // The selected row is done (its next selection did not save, or the phone did it): the next is
+    // found from it, as after logging it (a superset's partner); else from the phone's exercise.
+    int le, ls;
+    uint32_t nk = locate_row(w, ss->sel_row, &le, &ls) ? next_key(le, ls) : 0;
+    if (!nk || !find_row(w, ss, nk, &ei, &si)) {
+      ei = open_from(w, ss, w->cur);
+      si = ei >= 0 ? core_set_index(w, ss, ei, -1) : -1;
+    }
     *sel = ei >= 0 && si >= 0 ? core_row_key(w, ei, si) : 0;
   }
   if (ei < 0 || si < 0) {
@@ -188,7 +209,8 @@ static void make(SetView *v, Frame *f, uint32_t *sel) {
   f->has = v->has;
   f->unit = e->unit;
   if (v->kind != SET_ROW) return;
-  if (s_draft.wid_hash == wid && s_draft.key == f->key && s_draft.side == v->side) {
+  if (s_draft.wid_hash == wid && s_draft.key == f->key && s_draft.side == v->side && s_draft.unit == f->unit &&
+      s_draft.has == f->has) {
     v->w = s_draft.w;
     v->r = s_draft.r;
     v->sec = s_draft.sec;
@@ -236,6 +258,8 @@ const SetView *screen_set(void) {
     s_draft.wid_hash = s_drawn.wid;
     s_draft.key = s_drawn.key;
     s_draft.side = s_drawn.side;
+    s_draft.unit = s_drawn.unit;
+    s_draft.has = s_drawn.has;
     s_draft.w = s_view.w;
     s_draft.r = s_view.r;
     s_draft.sec = s_view.sec;
@@ -292,6 +316,8 @@ static uint32_t next_key(int ei, int si) {
   const CoreWorkout *w = &a->plan->workout;
   bool rest;  // Task 9: a rest comes here when it says so; until then, straight to the next set
   int ni = core_next(w, &a->ss, ei, si, &rest);
+  // the row's other side comes next: that row, wherever it is in its entry now (r2)
+  if (ni == ei && si >= 0 && row_open(w, &a->ss, ei, si)) return core_row_key(w, ei, si);
   int nsi = ni >= 0 && ni < w->n_entries ? core_set_index(w, &a->ss, ni, -1) : -1;
   return nsi >= 0 ? core_row_key(w, ni, nsi) : 0;
 }
@@ -371,8 +397,15 @@ bool screen_hold_begin(void) {
 
 int screen_hold_stop(uint32_t sec) {
   if (!s_hold.on) return SCREEN_MOVED;
-  s_hold.on = false;
   int ei, si, moved = target(&s_hold.f, &ei, &si);
-  if (moved) return moved;
-  return log_set(ei, si, s_hold.f.side, s_hold.w, s_hold.r, sec > 3600 ? 3600 : (int)sec);
+  if (moved) {
+    s_hold.on = false;
+    return moved;
+  }
+  int r = log_set(ei, si, s_hold.f.side, s_hold.w, s_hold.r, sec > 3600 ? 3600 : (int)sec);
+  // not saved: the hold stays, its seconds with the caller, for another try (r2)
+  if (r == OB_OK) s_hold.on = false;
+  return r;
 }
+
+void screen_hold_drop(void) { s_hold.on = false; }

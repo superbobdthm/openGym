@@ -157,21 +157,31 @@ static void gone(void) { ui_set_remove(); }
 static Window *s_hold;
 static Layer *s_hold_canvas;
 static time_t s_hold_from;
+static int s_hold_kept = -1;  // a Stop that did not save: its seconds, shown still, for another try
 
 static void hold_draw(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
   char t[12];
-  fmt_clock(t, sizeof t, (int)(time(NULL) - s_hold_from));
+  fmt_clock(t, sizeof t, s_hold_kept >= 0 ? s_hold_kept : (int)(time(NULL) - s_hold_from));
   draw_text(ctx, fmt_str(S_HOLD), FONT_KEY_GOTHIC_24_BOLD, GRect(0, 30, b.size.w, 30), GTextAlignmentCenter, UI_QUIET);
   draw_text(ctx, t, FONT_KEY_LECO_42_NUMBERS, GRect(0, 74, b.size.w, 50), GTextAlignmentCenter, UI_ACCENT);
-  draw_text(ctx, fmt_str(S_STOP), FONT_KEY_GOTHIC_18, GRect(0, 150, b.size.w, 24), GTextAlignmentCenter, GColorWhite);
+  draw_text(ctx, s_hold_kept >= 0 ? s_msg : fmt_str(S_STOP), FONT_KEY_GOTHIC_18,
+            GRect(6, 140, b.size.w - 12, b.size.h - 140), GTextAlignmentCenter, s_hold_kept >= 0 ? GColorOrange : GColorWhite);
 }
 static void hold_tick(struct tm *t, TimeUnits u) {
   if (s_hold_canvas) layer_mark_dirty(s_hold_canvas);
 }
 static void hold_stop(void) {
   if (!s_hold) return;
-  int r = screen_hold_stop((uint32_t)(time(NULL) - s_hold_from));
+  int sec = s_hold_kept >= 0 ? s_hold_kept : (int)(time(NULL) - s_hold_from);
+  int r = screen_hold_stop((uint32_t)sec);
+  if (r == OB_FULL || r == OB_FAIL) {
+    // not saved: the hold stays with its seconds; Select tries again, Back drops it (review T8 r2)
+    s_hold_kept = sec;
+    snprintf(s_msg, sizeof s_msg, "%s", fmt_str(r == OB_FULL ? S_FULL : S_COULDNT_SAVE));
+    if (s_hold_canvas) layer_mark_dirty(s_hold_canvas);
+    return;
+  }
   // logging may have synced and closed the screens: each is checked before it is touched (R4)
   if (s_hold) window_stack_remove(s_hold, true);
   if (!show_result(r)) gone();
@@ -193,6 +203,9 @@ static void hold_load(Window *w) {
 static void hold_appear(Window *w) { touch_service_subscribe(hold_touch, NULL); }
 static void hold_disappear(Window *w) { touch_service_unsubscribe(); }
 static void hold_unload(Window *w) {
+  screen_hold_drop();  // gone without a saved Stop (Back): nothing logged
+  s_hold_kept = -1;
+  s_msg[0] = 0;
   tick_timer_service_unsubscribe();
   layer_destroy(s_hold_canvas);
   s_hold_canvas = NULL;
@@ -202,6 +215,7 @@ static void hold_unload(Window *w) {
 static void hold_push(void) {
   if (s_hold || !screen_hold_begin()) return;
   s_hold_from = time(NULL);
+  s_hold_kept = -1;
   s_hold = window_create();
   window_set_window_handlers(s_hold, (WindowHandlers){
     .load = hold_load, .appear = hold_appear, .disappear = hold_disappear, .unload = hold_unload });

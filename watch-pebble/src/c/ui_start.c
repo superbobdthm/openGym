@@ -210,6 +210,7 @@ static void on_select(MenuLayer *m, MenuIndex *idx, void *ctx) {
   }
   if (idx->section - 1 < folder_count()) {
     int count, start = folder_start(idx->section - 1, &count);
+    if (start < 0 || idx->row >= count || screen_other_at(start + idx->row) < 0) return;  // r2 R2
     const CoreRoutine *r = &app_get()->plan->others[screen_other_at(start + idx->row)];
     if (r->flags & RT_PHONE_ONLY || core_live_running(app_get()->live)) return;
     ask_push();

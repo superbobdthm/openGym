@@ -10,11 +10,13 @@ static char s_q[120];
 static bool s_armed;    // the first long Down: "Delete them for good?"
 static uint32_t s_dest; // the pairing the question was shown for: the answer goes there or nowhere
 static bool s_failed;   // the last answer did not save
+static bool s_changed;  // the destination changed since a press last counted: the next one only redraws
 
 static void fill(void) {
   App *a = app_get();
   // another destination since it was shown (or none): what was armed is not for this one (R8)
   if (app_prompt_dest() != s_dest) {
+    if (s_dest) s_changed = true;  // shown for another one: a press now may not have seen this
     s_dest = app_prompt_dest();
     s_armed = false;
     s_failed = false;
@@ -23,9 +25,10 @@ static void fill(void) {
   else if (a->unsent_sets > 1) snprintf(s_q, sizeof s_q, fmt_str(S_PROMPT_SETS), a->unsent_sets);
   else snprintf(s_q, sizeof s_q, "%s", fmt_str(S_PROMPT_OTHER));
   text_layer_set_text(s_text, s_q);
+  // an armed delete always says so: a failed save before does not hide it (review T8 r2)
   text_layer_set_text(s_keys, !s_dest ? fmt_str(S_PICK_FAILED)
-                              : s_failed ? fmt_str(S_COULDNT_SAVE)
-                              : fmt_str(s_armed ? S_PROMPT_SURE : S_PROMPT_KEYS));
+                              : s_armed ? fmt_str(S_PROMPT_SURE)
+                              : s_failed ? fmt_str(S_COULDNT_SAVE) : fmt_str(S_PROMPT_KEYS));
 }
 
 static void answer(bool send) {
@@ -35,8 +38,18 @@ static void answer(bool send) {
   if (s_win && s_text) fill();
 }
 
+// A press counts for the question as last drawn: another destination since, and it only redraws
+// (review T8 r2 R8).
+static bool stale(void) {
+  if (app_prompt_dest() == s_dest && !s_changed) return false;
+  s_changed = false;
+  fill();
+  return true;
+}
+
 // Select sends; while a delete is armed it only takes the arming back (R8)
 static void on_select(ClickRecognizerRef r, void *ctx) {
+  if (stale()) return;
   if (s_armed) {
     s_armed = false;
     fill();
@@ -45,6 +58,7 @@ static void on_select(ClickRecognizerRef r, void *ctx) {
   answer(true);
 }
 static void on_long_down(ClickRecognizerRef r, void *ctx) {
+  if (stale()) return;
   if (!s_armed) {
     s_armed = true;
     fill();
@@ -90,6 +104,7 @@ static void unload(Window *w) {
   s_win = NULL;
   s_armed = false;
   s_failed = false;
+  s_changed = false;
   s_dest = 0;
 }
 

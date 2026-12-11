@@ -285,6 +285,7 @@ static void on_expiry(void *data) {
 
 static void start_pick(void);
 static void next_sync(void *data) {
+  if (data == NULL && s_next) app_timer_cancel(s_next);  // run now: the pending handoff is this one
   s_next = NULL;
   if (s_app.pick == PICK_WAITING) {  // a pick asked during the sync goes first
     start_pick();
@@ -305,7 +306,7 @@ static void link_over(void) {
   // a pick's exchange that ended with no answer taken: no phone, no answer, a failed send
   if (s_app.link.kind == XCH_PICK && s_app.pick == PICK_ASKING) s_app.pick = PICK_FAILED;
   if ((s_app.again || s_app.pick == PICK_WAITING) && !s_next)
-    s_next = app_timer_register(200, next_sync, NULL);  // after this callback returns
+    s_next = app_timer_register(200, next_sync, (void *)1);  // after this callback returns
   if (s_app.pick != PICK_WAITING) s_app.again = false;  // else the sync comes after the pick
 }
 
@@ -351,6 +352,7 @@ void app_sync(void) {
 }
 
 static void start_pick(void) {
+  if (s_app.link.active) return;  // busy (a sync took the link first): it keeps waiting (r2 R7)
   if (!begin(true)) {
     s_app.pick = PICK_FAILED;
     return;
@@ -417,13 +419,14 @@ void app_on_send_failed(uint32_t batch) {
 static void on_status(int link, uint32_t pair) {
   s_app.js = link;
   s_app.js_pair = pair;
+  if (link == LINK_UNPAIRED) pick_drop();  // nowhere to ask (r2 R6)
   if (link == LINK_OK && pair) app_on_pair(pair);
 }
 
 void app_on_pair(uint32_t pair) {
   int r = core_pair_heard(&STORE, &s_app.h, &s_app.ss, pair);
+  if (r != PAIR_SAME) pick_drop();  // another pairing heard, adopted or not (r2 R6)
   if (r == PAIR_SAME || r == PAIR_FAIL) return;
-  pick_drop();
   // Another pairing: nothing under way may be used for it (Task 6 review R5).
   if (s_app.link.active) {
     core_link_cancel(&s_app.link);
@@ -588,9 +591,10 @@ void app_on_message(const CoreMsg *m) {
     over = true;
   }
   if (r & LK_STATUS) {
-    on_status(l->link, l->link_pair);
-    if (l->link == LINK_UNPAIRED) note("Pair me first");
-    else if (l->link == LINK_AWAY) note("Needs your phone");
+    int link = l->link;  // as received: on_status may start the next exchange (r2 O)
+    on_status(link, l->link_pair);
+    if (link == LINK_UNPAIRED) note("Pair me first");
+    else if (link == LINK_AWAY) note("Needs your phone");
   }
   if (r & LK_PLAN_READY) app_on_plan();
   if (r & LK_ACK) app_on_ack(m->ack);

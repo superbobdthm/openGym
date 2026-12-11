@@ -1366,6 +1366,102 @@ TEST(skip_and_pass_need_their_save) {
         core_is_passed(&app_get()->ss, &app_get()->plan->workout, 6));
 }
 
+// review T8 r2 R1: an edit belongs to the set as it was: another unit or other boxes start afresh
+TEST(draft_dropped_when_the_set_changes_kind) {
+  paired(7, "plan-active");
+  sel_on(0);
+  const SetView *v = screen_set();
+  int32_t row_w = v->w;
+  screen_set_turn(1);
+  CHECK(screen_set()->w != row_w);  // edited
+  app_get()->plan->workout.entries[0].unit = UNIT_LB;
+  CHECK(screen_set()->w == row_w);  // another unit: the row's own number again
+}
+
+// review T8 r2: a selection that did not save still names the row just logged: the next one is
+// found from there (a superset's partner), now and after a relaunch
+TEST(next_found_from_the_row_logged) {
+  paired(7, "plan-active");
+  CoreWorkout *w = &app_get()->plan->workout;
+  uint32_t key = sel_on(3);  // Sit-Up, group 1 with Assisted Pull-Up
+  int si = core_set_index(w, &app_get()->ss, 3, -1);
+  w->entries[3].sets[si].flags |= SET_DONE;  // logged; the save of the next selection failed
+  CHECK(app_get()->ss.sel_row == key);
+  CHECK(screen_set()->ei == 4);  // the partner, not the phone's current exercise
+}
+
+// review T8 r2: a per-side row moved behind another open row keeps its second side next
+TEST(per_side_row_keeps_its_other_side_after_reorder) {
+  paired(7, "plan-active");
+  CoreEntry *e = &app_get()->plan->workout.entries[1];
+  e->sets[0].flags &= (uint8_t)~(SET_L_DONE | SET_R_DONE | SET_DONE);
+  e->sets[1] = e->sets[0];
+  snprintf(e->sets[1].sid, sizeof e->sets[1].sid, "s3b");
+  e->n_sets = 2;
+  sel_on(1);
+  app_get()->ss.sel_row = core_fnv("s3");
+  CHECK(screen_set()->si == 0 && screen_set()->side == SIDE_L);
+  CoreSet t = e->sets[0];  // the phone puts the other row first
+  e->sets[0] = e->sets[1];
+  e->sets[1] = t;
+  fake_connected = false;
+  CHECK(screen_set_select() == OB_OK);
+  const SetView *v = screen_set();
+  CHECK(v->ei == 1 && v->si == 1 && v->side == SIDE_R);
+}
+
+// review T8 r2: a Stop that did not save keeps the hold and its seconds for another try
+TEST(hold_stop_kept_when_not_saved) {
+  paired(7, "plan-active");
+  sel_on(5);
+  screen_set();
+  CHECK(screen_hold_begin());
+  fake_fail_key = KEY_OUTBOX;
+  CHECK(screen_hold_stop(42) == OB_FAIL);
+  CHECK(screen_hold_stop(42) == OB_OK);
+  CHECK(last_event().sec == 42);
+}
+
+// review T8 r2 R2: which folder a routine is under is part of what Start showed
+TEST(start_signature_has_folders) {
+  paired(7, "plan-asleep");
+  CorePlan *p = app_get()->plan;
+  snprintf(p->others[0].folder, sizeof p->others[0].folder, "F");
+  snprintf(p->others[1].folder, sizeof p->others[1].folder, "F");
+  snprintf(p->others[2].folder, sizeof p->others[2].folder, "G");
+  uint32_t drawn = screen_start_sig();
+  snprintf(p->others[1].folder, sizeof p->others[1].folder, "G");  // same order, other folders
+  CHECK(screen_start_sig() != drawn);
+}
+
+// review T8 r2 R6: the phone says unpaired: a waiting pick is over, not sent later
+TEST(pick_dropped_on_unpair) {
+  paired(7, "plan-asleep");
+  app_sync();
+  app_pick(PICK_RIDS);
+  CHECK(app_get()->pick == PICK_WAITING);
+  js_status(app_get()->link.batch, LINK_UNPAIRED, 0);
+  fake_advance(500);
+  CHECK(app_get()->pick == PICK_FAILED && !(app_get()->link.active && app_get()->link.kind == XCH_PICK));
+}
+
+// review T8 r2 R7: the handoff timer of an earlier sync finds the link busy: the pick keeps waiting
+TEST(pick_waits_through_a_stale_handoff) {
+  paired(7, "plan-asleep");
+  app_sync();
+  app_sync();  // asked again while busy: a sync follows this one
+  js_sync("plan-asleep", 7, -1);  // over: the next is due in 200 ms
+  app_sync();  // the 15 s tick takes the link in the gap
+  CHECK(app_get()->link.active);
+  app_pick(PICK_RIDS);
+  CHECK(app_get()->pick == PICK_WAITING);
+  fake_advance(300);  // the old handoff fires
+  CHECK(app_get()->pick == PICK_WAITING);
+  js_sync("plan-asleep", 7, -1);
+  fake_advance(300);
+  CHECK(app_get()->pick == PICK_ASKING && app_get()->link.kind == XCH_PICK);
+}
+
 TEST(fmt_lines) {
   char b[64];
   SetView v;
@@ -1448,6 +1544,13 @@ int main(void) {
   RUN(set_all_done);
   RUN(fmt_lines);
   RUN(set_side_values_kept_as_sent);
+  RUN(draft_dropped_when_the_set_changes_kind);
+  RUN(next_found_from_the_row_logged);
+  RUN(per_side_row_keeps_its_other_side_after_reorder);
+  RUN(hold_stop_kept_when_not_saved);
+  RUN(start_signature_has_folders);
+  RUN(pick_dropped_on_unpair);
+  RUN(pick_waits_through_a_stale_handoff);
   RUN(start_signature_follows_the_list);
   RUN(prompt_answer_bound_to_its_pairing);
   RUN(pick_dropped_on_pairing_change);

@@ -69,5 +69,6 @@ enum { SCREEN_MOVED = 100, SCREEN_GONE = 101 };
 int screen_set_select(void);
 int screen_set_skip(void);         // long Up menu: Skip set
 // A hold: started on Select, stopped with the seconds held. The same checks as Select.
+void screen_hold_drop(void);       // Back on Hold: nothing logged
 bool screen_hold_begin(void);      // false when the set shown is not a hold to do now
-int screen_hold_stop(uint32_t sec);
+int screen_hold_stop(uint32_t sec);  // OB_FULL/OB_FAIL: the hold stays, Stop again with the same seconds
