@@ -1,5 +1,8 @@
 // config.js: the settings page the Pebble app opens for this watch app. It is a data: URL, so no web
 // server is needed, and it hands back what was chosen through "pebblejs://close#<json>".
+// PEBBLE: `pebble emu-app-config` opens the page in a desktop browser with ?return_to=
+// http://localhost:<port>/close? and waits there instead; only a localhost return_to is honoured,
+// so the pairing code can't be sent anywhere else.
 //
 // PEBBLE: Pebble.openURL shows the page when "Settings" is tapped (the 'showConfiguration' event);
 // the answer arrives in 'webviewclosed' as e.response, "CANCELLED" or empty when the page was closed.
@@ -28,7 +31,9 @@ function stateText (o) {
 
 // The page's own script: each button closes the page with what it means.
 const SCRIPT = [
-  'function close (o) { location.href = "pebblejs://close#" + encodeURIComponent(JSON.stringify(o)) }',
+  'var back = "pebblejs://close#"',
+  'try { var m = /[?&]return_to=([^&]*)/.exec(location.search || ""), r = m ? decodeURIComponent(m[1]) : ""; if (/^http:\\/\\/localhost:\\d+\\//.test(r)) back = r } catch (e) {}',
+  'function close (o) { location.href = back + encodeURIComponent(JSON.stringify(o)) }',
   'function val (id) { return document.getElementById(id).value.trim() }',
   'document.getElementById("pair").onclick = function () { close({ server: val("server"), code: val("code") }) }',
   'var u = document.getElementById("unpair"); if (u) u.onclick = function () { close({ unpair: true }) }',

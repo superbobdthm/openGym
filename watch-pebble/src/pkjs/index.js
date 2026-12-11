@@ -5,8 +5,9 @@
 // PEBBLE: 'ready' fires once the phone half can send and receive AppMessages; 'appmessage' brings
 // one from the watch (e.payload, keyed by the messageKeys names); 'showConfiguration' is the
 // Settings button in the Pebble app, and 'webviewclosed' brings back what the page handed over.
-// package.json says "manifestVersion": 1, the Pebble app's legacy mode: it lets this code reach the
-// server address the owner types in. (Version 2 only reaches domains listed at build time.)
+// package.json declares "Internet" with no domains: under manifest version 2 that lets this code
+// reach any address, which it needs because the owner types in their own server at pairing.
+// "LocalNetwork" (optional) adds a server on the home network (192.168.x.x, name.local).
 const sync = require('./sync.js')
 const config = require('./config.js')
 const xhr = require('./xhr.js')

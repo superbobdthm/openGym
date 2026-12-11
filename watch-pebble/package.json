@@ -12,12 +12,15 @@
   "dependencies": {},
   "pebble": {
     "displayName": "openGym",
-    "manifestVersion": 1,
     "uuid": "8b60bb02-599f-4e18-8b97-78929bda8843",
     "sdkVersion": "3",
     "enableMultiJS": true,
     "targetPlatforms": ["emery"],
     "capabilities": ["configurable", "health"],
+    "usesPermissions": [
+      { "name": "Internet", "reason": "Only to reach the openGym server you enter in Settings. openGym is self-hosted, so its address can't be listed in advance.", "required": true },
+      { "name": "LocalNetwork", "reason": "Only if the openGym server you enter in Settings is on your home network.", "required": false }
+    ],
     "watchapp": {
       "watchface": false
     },

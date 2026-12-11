@@ -44,3 +44,27 @@ test('parse_garbage_is_null', () => {
   for (const s of [undefined, null, '', 'CANCELLED', '%E0%A4%A', '{}', '[]', '3', '{"server":1,"code":"x"}', '{"server":"a.b"}', '{"server":"a.b","code":""}', '{"unpair":"yes"}', '{"debug":5}'])
     assert.equal(parseConfigResponse(s), null, String(s))
 })
+
+// Runs the page's own script with a stand-in page, clicks Pair, and returns where it went.
+function pairGoesTo (search) {
+  const html = htmlOf(configUrl({ server: '', paired: false, state: 'none' }))
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1]
+  const els = {}
+  const el = id => (els[id] = els[id] || { value: id === 'server' ? 'gym.example.com' : id === 'code' ? 'ABC123' : '' })
+  const location = { search, href: '' }
+  new Function('document', 'location', script)({ getElementById: el }, location)
+  els.pair.onclick()
+  return location.href
+}
+
+test('page_hands_back_to_return_to', () => {
+  const answer = encodeURIComponent(JSON.stringify({ server: 'gym.example.com', code: 'ABC123' }))
+  // the Pebble app: no return_to, so its own close address
+  assert.equal(pairGoesTo(''), 'pebblejs://close#' + answer)
+  // the emulator's `pebble emu-app-config` asks for its local address
+  assert.equal(pairGoesTo('?return_to=' + encodeURIComponent('http://localhost:4321/close?')), 'http://localhost:4321/close?' + answer)
+  assert.equal(pairGoesTo('?return_to=http://localhost:4321/close?'), 'http://localhost:4321/close?' + answer)
+  // anywhere else would carry the pairing code off the phone: ignored
+  assert.equal(pairGoesTo('?return_to=' + encodeURIComponent('https://evil.example/steal?')), 'pebblejs://close#' + answer)
+  assert.equal(pairGoesTo('?return_to=' + encodeURIComponent('http://localhost.evil.example/close?')), 'pebblejs://close#' + answer)
+})
