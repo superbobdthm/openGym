@@ -23,6 +23,12 @@ void ui_set_push(void);
 void ui_set_remove(void);
 void ui_set_reload(void);
 bool ui_set_shown(void);
+bool ui_set_on_top(void);  // Set is the window on top (nothing over it)
+
+void ui_rest_push(void);
+void ui_rest_remove(void);
+void ui_rest_reload(void);
+bool ui_rest_shown(void);
 
 void ui_prompt_push(void);
 void ui_prompt_remove(void);

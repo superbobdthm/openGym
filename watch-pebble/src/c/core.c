@@ -1304,3 +1304,104 @@ bool core_reconcile(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, 
   core_session_for(ss, *live != LIVE_NONE ? plan->workout.id : "");
   return ok;
 }
+
+// --- Rest (Task 9)
+
+bool core_rest_running(const CoreSession *ss) { return ss->rest_end != 0 && !ss->rest_paused; }
+bool core_rest_paused(const CoreSession *ss) { return ss->rest_paused != 0; }
+
+bool core_rest_owned(const CoreSession *ss, const CoreWorkout *live, int live_state) {
+  return core_live_running(live_state) && live->id[0] && core_fnv(live->id) == ss->wid_hash;
+}
+
+int core_rest_after(const CoreWorkout *w, int ei, int ni, bool rest) {
+  if (!rest || ei < 0 || ei >= w->n_entries || ni < 0 || ni >= w->n_entries) return 0;
+  int sec = w->entries[ei].rest_s > 0 ? w->entries[ei].rest_s : w->rest_s;
+  return sec > 0 ? sec : 0;
+}
+
+// A change's stamp: its time, or just past the last stamp the watch has, whichever is later. A phone
+// whose clock runs ahead stamps its rests ahead; the watch's own changes after one it followed must
+// still count as newer, or every plan would bring the same phone rest back over them (Task 9 emulator).
+static uint64_t stamp(const CoreSession *ss, uint64_t t) { return t > ss->rest_changed_ms ? t : ss->rest_changed_ms + 1; }
+
+// Every change makes a new rest: a new number, and no alarm armed for it yet.
+static void rest_changed(CoreSession *ss) {
+  ss->rest_gen++;
+  ss->wakeup_id = -1;
+}
+
+void core_rest_set(CoreSession *ss, uint64_t end_ms, uint32_t total, uint64_t changed_ms) {
+  ss->rest_end = (uint32_t)((end_ms + 999) / 1000);  // rounded up: never ends early
+  ss->rest_total = total;
+  ss->rest_paused = 0;
+  ss->rest_left = 0;
+  if (changed_ms) ss->rest_changed_ms = stamp(ss, changed_ms);
+  rest_changed(ss);
+}
+
+void core_rest_clear(CoreSession *ss, uint64_t changed_ms) {
+  ss->rest_end = 0;
+  ss->rest_total = 0;
+  ss->rest_paused = 0;
+  ss->rest_left = 0;
+  if (changed_ms) ss->rest_changed_ms = stamp(ss, changed_ms);
+  rest_changed(ss);
+}
+
+int core_rest_follow(const CoreWorkout *live, int live_state, CoreSession *ss, uint64_t now_ms) {
+  if (!core_rest_owned(ss, live, live_state)) return FOLLOW_NONE;
+  bool ours = core_rest_running(ss) || core_rest_paused(ss);
+  if (!live->rest_at_ms) {  // an older phone: its running rest only when the watch has none
+    if (ours || live->rest_state != REST_RUNNING || live->phone_rest_end_ms <= now_ms) return FOLLOW_NONE;
+    core_rest_set(ss, live->phone_rest_end_ms, live->phone_rest_total_s, 0);  // no stamp to take
+    return FOLLOW_RUN;
+  }
+  if (live->rest_at_ms <= ss->rest_changed_ms) return FOLLOW_NONE;  // ours is as new (the echo of it)
+  switch (live->rest_state) {
+    case REST_RUNNING:
+      if (live->phone_rest_end_ms <= now_ms) return FOLLOW_NONE;  // over already: never followed
+      core_rest_set(ss, live->phone_rest_end_ms, live->phone_rest_total_s, live->rest_at_ms);
+      return FOLLOW_RUN;
+    case REST_PAUSED:
+      core_rest_clear(ss, live->rest_at_ms);
+      ss->rest_paused = 1;
+      ss->rest_left = live->phone_rest_left_s;
+      ss->rest_total = live->phone_rest_total_s;
+      return FOLLOW_PAUSE;
+    default:
+      if (!ours) {  // nothing to end: the stamp is taken
+        ss->rest_changed_ms = live->rest_at_ms;
+        return FOLLOW_NONE;
+      }
+      core_rest_clear(ss, live->rest_at_ms);
+      return FOLLOW_END;
+  }
+}
+
+bool core_rest_add(CoreSession *ss, int delta_s, uint32_t now, uint64_t now_ms) {
+  if (!core_rest_running(ss)) return false;
+  int32_t left = (int32_t)ss->rest_end - (int32_t)now;
+  if (delta_s < 0 && left <= -delta_s) {  // 15 s or less: a skip
+    core_rest_clear(ss, now_ms);
+    return true;
+  }
+  ss->rest_end = (uint32_t)((int32_t)ss->rest_end + delta_s);
+  int32_t after = (int32_t)ss->rest_end - (int32_t)now;
+  if (after > (int32_t)ss->rest_total) ss->rest_total = (uint32_t)after;
+  ss->rest_changed_ms = stamp(ss, now_ms);
+  rest_changed(ss);
+  return false;
+}
+
+bool core_rest_expire(CoreSession *ss, const CoreWorkout *live, int live_state, int32_t cookie, uint32_t now) {
+  if (!core_rest_running(ss) || !core_rest_owned(ss, live, live_state)) return false;
+  if (cookie != (int32_t)ss->rest_gen || now < ss->rest_end) return false;
+  core_rest_clear(ss, 0);
+  return true;
+}
+
+bool core_resume_in_rest(const CoreSession *ss, const CoreWorkout *live, int live_state, uint32_t now) {
+  if (!core_rest_owned(ss, live, live_state)) return false;
+  return core_rest_paused(ss) || (core_rest_running(ss) && now < ss->rest_end);
+}

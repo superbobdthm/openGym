@@ -72,3 +72,18 @@ int screen_set_skip(void);         // long Up menu: Skip set
 void screen_hold_drop(void);       // Back on Hold: nothing logged
 bool screen_hold_begin(void);      // false when the set shown is not a hold to do now
 int screen_hold_stop(uint32_t sec);  // OB_FULL/OB_FAIL: the hold stays, Stop again with the same seconds
+
+// --- Rest (Task 9). Draw-only screen_rest() records the rest shown; the buttons act on it and only
+// while it is still the rest now (else SCREEN_MOVED, and the screen redraws).
+enum { REST_HIDE = 0, REST_RUN, REST_PAUSED_VIEW };
+typedef struct {
+  int kind;       // REST_*
+  int left;       // seconds left (paused: as the phone paused it)
+  int total;      // for the bar
+  bool no_alarm;  // "No alarm outside the app"
+  SetView next;   // up next (SET_ROW, SET_PHONE; else nothing)
+} RestView;
+bool screen_rest_up(void);  // a rest to show now: running and not over, or paused on the phone
+const RestView *screen_rest(void);
+int screen_rest_add(int delta_s);  // Up +15, Down -15 (a skip at 15 s or less): OB_OK, OB_FAIL, SCREEN_MOVED
+int screen_rest_skip(void);         // Select

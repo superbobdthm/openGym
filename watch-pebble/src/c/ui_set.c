@@ -318,7 +318,17 @@ static void load(Window *w) {
   layer_set_update_proc(s_canvas, draw);
   layer_add_child(root, s_canvas);
 }
-static void appear(Window *w) { touch_service_subscribe(on_touch, NULL); }
+// Set on top again (Hold, the menu or the pairing question gone): the screens are worked out again
+// after this callback, so a rest that started or paused meanwhile comes up (brief 20).
+static AppTimer *s_refresh;
+static void refresh_later(void *data) {
+  s_refresh = NULL;
+  ui_refresh();
+}
+static void appear(Window *w) {
+  touch_service_subscribe(on_touch, NULL);
+  if (!s_refresh) s_refresh = app_timer_register(0, refresh_later, NULL);
+}
 static void disappear(Window *w) { touch_service_unsubscribe(); }
 static void unload(Window *w) {
   if (s_msg_timer) app_timer_cancel(s_msg_timer);
@@ -353,3 +363,4 @@ void ui_set_reload(void) {
 }
 
 bool ui_set_shown(void) { return s_win != NULL; }
+bool ui_set_on_top(void) { return s_win && window_stack_get_top_window() == s_win; }

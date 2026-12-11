@@ -130,7 +130,7 @@ static bool locate_row(const CoreWorkout *w, uint32_t key, int *ei, int *si) {
   return false;
 }
 
-static uint32_t next_key(int ei, int si);
+static uint32_t next_key(int ei, int si, int *rest_s);
 
 // An entry the watch cannot log: cardio or phone-only (Select passes over it).
 static bool phone_entry(const CoreEntry *e) { return e->mode == MODE_CARDIO || (e->flags & EX_PHONE_ONLY); }
@@ -177,7 +177,7 @@ static void make(SetView *v, Frame *f, uint32_t *sel) {
     // The selected row is done (its next selection did not save, or the phone did it): the next is
     // found from it, as after logging it (a superset's partner); else from the phone's exercise.
     int le, ls;
-    uint32_t nk = locate_row(w, ss->sel_row, &le, &ls) ? next_key(le, ls) : 0;
+    uint32_t nk = locate_row(w, ss->sel_row, &le, &ls) ? next_key(le, ls, NULL) : 0;
     if (!nk || !find_row(w, ss, nk, &ei, &si)) {
       ei = open_from(w, ss, w->cur);
       si = ei >= 0 ? core_set_index(w, ss, ei, -1) : -1;
@@ -311,11 +311,13 @@ int screen_set_switch(void) {
 }
 
 // The row to select after (ei, si) is done, skipped or passed (si -1: the whole entry), as a key.
-static uint32_t next_key(int ei, int si) {
+// *rest_s (when asked): the rest that comes first, in seconds, 0 for none (core_rest_after).
+static uint32_t next_key(int ei, int si, int *rest_s) {
   App *a = app_get();
   const CoreWorkout *w = &a->plan->workout;
-  bool rest;  // Task 9: a rest comes here when it says so; until then, straight to the next set
+  bool rest;
   int ni = core_next(w, &a->ss, ei, si, &rest);
+  if (rest_s) *rest_s = core_rest_after(w, ei, ni, rest);
   // the row's other side comes next: that row, wherever it is in its entry now (r2)
   if (ni == ei && si >= 0 && row_open(w, &a->ss, ei, si)) return core_row_key(w, ei, si);
   int nsi = ni >= 0 && ni < w->n_entries ? core_set_index(w, &a->ss, ni, -1) : -1;
@@ -335,7 +337,17 @@ static int log_set(int ei, int si, int side, int32_t wt, int r, int sec) {
   int res = app_record_quiet(&ev);
   if (res != OB_OK) return res;  // nothing changed: the same set stays up with its numbers
   s_draft.key = 0;               // the next set starts from its own numbers, weight outlined
-  select_key(next_key(ei, si));
+  int rest_s;
+  select_key(next_key(ei, si, &rest_s));
+  // The rest it starts (Task 9), here and only here: a set logged (Select, or Hold's Stop), not a
+  // skip, a pass or a redraw. Its change is the tick's own time, so the phone's rest for this tick
+  // (stamped with it) is not taken for a newer one (spec "Rest").
+  if (rest_s > 0) {
+    CoreSession was = a->ss;
+    uint64_t tick = (uint64_t)at * 1000 + ms;
+    core_rest_set(&a->ss, tick + (uint64_t)rest_s * 1000, (uint32_t)rest_s, tick);
+    app_rest_commit(&was, true);
+  }
   app_sync();
   app_changed();
   return OB_OK;
@@ -351,7 +363,7 @@ static int session_step(bool skip, int ei, int si) {
     a->ss = was;
     return OB_FULL;
   }
-  a->ss.sel_row = next_key(ei, -1);  // after a skip or a pass, si = -1 (Task 1 note)
+  a->ss.sel_row = next_key(ei, -1, NULL);  // after a skip or a pass, si = -1 (Task 1 note); no rest
   if (!app_save_session()) {
     a->ss = was;
     return OB_FAIL;
@@ -409,3 +421,67 @@ int screen_hold_stop(uint32_t sec) {
 }
 
 void screen_hold_drop(void) { s_hold.on = false; }
+
+// --- Rest (Task 9): what the Rest screen shows, and its buttons, acting on the rest drawn.
+
+static struct {
+  uint32_t wid, gen;
+  int kind;
+} s_rest_drawn;
+
+static int rest_kind(void) {
+  App *a = app_get();
+  if (!core_resume_in_rest(&a->ss, &a->plan->workout, a->live, (uint32_t)(app_now_ms() / 1000))) return REST_HIDE;
+  return core_rest_paused(&a->ss) ? REST_PAUSED_VIEW : REST_RUN;
+}
+
+bool screen_rest_up(void) { return app_get()->plan && rest_kind() != REST_HIDE; }
+
+const RestView *screen_rest(void) {
+  static RestView v;
+  App *a = app_get();
+  memset(&v, 0, sizeof v);
+  v.kind = rest_kind();
+  s_rest_drawn.kind = v.kind;
+  s_rest_drawn.wid = core_fnv(a->plan->workout.id);
+  s_rest_drawn.gen = a->ss.rest_gen;
+  if (v.kind == REST_HIDE) return &v;
+  uint32_t now = (uint32_t)(app_now_ms() / 1000);
+  v.left = v.kind == REST_PAUSED_VIEW ? a->ss.rest_left : (int)(a->ss.rest_end - now);
+  v.total = (int)a->ss.rest_total > v.left ? (int)a->ss.rest_total : v.left;
+  v.no_alarm = v.kind == REST_RUN && app_rest_no_alarm();
+  // up next: the set to do now, worked out without recording Set's frame or saving a selection
+  Frame f;
+  uint32_t sel;
+  make(&v.next, &f, &sel);
+  return &v;
+}
+
+// The rest drawn is still the rest now: the same workout, number and kind. Else the press redraws.
+static bool rest_still(void) {
+  App *a = app_get();
+  return s_rest_drawn.kind != REST_HIDE && s_rest_drawn.kind == rest_kind() &&
+         s_rest_drawn.wid == core_fnv(a->plan->workout.id) && s_rest_drawn.gen == a->ss.rest_gen;
+}
+
+int screen_rest_add(int delta_s) {
+  if (!rest_still()) return SCREEN_MOVED;
+  App *a = app_get();
+  if (s_rest_drawn.kind != REST_RUN) return 0;  // paused on the phone: Up and Down do nothing
+  CoreSession was = a->ss;
+  uint64_t now = app_now_ms();
+  core_rest_add(&a->ss, delta_s, (uint32_t)(now / 1000), now);
+  if (!app_rest_commit(&was, false)) return OB_FAIL;
+  app_changed();
+  return OB_OK;
+}
+
+int screen_rest_skip(void) {
+  if (!rest_still()) return SCREEN_MOVED;
+  App *a = app_get();
+  CoreSession was = a->ss;
+  core_rest_clear(&a->ss, app_now_ms());  // the watch's own change: a skip of a paused one too
+  if (!app_rest_commit(&was, false)) return OB_FAIL;
+  app_changed();
+  return OB_OK;
+}

@@ -236,7 +236,7 @@ Black background, one accent (the openGym lime), large numbers. Layout from the 
 | Start | week streak, today's routine and its size, Start; "Continue workout" when one runs on the phone; other routines | Select starts today's, Up/Down move through routines, Back leaves | tap a row |
 | Set | exercise, "Set 2 of 4" with warm-up / L / R / superset partner, weight and reps boxes (or seconds for a hold), last time | Up/Down change the outlined box (Down repeats on hold; a Pebble button cannot both repeat and take a long press, so Up does not), Select logs the set, long Select switches the box, long Up opens the menu (skip set, finish, discard), Back leaves the app (state is kept) | tap a box to outline it |
 | Hold | seconds counting up, Stop | Select stops and logs the seconds | tap stops |
-| Rest | countdown, draining bar, up next with its numbers | Up +15 s, Down −15 s (a skip at 15 s or less), Select skips | none |
+| Rest | countdown, draining bar, up next with its numbers | Up +15 s, Down −15 s (a skip at 15 s or less), Select skips, Back leaves the app (the rest runs on, its alarm set); shown over Set only when Set is on top, so it waits for Hold, the menu and the pairing question | none |
 | Finish | "Finish and save?", sets done | Select finishes, Down continues, long Down discards (asks again) | none |
 | Summary | time, sets, volume, heart rate avg / max, PRs, "Ended on your phone" when it was | any button closes | tap closes |
 
@@ -264,15 +264,20 @@ echo of the watch's own rest is never followed, and a Skip on the watch stands. 
 A phone rest whose end has already passed is never followed.
 A workout switch clears the watch's rest and its stamp first. The watch's clock is set by the phone
 it is paired with, so the two agree to about a second; changes closer together than that may be
-ordered wrongly (Claude's call to accept).
+ordered wrongly (Claude's call to accept). A phone whose clock runs ahead stamps its rests ahead, so
+the watch stamps its own change at its time or just past the last stamp it has, whichever is later:
+after following such a rest, the watch's own changes still count as newer (emulator run, Task 9).
 
 With the app closed: one wakeup at the rest's end. An app may not schedule two wakeups within a
 minute of each other, so a change cancels the old one before scheduling the new one; its cookie is
 the rest's number (`rest_gen`, increased at each change) and both are saved. A wakeup whose cookie
 is not the current rest's is ignored. One function ends a rest, whether from the tick timer, a
-wakeup while open, or a cold launch by the wakeup (`APP_LAUNCH_WAKEUP`): it increases `rest_gen`,
-saves, buzzes once and opens the next set. At every launch and exit the watch checks that a running
-rest has its wakeup (`wakeup_query`) and schedules it if not; a rest whose end has passed ends.
+wakeup while open, or a cold launch by the wakeup (`APP_LAUNCH_WAKEUP`): it cancels the alarm,
+saves, buzzes once and opens the next set (Set, from a wakeup launch). At every launch and exit the
+watch checks that a running rest it owns has its wakeup (`wakeup_query`, at the rest's end) and
+schedules it if not; a rest whose end has passed at a launch that is not its wakeup, or at exit,
+ends without a buzz (owner's ruling). A rest not yet saved gets no alarm until it is. While the
+pairing question defers the replay, no alarm is touched.
 If scheduling fails, the rest still runs with the app open, and the rest screen says "No alarm
 outside the app". The 10 s warning only happens with the app open.
 

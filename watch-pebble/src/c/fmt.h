@@ -53,6 +53,10 @@ typedef enum {
   S_PROMPT_OTHER,    // a workout started, no sets
   S_PROMPT_KEYS,     // "Select: send\nHold Down: delete"
   S_PROMPT_SURE,     // "Delete them for good? Hold Down again."
+  S_REST,            // "Rest"
+  S_UP_NEXT,         // "Up next"
+  S_REST_PAUSED,     // "Paused on your phone"
+  S_NO_ALARM,        // "No alarm outside the app"
   S_COUNT
 } StrId;
 

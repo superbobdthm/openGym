@@ -141,6 +141,75 @@ static void phone_takes_all(void) {
   }
 }
 
+// --- Wakeups, launch and vibes: the system's alarms outlive a relaunch (fresh() clears them).
+#define ALARMS_MAX 8
+static struct { bool live; WakeupId id; time_t at; int32_t cookie; } ALARMS[ALARMS_MAX];
+static WakeupId NEXT_ALARM_ID;
+static WakeupId ALARM_FAIL;     // 0: scheduling works; else what wakeup_schedule answers
+static WakeupHandler WAKE_CB;
+static AppLaunchReason LAUNCH;
+static WakeupId LAUNCH_ID;
+static int32_t LAUNCH_COOKIE;
+static int SHORT_PULSES, DOUBLE_PULSES;
+
+void wakeup_service_subscribe(WakeupHandler handler) { WAKE_CB = handler; }
+WakeupId wakeup_schedule(time_t timestamp, int32_t cookie, bool notify_if_missed) {
+  (void)notify_if_missed;
+  if (ALARM_FAIL) return ALARM_FAIL;
+  if (timestamp < time(NULL)) return E_INVALID_ARGUMENT;
+  int slot = -1;
+  for (int i = 0; i < ALARMS_MAX; i++) {
+    if (ALARMS[i].live && (ALARMS[i].at > timestamp ? ALARMS[i].at - timestamp : timestamp - ALARMS[i].at) < 60)
+      return E_RANGE;
+    if (!ALARMS[i].live && slot < 0) slot = i;
+  }
+  if (slot < 0) return E_OUT_OF_RESOURCES;
+  ALARMS[slot].live = true;
+  ALARMS[slot].id = ++NEXT_ALARM_ID;
+  ALARMS[slot].at = timestamp;
+  ALARMS[slot].cookie = cookie;
+  return ALARMS[slot].id;
+}
+void wakeup_cancel(WakeupId id) {
+  for (int i = 0; i < ALARMS_MAX; i++)
+    if (ALARMS[i].live && ALARMS[i].id == id) ALARMS[i].live = false;
+}
+void wakeup_cancel_all(void) {
+  for (int i = 0; i < ALARMS_MAX; i++) ALARMS[i].live = false;
+}
+bool wakeup_get_launch_event(WakeupId *id, int32_t *cookie) {
+  if (LAUNCH != APP_LAUNCH_WAKEUP) return false;
+  *id = LAUNCH_ID;
+  *cookie = LAUNCH_COOKIE;
+  return true;
+}
+bool wakeup_query(WakeupId id, time_t *ts) {
+  for (int i = 0; i < ALARMS_MAX; i++)
+    if (ALARMS[i].live && ALARMS[i].id == id) {
+      if (ts) *ts = ALARMS[i].at;
+      return true;
+    }
+  return false;
+}
+AppLaunchReason launch_reason(void) { return LAUNCH; }
+void vibes_short_pulse(void) { SHORT_PULSES++; }
+void vibes_double_pulse(void) { DOUBLE_PULSES++; }
+static int alarms_live(void) {
+  int n = 0;
+  for (int i = 0; i < ALARMS_MAX; i++) n += ALARMS[i].live;
+  return n;
+}
+// The one live alarm (count checked by the caller), or NULL.
+static int alarm_one(time_t *at, int32_t *cookie) {
+  for (int i = 0; i < ALARMS_MAX; i++)
+    if (ALARMS[i].live) {
+      if (at) *at = ALARMS[i].at;
+      if (cookie) *cookie = ALARMS[i].cookie;
+      return (int)ALARMS[i].id;
+    }
+  return 0;
+}
+
 static int REFRESHES;  // screens redrawn: each pick outcome must reach the screen
 void ui_refresh(void) { REFRESHES++; }
 
@@ -299,6 +368,9 @@ static void relaunch(void) {
   memset(&s_app, 0, sizeof s_app);
   s_buf = NULL;
   s_every = s_expiry = s_next = s_pick_timer = NULL;
+  s_rest_timer = NULL;
+  s_warned = s_rest_unsaved = s_no_alarm = false;
+  s_warned_gen = 0;
   memset(&s_out, 0, sizeof s_out);
   s_retry = NULL;
   memset(TIMERS, 0, sizeof TIMERS);
@@ -312,12 +384,21 @@ static void fresh(void) {
   fake_malloc_fail_size = 0;
   fake_malloc_fails = 0;
   fake_now_ms = 1800000000000ull;
+  memset(ALARMS, 0, sizeof ALARMS);
+  NEXT_ALARM_ID = 0;
+  ALARM_FAIL = 0;
+  WAKE_CB = NULL;
+  LAUNCH = APP_LAUNCH_USER;
+  SHORT_PULSES = DOUBLE_PULSES = 0;
   fake_connected = true;
   OPEN_RESULT = APP_MSG_OK;
   NSENT = 0;
   memset(&s_app, 0, sizeof s_app);
   s_buf = NULL;
   s_every = s_expiry = s_next = s_pick_timer = NULL;
+  s_rest_timer = NULL;
+  s_warned = s_rest_unsaved = s_no_alarm = false;
+  s_warned_gen = 0;
   memset(&s_out, 0, sizeof s_out);
   s_retry = NULL;
   memset(TIMERS, 0, sizeof TIMERS);
@@ -949,6 +1030,9 @@ static int reopen(void) {
   memset(&s_app, 0, sizeof s_app);
   s_buf = NULL;
   s_every = s_expiry = s_next = s_pick_timer = NULL;
+  s_rest_timer = NULL;
+  s_warned = s_rest_unsaved = s_no_alarm = false;
+  s_warned_gen = 0;
   memset(&s_out, 0, sizeof s_out);
   s_retry = NULL;
   memset(TIMERS, 0, sizeof TIMERS);
@@ -1497,6 +1581,367 @@ TEST(dropped_pick_answer_refused_while_open) {
   CHECK(app_get()->pick == PICK_FAILED);
 }
 
+
+// --- Task 9: rest, its timer and alarm, following the phone
+
+#define T0 1800000200000ull  // past the fixture phone rest's end (1800000150000): it is not followed
+static uint64_t TL;  // the clock when the tests below start: after the pairing's sync
+static void rest_ready(void) {
+  fake_now_ms = T0;
+  paired(7, "plan-active");
+  TL = fake_now_ms;
+}
+static int log_bench(void) {  // Barbell Bench Press set 2: a 120 s rest follows (the next exercise)
+  sel_on(0);
+  screen_set();
+  return screen_set_select();
+}
+static CoreSession *SS(void) { return &app_get()->ss; }
+// The app closed, `after_ms` pass, and it opens again (by the wakeup `cookie` when `why` says so).
+static void close_open(uint64_t after_ms, AppLaunchReason why, int32_t cookie) {
+  link_deinit();
+  app_deinit();
+  memset(&s_app, 0, sizeof s_app);
+  s_buf = NULL;
+  s_every = s_expiry = s_next = s_pick_timer = NULL;
+  s_rest_timer = NULL;
+  s_warned = s_rest_unsaved = s_no_alarm = false;
+  s_warned_gen = 0;
+  memset(&s_out, 0, sizeof s_out);
+  s_retry = NULL;
+  memset(TIMERS, 0, sizeof TIMERS);
+  IN_FLIGHT = OUT_BEGUN = false;
+  fake_now_ms += after_ms;
+  LAUNCH = why;
+  LAUNCH_COOKIE = cookie;
+  LAUNCH_ID = alarm_one(NULL, NULL);
+  boot();
+  LAUNCH = APP_LAUNCH_USER;
+}
+
+TEST(rest_after_logged_set_is_armed) {
+  rest_ready();
+  CHECK(!core_rest_running(SS()));  // control: the fixture's phone rest is over
+  CHECK(log_bench() == OB_OK);
+  CHECK(core_rest_running(SS()) && SS()->rest_end == TL / 1000 + 120 && SS()->rest_changed_ms == TL);
+  time_t at;
+  int32_t cookie;
+  int id = alarm_one(&at, &cookie);
+  CHECK(alarms_live() == 1 && (uint32_t)at == SS()->rest_end && cookie == (int32_t)SS()->rest_gen);
+  CHECK(SS()->wakeup_id == id);
+  relaunch();  // kept: in storage, and its alarm too
+  CHECK(core_rest_running(SS()) && SS()->rest_end == TL / 1000 + 120);
+  CHECK(alarms_live() == 1 && alarm_one(NULL, NULL) == id && NEXT_ALARM_ID == id);
+}
+
+TEST(no_rest_for_skip_pass_turn_or_timer_off) {
+  rest_ready();
+  sel_on(3);  // a superset turn: the sit-up, then the pull-up
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(!core_rest_running(SS()));
+  sel_on(0);
+  screen_set();
+  CHECK(screen_set_skip() == OB_OK);
+  CHECK(!core_rest_running(SS()));
+  sel_on(6);  // cardio: passed
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(!core_rest_running(SS()) && alarms_live() == 0);
+  fresh();
+  rest_ready();
+  app_get()->plan->workout.rest_s = 0;  // the phone's timer Off, no rest of the exercise's own
+  app_get()->plan->workout.entries[0].rest_s = 0;
+  CHECK(log_bench() == OB_OK);
+  CHECK(!core_rest_running(SS()));
+}
+
+TEST(hold_stop_starts_rest) {
+  rest_ready();
+  sel_on(5);
+  screen_set();
+  CHECK(screen_hold_begin());
+  CHECK(screen_hold_stop(50) == OB_OK);
+  CHECK(core_rest_running(SS()) && SS()->rest_end == TL / 1000 + 45 && alarms_live() == 1);
+}
+
+TEST(timer_warns_then_ends_once) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  fake_advance(109000);
+  CHECK(SHORT_PULSES == 0);
+  fake_advance(2000);  // 10 s left
+  CHECK(SHORT_PULSES == 1 && DOUBLE_PULSES == 0 && core_rest_running(SS()));
+  fake_advance(10000);
+  CHECK(DOUBLE_PULSES == 1 && !core_rest_running(SS()) && alarms_live() == 0);
+  fake_advance(60000);
+  CHECK(SHORT_PULSES == 1 && DOUBLE_PULSES == 1);
+  relaunch();
+  CHECK(!core_rest_running(SS()) && DOUBLE_PULSES == 1);
+  fresh();
+  rest_ready();
+  app_get()->plan->settings &= (uint8_t)~OPT_REST_HAPTICS;  // the phone's rest haptics off
+  CHECK(log_bench() == OB_OK);
+  fake_advance(121000);
+  CHECK(!core_rest_running(SS()) && SHORT_PULSES == 0 && DOUBLE_PULSES == 0);
+}
+
+TEST(plus_15_rearms_with_a_new_cookie) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  uint32_t gen = SS()->rest_gen, end = SS()->rest_end;
+  screen_rest();
+  CHECK(screen_rest_add(15) == OB_OK);
+  time_t at;
+  int32_t cookie;
+  alarm_one(&at, &cookie);
+  CHECK(SS()->rest_end == end + 15 && SS()->rest_gen == gen + 1);
+  CHECK(alarms_live() == 1 && (uint32_t)at == end + 15 && cookie == (int32_t)gen + 1);
+  screen_rest();
+  fake_now_ms += 130000;  // 5 s left
+  screen_rest();
+  CHECK(screen_rest_add(-15) == OB_OK);  // a skip, silently
+  CHECK(!core_rest_running(SS()) && alarms_live() == 0 && DOUBLE_PULSES == 0);
+}
+
+TEST(rest_press_acts_on_the_rest_drawn) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  screen_rest();
+  CoreWorkout *w = &app_get()->plan->workout;  // the phone pauses it, newer
+  w->rest_state = REST_PAUSED;
+  w->phone_rest_left_s = 30;
+  w->rest_at_ms = TL + 1000;
+  fake_now_ms = TL + 2000;
+  app_rest_follow();
+  CHECK(core_rest_paused(SS()) && SS()->rest_left == 30 && alarms_live() == 0);
+  CHECK(screen_rest_add(15) == SCREEN_MOVED);
+  CHECK(screen_rest_skip() == SCREEN_MOVED);
+  CHECK(core_rest_paused(SS()));
+  const RestView *v = screen_rest();
+  CHECK(v->kind == REST_PAUSED_VIEW && v->left == 30);
+  CHECK(screen_rest_add(15) == 0 && core_rest_paused(SS()));  // paused: Up does nothing
+  CHECK(screen_rest_skip() == OB_OK && !core_rest_paused(SS()) && SS()->rest_changed_ms == TL + 2000);
+  CHECK(!screen_rest_up());
+}
+
+TEST(rest_change_not_saved_keeps_the_old) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  uint32_t end = SS()->rest_end, gen = SS()->rest_gen;
+  int id = alarm_one(NULL, NULL);
+  screen_rest();
+  fake_fail_key = KEY_SESSION;
+  CHECK(screen_rest_add(15) == OB_FAIL);
+  CHECK(SS()->rest_end == end && SS()->rest_gen == gen && alarms_live() == 1 && alarm_one(NULL, NULL) == id);
+  CHECK(screen_rest_add(15) == OB_OK);  // the next works, on the rest still drawn
+}
+
+TEST(logged_set_rest_unsaved_armed_once_saved) {
+  rest_ready();
+  CoreSession was = *SS();
+  core_rest_set(SS(), TL + 120000, 120, TL);
+  fake_fail_key = KEY_SESSION;
+  CHECK(app_rest_commit(&was, true));  // kept, app-open only
+  CHECK(core_rest_running(SS()) && alarms_live() == 0 && app_rest_no_alarm());
+  CHECK(app_save_session());  // any later save: in storage, so armed
+  CHECK(alarms_live() == 1 && !app_rest_no_alarm());
+  // not saved at exit either: no alarm for a rest the next launch cannot know
+  fresh();
+  rest_ready();
+  was = *SS();
+  core_rest_set(SS(), TL + 120000, 120, TL);
+  fake_fail_key = KEY_SESSION;
+  CHECK(app_rest_commit(&was, true));
+  fake_cut_at = fake_writes + 1;
+  link_deinit();
+  app_deinit();
+  CHECK(alarms_live() == 0);
+}
+
+TEST(launch_rearms_a_missing_alarm_and_keeps_a_good_one) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  int id = alarm_one(NULL, NULL);
+  relaunch();
+  CHECK(alarms_live() == 1 && alarm_one(NULL, NULL) == id);  // its own, at its end: kept
+  wakeup_cancel_all();  // lost
+  relaunch();
+  time_t at;
+  int32_t cookie;
+  alarm_one(&at, &cookie);
+  CHECK(alarms_live() == 1 && (uint32_t)at == SS()->rest_end && cookie == (int32_t)SS()->rest_gen);
+  CHECK(SS()->wakeup_id == alarm_one(NULL, NULL));
+}
+
+TEST(wakeup_launch_ends_rest_once_with_its_buzz) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  int32_t gen = (int32_t)SS()->rest_gen;
+  close_open(121000, APP_LAUNCH_WAKEUP, gen);
+  CHECK(!core_rest_running(SS()) && DOUBLE_PULSES == 1 && alarms_live() == 0);
+  close_open(1000, APP_LAUNCH_WAKEUP, gen);  // the same again: nothing
+  CHECK(DOUBLE_PULSES == 1);
+}
+
+TEST(stale_cookie_launch_ends_nothing) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  int32_t gen = (int32_t)SS()->rest_gen;
+  screen_rest();
+  CHECK(screen_rest_add(15) == OB_OK);  // a newer rest
+  close_open(10000, APP_LAUNCH_WAKEUP, gen);
+  CHECK(core_rest_running(SS()) && DOUBLE_PULSES == 0 && alarms_live() == 1);
+  close_open(140000, APP_LAUNCH_WAKEUP, gen);  // the newer one is over meanwhile: it ends, silently
+  CHECK(!core_rest_running(SS()) && DOUBLE_PULSES == 0 && alarms_live() == 0);
+}
+
+TEST(due_cookie_works_without_a_saved_id) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  int32_t gen = (int32_t)SS()->rest_gen;
+  SS()->wakeup_id = -1;  // the id's save was lost; the alarm stands
+  CHECK(app_save_session());
+  close_open(121000, APP_LAUNCH_WAKEUP, gen);
+  CHECK(!core_rest_running(SS()) && DOUBLE_PULSES == 1);
+}
+
+TEST(overdue_rest_at_a_plain_launch_ends_silently) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  wakeup_cancel_all();  // refused or lost: no alarm came
+  close_open(200000, APP_LAUNCH_USER, 0);
+  CHECK(!core_rest_running(SS()) && DOUBLE_PULSES == 0 && alarms_live() == 0);
+}
+
+TEST(no_rest_no_alarm) {
+  rest_ready();
+  CHECK(wakeup_schedule((time_t)(TL / 1000 + 500), 99, false) > 0);  // one left over
+  relaunch();
+  CHECK(alarms_live() == 0);
+}
+
+TEST(workout_switch_clears_rest_and_alarm) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  CHECK(alarms_live() == 1);
+  js_sync("plan-other", 7, -1);  // the phone runs another workout now
+  CHECK(!core_rest_running(SS()) && alarms_live() == 0);
+}
+
+TEST(deferred_replay_touches_no_alarm) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  int32_t gen = (int32_t)SS()->rest_gen;
+  fake_malloc_fail_from = CORE_PLAN_MAX;  // the launch's replay is put off
+  fake_malloc_fails = 1;
+  close_open(121000, APP_LAUNCH_WAKEUP, gen);
+  CHECK(app_get()->unconfirmed);
+  CHECK(alarms_live() == 1 && DOUBLE_PULSES == 0);  // whose rest it is is not known yet
+  fake_malloc_fail_from = CORE_PLAN_MAX;  // closed and opened again, still short: exit touched nothing
+  fake_malloc_fails = 1;
+  close_open(1000, APP_LAUNCH_USER, 0);
+  CHECK(app_get()->unconfirmed && alarms_live() == 1);
+  app_sync();  // the replay done before the exchange: now the overdue rest ends, silently
+  CHECK(!app_get()->unconfirmed && !core_rest_running(SS()) && alarms_live() == 0 && DOUBLE_PULSES == 0);
+}
+
+TEST(phone_rest_followed_after_a_no_rest_tick) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);  // the watch's rest change at TL
+  CoreWorkout *w = &app_get()->plan->workout;
+  w->rest_state = REST_RUNNING;  // the echo of it: the phone's rest for that tick, stamped TL
+  w->phone_rest_end_ms = TL + 120500;
+  w->phone_rest_total_s = 120;
+  w->rest_at_ms = TL;
+  uint32_t gen = SS()->rest_gen;
+  app_rest_follow();
+  CHECK(SS()->rest_gen == gen);
+  fake_now_ms = TL + 5000;
+  sel_on(3);  // a superset turn at TL + 5000: no rest, no stamp
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  w->rest_state = REST_PAUSED;  // the phone paused at TL + 2000
+  w->phone_rest_left_s = 100;
+  w->rest_at_ms = TL + 2000;
+  app_rest_follow();
+  CHECK(core_rest_paused(SS()) && SS()->rest_left == 100);
+}
+
+TEST(refused_alarm_rest_still_ends_with_the_app_open) {
+  rest_ready();
+  ALARM_FAIL = E_INTERNAL;
+  CHECK(log_bench() == OB_OK);
+  CHECK(core_rest_running(SS()) && alarms_live() == 0 && app_rest_no_alarm());
+  CHECK(screen_rest()->no_alarm);
+  fake_advance(121000);
+  CHECK(!core_rest_running(SS()) && DOUBLE_PULSES == 1);
+}
+
+TEST(rest_view_counts_down_with_up_next) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  const RestView *v = screen_rest();
+  CHECK(v->kind == REST_RUN && v->left == 120 && v->total == 120 && !v->no_alarm);
+  CHECK(v->next.kind == SET_ROW && v->next.ei == 1);  // up next: the lunge
+  fake_now_ms += 30000;
+  v = screen_rest();
+  CHECK(v->left == 90 && v->total == 120);
+  CHECK(screen_rest_up());
+  fake_now_ms += 90000;
+  CHECK(!screen_rest_up());  // over: Set again (the timer ends it)
+}
+
+// a plan whose phone rest is newer brings it: the fixture's runs until 1800000150 s, stamped 1800000060000
+TEST(plan_brings_the_phone_rest) {
+  paired(7, "plan-active");
+  CHECK(core_rest_running(SS()) && SS()->rest_end == 1800000150u && SS()->rest_changed_ms == 1800000060000ull);
+  CHECK(alarms_live() == 1);
+}
+
+// a rest whose workout is over under the same id (a Finish replayed): it goes, with its alarm
+TEST(rest_of_an_ended_workout_goes) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  app_get()->live = LIVE_OVER;
+  app_rest_follow();
+  CHECK(!core_rest_running(SS()) && alarms_live() == 0);
+}
+
+TEST(phone_rest_not_saved_not_followed) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  uint32_t end = SS()->rest_end;
+  CoreWorkout *w = &app_get()->plan->workout;
+  w->rest_state = REST_PAUSED;
+  w->phone_rest_left_s = 30;
+  w->rest_at_ms = TL + 1000;
+  fake_now_ms = TL + 2000;
+  fake_fail_key = KEY_SESSION;
+  app_rest_follow();
+  CHECK(core_rest_running(SS()) && SS()->rest_end == end && alarms_live() == 1);
+  app_rest_follow();  // the next plan: taken
+  CHECK(core_rest_paused(SS()));
+}
+
+TEST(rest_press_after_a_phone_move_or_the_end_redraws) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  screen_rest();
+  CoreWorkout *w = &app_get()->plan->workout;  // moved on the phone: still running, another end
+  w->rest_state = REST_RUNNING;
+  w->phone_rest_end_ms = TL + 200000;
+  w->phone_rest_total_s = 200;
+  w->rest_at_ms = TL + 1000;
+  fake_now_ms = TL + 2000;
+  app_rest_follow();
+  CHECK(SS()->rest_end == (uint32_t)((TL + 200000) / 1000));
+  CHECK(screen_rest_add(-15) == SCREEN_MOVED && SS()->rest_end == (uint32_t)((TL + 200000) / 1000));
+  screen_rest();
+  fake_now_ms = TL + 300000;  // over, its timer not run yet
+  CHECK(screen_rest_add(15) == SCREEN_MOVED && SS()->rest_end == (uint32_t)((TL + 200000) / 1000));
+}
+
 TEST(fmt_lines) {
   char b[64];
   SetView v;
@@ -1584,6 +2029,29 @@ int main(void) {
   RUN(per_side_row_keeps_its_other_side_after_reorder);
   RUN(hold_stop_kept_when_not_saved);
   RUN(start_signature_has_folders);
+  RUN(rest_after_logged_set_is_armed);
+  RUN(no_rest_for_skip_pass_turn_or_timer_off);
+  RUN(hold_stop_starts_rest);
+  RUN(timer_warns_then_ends_once);
+  RUN(plus_15_rearms_with_a_new_cookie);
+  RUN(rest_press_acts_on_the_rest_drawn);
+  RUN(rest_change_not_saved_keeps_the_old);
+  RUN(logged_set_rest_unsaved_armed_once_saved);
+  RUN(launch_rearms_a_missing_alarm_and_keeps_a_good_one);
+  RUN(wakeup_launch_ends_rest_once_with_its_buzz);
+  RUN(stale_cookie_launch_ends_nothing);
+  RUN(due_cookie_works_without_a_saved_id);
+  RUN(overdue_rest_at_a_plain_launch_ends_silently);
+  RUN(no_rest_no_alarm);
+  RUN(workout_switch_clears_rest_and_alarm);
+  RUN(deferred_replay_touches_no_alarm);
+  RUN(phone_rest_followed_after_a_no_rest_tick);
+  RUN(refused_alarm_rest_still_ends_with_the_app_open);
+  RUN(rest_view_counts_down_with_up_next);
+  RUN(plan_brings_the_phone_rest);
+  RUN(rest_of_an_ended_workout_goes);
+  RUN(phone_rest_not_saved_not_followed);
+  RUN(rest_press_after_a_phone_move_or_the_end_redraws);
   RUN(pick_dropped_on_unpair);
   RUN(dropped_pick_answer_not_installed);
   RUN(dropped_pick_answer_refused_while_open);

@@ -19,7 +19,8 @@
 
 // --- Status codes (pebble.h:3306-3354)
 typedef int32_t status_t;
-enum { S_SUCCESS = 0, E_ERROR = -1, E_OUT_OF_STORAGE = -6, E_DOES_NOT_EXIST = -9, S_TRUE = 1 };
+enum { S_SUCCESS = 0, E_ERROR = -1, E_INTERNAL = -3, E_INVALID_ARGUMENT = -4, E_OUT_OF_STORAGE = -6,
+       E_OUT_OF_RESOURCES = -7, E_RANGE = -8, E_DOES_NOT_EXIST = -9, S_TRUE = 1 };
 
 // --- Logging
 enum { APP_LOG_LEVEL_ERROR = 1, APP_LOG_LEVEL_WARNING = 50, APP_LOG_LEVEL_INFO = 100, APP_LOG_LEVEL_DEBUG = 200 };
@@ -79,6 +80,28 @@ typedef void (*AppTimerCallback)(void *data);
 typedef struct AppTimer AppTimer;
 AppTimer *app_timer_register(uint32_t ms, AppTimerCallback cb, void *data);
 void app_timer_cancel(AppTimer *t);
+
+// --- Wakeup (pebble.h:3450-3506). Up to 8 per app; none within a minute of another of the app's own
+// (E_RANGE); a time in the past is E_INVALID_ARGUMENT. Kept by the system: they outlive a close.
+typedef int32_t WakeupId;
+typedef void (*WakeupHandler)(WakeupId wakeup_id, int32_t cookie);
+void wakeup_service_subscribe(WakeupHandler handler);
+WakeupId wakeup_schedule(time_t timestamp, int32_t cookie, bool notify_if_missed);
+void wakeup_cancel(WakeupId wakeup_id);
+void wakeup_cancel_all(void);
+bool wakeup_get_launch_event(WakeupId *wakeup_id, int32_t *cookie);
+bool wakeup_query(WakeupId wakeup_id, time_t *timestamp);
+
+// --- Launch reason (pebble.h:3520-3546)
+typedef enum {
+  APP_LAUNCH_SYSTEM = 0, APP_LAUNCH_USER, APP_LAUNCH_PHONE, APP_LAUNCH_WAKEUP, APP_LAUNCH_WORKER,
+  APP_LAUNCH_QUICK_LAUNCH, APP_LAUNCH_TIMELINE_ACTION, APP_LAUNCH_SMARTSTRAP,
+} AppLaunchReason;
+AppLaunchReason launch_reason(void);
+
+// --- Vibes (pebble.h:8949, 8956): counted by the test.
+void vibes_short_pulse(void);
+void vibes_double_pulse(void);
 
 // --- The phone connection
 extern bool fake_connected;

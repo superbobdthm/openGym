@@ -400,3 +400,34 @@ bool core_reconcile(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, 
 // use), or when the bytes hold no template, or the store fails.
 bool core_pick_take(const CorePersist *p, const CoreOutboxHeader *h, const CoreSession *ss, CorePlan *plan,
                     const uint8_t *bytes, size_t len);
+
+// --- Rest (spec "Rest"; Task 9). The session holds the watch's rest: running (rest_end, the end in
+// whole seconds, rounded up so it never ends early), paused on the phone (rest_paused, rest_left), or
+// none; rest_changed_ms, the time of its last change (a tick that starts a rest counts at the tick's
+// AT * 1000 + MS); rest_gen, the rest's number, raised at every change (a wakeup's cookie); wakeup_id,
+// the alarm armed for it (-1 none). A rest is the session's workout's: `live` must be running and be
+// that workout (core_rest_owned), or nothing here acts on it.
+enum { FOLLOW_NONE = 0, FOLLOW_RUN, FOLLOW_PAUSE, FOLLOW_END };
+bool core_rest_running(const CoreSession *ss);
+bool core_rest_paused(const CoreSession *ss);
+bool core_rest_owned(const CoreSession *ss, const CoreWorkout *live, int live_state);
+// The rest after a set of entry `ei` logged, given core_next's answer (ni, rest): the finished
+// exercise's rest seconds, else the workout's, when core_next says a rest comes, it is more than 0,
+// and a set follows (Zepp, watch-zepp/page/index.js:476-478). 0: no rest.
+int core_rest_after(const CoreWorkout *w, int ei, int ni, bool rest);
+// The phone's rest in a plan for the session's workout (`now_ms` the watch's clock): followed only
+// when its restAt is newer than rest_changed_ms, then restAt is taken as the watch's own; with no
+// restAt, a running phone rest only when the watch has none; never a phone rest whose end has passed.
+int core_rest_follow(const CoreWorkout *live, int live_state, CoreSession *ss, uint64_t now_ms);
+// A rest ending at `end_ms` (ms, rounded up to the second); `changed_ms` its time (0: the stamp kept).
+// A change's stamp is its time or just past the stamp before, whichever is later (a phone clock ahead).
+void core_rest_set(CoreSession *ss, uint64_t end_ms, uint32_t total, uint64_t changed_ms);
+// No rest: Skip (changed_ms its time) or the end (changed_ms 0 keeps the stamp).
+void core_rest_clear(CoreSession *ss, uint64_t changed_ms);
+// +15 / -15 on a running rest at `now` (s): -15 with 15 s or less left skips it. True when it ended.
+bool core_rest_add(CoreSession *ss, int delta_s, uint32_t now, uint64_t now_ms);
+// The end of the running rest numbered `cookie`, of the running live workout, due at `now`: true
+// once (the rest cleared, rest_gen raised), false for anything else.
+bool core_rest_expire(CoreSession *ss, const CoreWorkout *live, int live_state, int32_t cookie, uint32_t now);
+// At a launch: is the rest still to be shown (running and not over, or paused)?
+bool core_resume_in_rest(const CoreSession *ss, const CoreWorkout *live, int live_state, uint32_t now);

@@ -35,6 +35,10 @@ void ui_refresh(void) {
   // Set stays only while a workout runs (else Start shows why). Not screen_set() here: that marks a
   // view as drawn, and Select acts on what was drawn.
   if (ui_set_shown() && !screen_set_bound()) ui_set_remove();  // or another workout runs now (R2)
+  // Rest over Set while a rest runs or is paused; it comes up only when Set is on top, so it waits
+  // for Hold, the menu and the pairing question to go (Task 9 brief 13, 20).
+  if (ui_rest_shown() && (!screen_rest_up() || !ui_set_shown())) ui_rest_remove();
+  if (!ui_rest_shown() && screen_rest_up() && ui_set_on_top()) ui_rest_push();
   if (a->ss.prompt) {
     if (!ui_prompt_shown()) ui_prompt_push();
     else ui_prompt_reload();
@@ -43,6 +47,7 @@ void ui_refresh(void) {
   }
   ui_start_reload();
   ui_set_reload();
+  ui_rest_reload();
 }
 
 static void error_screen(const char *text) {
@@ -70,6 +75,11 @@ static void init(void) {
   // Select on it (Start's routines). The Set and Hold screens take taps themselves (touch_service).
   app_touch_navigation_enable(true);
   ui_refresh();
+  // A rest still running, or its wakeup that just ended it: the app opens on Set (and Rest over it).
+  if ((screen_rest_up() || app_rest_woke()) && screen_start_kind() == START_CONTINUE) {
+    ui_set_push();
+    ui_refresh();
+  }
   link_init();  // last: JS's first status may come at once and needs everything above
 }
 

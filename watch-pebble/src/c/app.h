@@ -65,3 +65,14 @@ void app_on_plan(void);
 void app_on_ack(const char *csv);
 void app_on_pair(uint32_t pair);
 void app_changed(void);  // the screens redraw
+
+// --- Rest (Task 9). The session holds it (core.h "Rest"); the app keeps its timer and its alarm.
+uint64_t app_now_ms(void);   // the watch's clock in ms
+// A rest change made in the session (`was`: the session before it): saved and armed. Not saved: put
+// back (false), or for a set just logged (`keep`) kept with the app open only.
+bool app_rest_commit(const CoreSession *was, bool keep);
+bool app_rest_expired(int32_t cookie, bool buzz);  // the end, once (core_rest_expire), with its buzz
+void app_rest_follow(void);  // the phone's rest in the plan now, then the alarm put right
+bool app_rest_no_alarm(void);
+bool app_rest_woke(void);  // this launch was a rest's wakeup: the app opens on the next set  // "No alarm outside the app": refused, or the rest is not in storage
+

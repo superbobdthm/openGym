@@ -48,6 +48,10 @@ static const char *const STR[S_COUNT] = {
   [S_PROMPT_ONE] = "1 set was logged under an earlier pairing. Send it to this account?",
   [S_PROMPT_OTHER] = "A workout was logged under an earlier pairing. Send it to this account?",
   [S_PROMPT_KEYS] = "Select: send\nHold Down: delete",
+  [S_REST] = "Rest",
+  [S_UP_NEXT] = "Up next",
+  [S_REST_PAUSED] = "Paused on your phone",
+  [S_NO_ALARM] = "No alarm outside the app",
   [S_PROMPT_SURE] = "Delete them for good? Hold Down again. Select keeps them.",
 };
 

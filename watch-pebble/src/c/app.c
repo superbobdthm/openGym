@@ -16,6 +16,13 @@ static App s_app;
 static uint8_t *s_buf;            // where the plan's parts are put together, while an exchange needs it
 static AppTimer *s_every, *s_expiry, *s_next;
 static AppTimer *s_pick_timer;  // a pick gives up 30 s after it was chosen (the plan, Task 8)
+// The rest (Task 9): its timer is the app's, not the Rest screen's, so a rest under Hold, the menu or
+// the pairing question still warns and ends (brief 20).
+static AppTimer *s_rest_timer;
+static bool s_warned;           // the 10 s pulse was given for rest number s_warned_gen
+static uint32_t s_warned_gen;
+static bool s_rest_unsaved;     // a rest kept only in memory (its save failed): no alarm for it (brief 25)
+static bool s_no_alarm;         // the alarm for the rest was refused: "No alarm outside the app"
 static const CoreWorkout *s_start_tmpl;   // while a Start is recorded: its template, already in memory
 static const char *s_start_wid;
 // The own template's bytes read once, while a plan is shown or the stored plan reloaded: the replay
@@ -162,6 +169,170 @@ static void fresh_header(CoreOutboxHeader *h) {
   snprintf(h->prefix, sizeof h->prefix, "%04x%04x", rand() & 0xffff, rand() & 0xffff);
 }
 
+// --- Rest (Task 9; spec "Rest", brief points 10, 18-20, 24, 25)
+
+static uint64_t now_ms(void) {
+  uint16_t ms;
+  uint32_t s = now_s(&ms);
+  return (uint64_t)s * 1000 + ms;
+}
+uint64_t app_now_ms(void) { return now_ms(); }
+
+static bool haptics(void) { return s_app.plan && (s_app.plan->settings & OPT_REST_HAPTICS); }
+static bool rest_owned(void) { return core_rest_owned(&s_app.ss, &s_app.plan->workout, s_app.live); }
+static bool session_save(void);
+
+static void rest_tick(void *data);
+// The app's timer for the running rest: the 10 s pulse (once per rest number), then its end.
+static void rest_timer_arm(void) {
+  if (s_rest_timer) app_timer_cancel(s_rest_timer);
+  s_rest_timer = NULL;
+  if (!core_rest_running(&s_app.ss) || !rest_owned()) return;
+  uint64_t now = now_ms(), end = (uint64_t)s_app.ss.rest_end * 1000;
+  bool warn = !(s_warned && s_warned_gen == s_app.ss.rest_gen) && end > now + 10000;
+  uint64_t at = warn ? end - 10000 : end;
+  s_rest_timer = app_timer_register(at > now ? (uint32_t)(at - now) : 0, rest_tick, warn ? (void *)1 : NULL);
+}
+
+// PEBBLE: a wakeup starts the app at a time, even when it is closed. An app may not have two within
+// a minute of each other (pebble.h wakeup_schedule), so any other of ours goes first; the cookie is
+// the rest's number, so an alarm for an earlier rest ends nothing. Only a rest in storage is armed:
+// a launch must be able to recognise it (brief 25).
+static void rest_arm(void) {
+  wakeup_cancel_all();
+  int32_t had = s_app.ss.wakeup_id;
+  s_app.ss.wakeup_id = -1;
+  s_no_alarm = false;
+  if (core_rest_running(&s_app.ss) && rest_owned() && !s_rest_unsaved) {
+    WakeupId id = wakeup_schedule((time_t)s_app.ss.rest_end, (int32_t)s_app.ss.rest_gen, false);
+    if (id >= 0) s_app.ss.wakeup_id = id;
+    else s_no_alarm = true;
+    APP_LOG(APP_LOG_LEVEL_INFO, "rest %d: alarm %d at %d", (int)s_app.ss.rest_gen, (int)id, (int)s_app.ss.rest_end);
+  }
+  // its id kept for the next launch; not kept: that launch schedules it again (brief 18)
+  if (s_app.ss.wakeup_id != had && !core_session_save(&STORE, &s_app.ss)) APP_LOG(APP_LOG_LEVEL_WARNING, "alarm id not saved");
+  rest_timer_arm();
+}
+
+// Every save of the session: a rest kept only in memory is in storage now, so it gets its alarm.
+static bool session_save(void) {
+  if (!core_session_save(&STORE, &s_app.ss)) return false;
+  if (s_rest_unsaved) {
+    s_rest_unsaved = false;
+    rest_arm();
+  }
+  return true;
+}
+
+// The one way a rest ends at its time: the app's timer, a wakeup while open, a launch by the wakeup.
+// The alarm goes first, then the save, then the buzz: no alarm is left to bring the app back for it,
+// and a failed save leaves a rest past its end, which the next launch ends silently (brief 19).
+bool app_rest_expired(int32_t cookie, bool buzz) {
+  if (!s_app.plan || !core_rest_expire(&s_app.ss, &s_app.plan->workout, s_app.live, cookie, now_s(NULL)))
+    return false;
+  wakeup_cancel_all();
+  if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "rest end not saved");
+  if (s_rest_timer) app_timer_cancel(s_rest_timer);
+  s_rest_timer = NULL;
+  s_no_alarm = false;
+  // PEBBLE: vibes_double_pulse is two short buzzes; only when the phone's rest haptics are on
+  if (buzz && haptics()) vibes_double_pulse();
+  APP_LOG(APP_LOG_LEVEL_INFO, "rest over (%s)", buzz ? "buzz" : "silent");
+  app_changed();
+  return true;
+}
+
+static void rest_tick(void *data) {
+  s_rest_timer = NULL;
+  if (data) {  // 10 s left
+    s_warned = true;
+    s_warned_gen = s_app.ss.rest_gen;
+    if (haptics()) vibes_short_pulse();
+    rest_timer_arm();
+    return;
+  }
+  if (!app_rest_expired((int32_t)s_app.ss.rest_gen, true)) rest_timer_arm();  // the clock is behind: soon
+}
+
+static void on_wakeup(WakeupId id, int32_t cookie) {
+  APP_LOG(APP_LOG_LEVEL_INFO, "wakeup %d cookie %d", (int)id, (int)cookie);
+  app_rest_expired(cookie, true);
+}
+
+// The rest and its alarm put right, at launch, at exit, and after the live workout may have changed:
+// a rest not of the running live workout goes; one past its end ends silently (owner 2026-12-11); a
+// running one keeps its own alarm when that is still there at its end, else gets one; no rest, no
+// alarm. While the replay is put off (short of memory), whose workout is live is not known: nothing
+// is touched until it is done (brief 24).
+static void rest_settle(void) {
+  if (s_app.unconfirmed || !s_app.plan) return;
+  CoreSession *ss = &s_app.ss;
+  if ((core_rest_running(ss) || core_rest_paused(ss)) && !rest_owned()) {
+    core_rest_clear(ss, 0);
+    if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "rest clear not saved");
+  }
+  if (core_rest_running(ss) && now_s(NULL) >= ss->rest_end) {
+    app_rest_expired((int32_t)ss->rest_gen, false);
+    return;
+  }
+  if (core_rest_running(ss)) {
+    if (s_rest_unsaved) {
+      session_save();  // armed once it is in storage
+    } else {
+      time_t at;
+      if (ss->wakeup_id >= 0 && wakeup_query(ss->wakeup_id, &at) && (uint32_t)at == ss->rest_end) s_no_alarm = false;
+      else rest_arm();
+    }
+    rest_timer_arm();
+    return;
+  }
+  wakeup_cancel_all();
+  if (ss->wakeup_id != -1) {
+    ss->wakeup_id = -1;
+    core_session_save(&STORE, ss);
+  }
+  rest_timer_arm();
+}
+
+// The phone's rest in the plan now, followed by its stamp (core_rest_follow); then rest_settle.
+// Not saved: not followed (the next plan says it again).
+void app_rest_follow(void) {
+  if (s_app.unconfirmed || !s_app.plan) return;
+  CoreSession was = s_app.ss;
+  int f = core_rest_follow(&s_app.plan->workout, s_app.live, &s_app.ss, now_ms());
+  if (f != FOLLOW_NONE || was.rest_changed_ms != s_app.ss.rest_changed_ms) {
+    if (!session_save()) {
+      s_app.ss = was;
+      return;
+    }
+    APP_LOG(APP_LOG_LEVEL_INFO, "rest follows the phone: %d", f);
+    if (f != FOLLOW_NONE) rest_arm();
+  }
+  rest_settle();
+}
+
+// A rest change on the watch, already made in the session (`was`: the session before it): saved,
+// then armed. Not saved: put back as it was, its alarm untouched (false); or, for the rest of a set
+// just logged (`keep`), kept in memory, with the app open only (brief 10).
+bool app_rest_commit(const CoreSession *was, bool keep) {
+  if (session_save()) {
+    rest_arm();
+    return true;
+  }
+  if (!keep) {
+    s_app.ss = *was;
+    return false;
+  }
+  s_rest_unsaved = true;
+  rest_timer_arm();
+  return true;
+}
+
+bool app_rest_no_alarm(void) { return s_no_alarm || s_rest_unsaved; }
+
+static bool s_woke;
+bool app_rest_woke(void) { return s_woke; }
+
 static void every(void *data) {
   s_every = app_timer_register(SYNC_EVERY_MS, every, NULL);
   app_sync();
@@ -187,6 +358,15 @@ int app_init(void) {
 #endif
   s_app.picked = true;  // a pick from before the close, if there is one: reconcile puts it back
   if (!reconcile()) APP_LOG(APP_LOG_LEVEL_WARNING, "launch confirm incomplete: again before the next exchange");
+  // PEBBLE: launch_reason says a wakeup started the app; its cookie names the rest it was for.
+  WakeupId wid;
+  int32_t cookie;
+  if (launch_reason() == APP_LAUNCH_WAKEUP && wakeup_get_launch_event(&wid, &cookie) && !s_app.unconfirmed) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "launched by wakeup %d cookie %d", (int)wid, (int)cookie);
+    s_woke = app_rest_expired(cookie, true);
+  }
+  app_rest_follow();
+  wakeup_service_subscribe(on_wakeup);
   count_waiting();
   heap_log("start");
   s_every = app_timer_register(SYNC_EVERY_MS, every, NULL);
@@ -194,6 +374,9 @@ int app_init(void) {
 }
 
 void app_deinit(void) {
+  rest_settle();  // the alarm for a rest still to come, before the app closes (brief 24, 25)
+  if (s_rest_timer) app_timer_cancel(s_rest_timer);
+  s_rest_timer = NULL;
   if (s_every) app_timer_cancel(s_every);
   if (s_expiry) app_timer_cancel(s_expiry);
   if (s_next) app_timer_cancel(s_next);
@@ -232,7 +415,8 @@ int app_record_quiet(CoreEvent *ev) {
   s_start_wid = NULL;
   if (ev->type == EV_START) core_session_for(&s_app.ss, ev->wid);
   // The event is what counts; a session that could not be saved is put right at the next launch.
-  if (!core_session_save(&STORE, &s_app.ss)) APP_LOG(APP_LOG_LEVEL_WARNING, "session not saved");
+  if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "session not saved");
+  rest_settle();  // a Start (or an end) moves the live workout: its rest and alarm with it
   return OB_OK;
 }
 
@@ -320,9 +504,12 @@ static bool begin(bool pick) {
     note("No phone in reach");
     return false;
   }
-  if (s_app.unconfirmed && !reconcile()) {  // the stored plan's evidence first (Task 6 review)
-    note("Couldn't save. Try again.");
-    return false;
+  if (s_app.unconfirmed) {  // the stored plan's evidence first (Task 6 review)
+    if (!reconcile()) {
+      note("Couldn't save. Try again.");
+      return false;
+    }
+    app_rest_follow();  // whose workout is live is known now: its rest and alarm (brief 24)
   }
   free_buf();
   uint32_t now = now_s(NULL);
@@ -404,7 +591,7 @@ void app_pick_seen(void) {
   if (s_app.pick != PICK_WAITING && s_app.pick != PICK_ASKING) s_app.pick = PICK_IDLE;
 }
 
-bool app_save_session(void) { return core_session_save(&STORE, &s_app.ss); }
+bool app_save_session(void) { return session_save(); }
 
 uint32_t app_now(uint16_t *ms) { return now_s(ms); }
 
@@ -439,11 +626,12 @@ void app_on_pair(uint32_t pair) {
     s_app.live = core_overlay(s_app.plan, &STORE, &s_app.h, &s_app.ss, own_tmpl, NULL);
     core_session_for(&s_app.ss, core_live_running(s_app.live) ? s_app.plan->workout.id : "");
     s_app.picked = false;
-    core_session_save(&STORE, &s_app.ss);
+    session_save();
+    rest_settle();
     note("Paired. Syncing...");
     app_sync();
   } else {  // PAIR_PROMPT: unsent sets of the earlier pairing wait for the owner
-    core_session_save(&STORE, &s_app.ss);
+    session_save();
   }
 }
 
@@ -462,7 +650,8 @@ bool app_resolve_prompt_for(uint32_t dest, bool send) {
   pick_drop();
   s_app.live = core_overlay(s_app.plan, &STORE, &s_app.h, &s_app.ss, own_tmpl, NULL);
   core_session_for(&s_app.ss, core_live_running(s_app.live) ? s_app.plan->workout.id : "");
-  core_session_save(&STORE, &s_app.ss);
+  session_save();
+  rest_settle();
   app_sync();
   app_changed();
   return true;
@@ -509,6 +698,7 @@ void app_on_plan(void) {
       if (s_app.picked) s_app.picked = restore_picked(NULL);
       own_drop();
       l->plan_ok = true;
+      app_rest_follow();
       {
         const CoreWorkout *w = &p->workout;
         char done[64] = "";

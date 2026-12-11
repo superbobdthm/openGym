@@ -1867,9 +1867,262 @@ TEST(side_tick_keeps_seconds) {
   CHECK(W.entries[0].sets[0].sec == 42 && (W.entries[0].sets[0].flags & SET_L_DONE));
 }
 
+
+// --- Rest (Task 9): the session's rest, the phone's followed by its stamp, the end once.
+
+#define NOW 1800000000u
+#define NOW_MS ((uint64_t)NOW * 1000)
+// Workout "w-1" running on the watch, its session; the phone's rest as the plan carries it.
+static void rest_setup(void) {
+  make(2, 3);
+  snprintf(W.id, sizeof W.id, "w-1");
+  S.wid_hash = core_fnv("w-1");
+  S.rest_gen = 5;
+  S.wakeup_id = 77;
+}
+static void phone_rest(int state, uint64_t end_ms, uint16_t left, uint64_t at_ms) {
+  W.rest_state = (uint8_t)state;
+  W.phone_rest_end_ms = end_ms;
+  W.phone_rest_total_s = 90;
+  W.phone_rest_left_s = left;
+  W.rest_at_ms = at_ms;
+}
+
+TEST(echo_of_own_rest_not_followed) {
+  rest_setup();
+  uint64_t tick = NOW_MS - 2000;
+  core_rest_set(&S, tick + 90000, 90, tick);  // the watch's own rest, from its tick
+  CHECK(core_rest_running(&S) && S.rest_end == NOW + 88 && S.rest_changed_ms == tick && S.rest_gen == 6);
+  CHECK(S.wakeup_id == -1);
+  phone_rest(REST_RUNNING, tick + 90500, 0, tick);  // the phone's rest for that tick, stamped with it
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_NONE);
+  CHECK(S.rest_end == NOW + 88 && S.rest_gen == 6);
+}
+
+TEST(skip_then_old_phone_rest_not_followed) {
+  rest_setup();
+  uint64_t tick = NOW_MS - 5000;
+  core_rest_set(&S, tick + 90000, 90, tick);
+  core_rest_clear(&S, NOW_MS - 1000);  // Skip on the watch
+  CHECK(!core_rest_running(&S) && S.rest_changed_ms == NOW_MS - 1000);
+  phone_rest(REST_RUNNING, tick + 90000, 0, tick);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_NONE);
+  CHECK(!core_rest_running(&S));
+}
+
+TEST(newer_phone_change_followed) {
+  rest_setup();
+  uint64_t tick = NOW_MS - 20000;
+  core_rest_set(&S, tick + 90000, 90, tick);
+  phone_rest(REST_RUNNING, NOW_MS + 120000, 0, NOW_MS - 10000);  // moved on the phone since
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_RUN);
+  CHECK(S.rest_end == NOW + 120 && S.rest_total == 90 && S.rest_changed_ms == NOW_MS - 10000);
+  CHECK(S.rest_gen == 7 && S.wakeup_id == -1);
+}
+
+TEST(paused_phone_rest_followed) {
+  rest_setup();
+  core_rest_set(&S, NOW_MS + 60000, 90, NOW_MS - 30000);
+  phone_rest(REST_PAUSED, 0, 42, NOW_MS - 1000);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_PAUSE);
+  CHECK(core_rest_paused(&S) && !core_rest_running(&S) && S.rest_left == 42);
+  CHECK(S.rest_changed_ms == NOW_MS - 1000 && S.rest_gen == 7);
+  // resumed on the phone: running again
+  phone_rest(REST_RUNNING, NOW_MS + 42000, 0, NOW_MS + 500);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 1000) == FOLLOW_RUN);
+  CHECK(core_rest_running(&S) && !core_rest_paused(&S) && S.rest_end == NOW + 42);
+}
+
+TEST(phone_ended_rest_ends_ours) {
+  rest_setup();
+  core_rest_set(&S, NOW_MS + 60000, 90, NOW_MS - 30000);
+  phone_rest(REST_NONE, 0, 0, NOW_MS - 1000);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_END);
+  CHECK(!core_rest_running(&S) && !core_rest_paused(&S) && S.rest_changed_ms == NOW_MS - 1000);
+  // none on either side, a newer stamp: taken, nothing to end
+  phone_rest(REST_NONE, 0, 0, NOW_MS);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_NONE);
+  CHECK(S.rest_changed_ms == NOW_MS);
+}
+
+TEST(no_restAt_only_when_none) {
+  rest_setup();
+  core_rest_set(&S, NOW_MS + 60000, 90, NOW_MS - 30000);
+  phone_rest(REST_RUNNING, NOW_MS + 30000, 0, 0);  // an older phone: no restAt
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_NONE);
+  CHECK(S.rest_end == NOW + 60);
+  core_rest_clear(&S, 0);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_RUN);
+  CHECK(S.rest_end == NOW + 30);
+}
+
+TEST(switch_clears_stamp) {
+  rest_setup();
+  core_rest_set(&S, NOW_MS + 60000, 90, NOW_MS - 30000);
+  int32_t gen = (int32_t)S.rest_gen;
+  S.wakeup_id = 12;
+  core_session_for(&S, "w-2");
+  CHECK(!core_rest_running(&S) && S.rest_changed_ms == 0 && S.rest_end == 0);
+  CHECK((int32_t)S.rest_gen == gen && S.wakeup_id == 12);  // the app cancels that alarm
+}
+
+TEST(stale_cookie_ignored) {
+  rest_setup();
+  core_rest_set(&S, NOW_MS + 10000, 90, NOW_MS - 30000);
+  int32_t gen = (int32_t)S.rest_gen;
+  CHECK(!core_rest_expire(&S, &W, LIVE_OWN, gen - 1, NOW + 20));
+  CHECK(core_rest_running(&S));
+}
+
+TEST(expiry_consumes_once) {
+  for (int order = 0; order < 2; order++) {  // the timer first, then the wakeup; and the other way
+    rest_setup();
+    core_rest_set(&S, NOW_MS + 10000, 90, NOW_MS - 30000);
+    int32_t gen = (int32_t)S.rest_gen;
+    CHECK(!core_rest_expire(&S, &W, LIVE_OWN, gen, NOW + 9));  // not due yet
+    CHECK(core_rest_expire(&S, &W, LIVE_OWN, gen, NOW + 10 + order));
+    CHECK(!core_rest_running(&S) && (int32_t)S.rest_gen == gen + 1 && S.wakeup_id == -1);
+    CHECK(S.rest_changed_ms == NOW_MS - 30000);  // an end is not a change of the owner's
+    CHECK(!core_rest_expire(&S, &W, LIVE_OWN, gen, NOW + 11));
+    CHECK(!core_rest_expire(&S, &W, LIVE_OWN, gen + 1, NOW + 11));
+  }
+}
+
+TEST(expired_phone_rest_not_followed) {
+  rest_setup();
+  phone_rest(REST_RUNNING, NOW_MS - 1, 0, NOW_MS - 50000);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_NONE);
+  CHECK(!core_rest_running(&S) && S.rest_changed_ms == 0);
+}
+
+TEST(expire_ignores_other_workout) {
+  rest_setup();
+  core_rest_set(&S, NOW_MS + 10000, 90, NOW_MS - 30000);
+  int32_t gen = (int32_t)S.rest_gen;
+  CHECK(!core_rest_expire(&S, &W, LIVE_OVER, gen, NOW + 20));  // finished, the same id
+  CHECK(!core_rest_expire(&S, &W, LIVE_NONE, gen, NOW + 20));
+  snprintf(W.id, sizeof W.id, "w-2");
+  CHECK(!core_rest_expire(&S, &W, LIVE_PHONE, gen, NOW + 20));
+  CHECK(!core_rest_owned(&S, &W, LIVE_PHONE));
+  snprintf(W.id, sizeof W.id, "w-1");
+  CHECK(core_rest_owned(&S, &W, LIVE_PHONE));
+}
+
+TEST(restore_after_rest_end_goes_to_set) {
+  rest_setup();
+  core_rest_set(&S, NOW_MS + 10000, 90, NOW_MS - 30000);
+  CHECK(!core_resume_in_rest(&S, &W, LIVE_OWN, NOW + 10));
+  CHECK(!core_resume_in_rest(&S, &W, LIVE_OVER, NOW));
+}
+
+TEST(restore_during_rest_stays) {
+  rest_setup();
+  core_rest_set(&S, NOW_MS + 10000, 90, NOW_MS - 30000);
+  CHECK(core_resume_in_rest(&S, &W, LIVE_OWN, NOW + 9));
+  phone_rest(REST_PAUSED, 0, 30, NOW_MS);
+  core_rest_follow(&W, LIVE_OWN, &S, NOW_MS);
+  CHECK(core_resume_in_rest(&S, &W, LIVE_OWN, NOW + 500));  // paused: no end
+}
+
+TEST(rest_end_rounds_up) {
+  rest_setup();
+  core_rest_set(&S, NOW_MS + 30300, 30, NOW_MS);
+  CHECK(S.rest_end == NOW + 31);  // never early
+  core_rest_set(&S, NOW_MS + 30000, 30, NOW_MS);
+  CHECK(S.rest_end == NOW + 30);
+  core_rest_clear(&S, 0);
+  phone_rest(REST_RUNNING, NOW_MS + 300, 0, NOW_MS + 10);  // 300 ms ahead: still a rest
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_RUN);
+  CHECK(S.rest_end == NOW + 1);
+}
+
+TEST(rest_plus_minus_15) {
+  rest_setup();
+  core_rest_set(&S, NOW_MS + 40000, 40, NOW_MS);
+  uint32_t gen = S.rest_gen;
+  CHECK(!core_rest_add(&S, 15, NOW, NOW_MS + 1));
+  CHECK(S.rest_end == NOW + 55 && S.rest_gen == gen + 1 && S.rest_changed_ms == NOW_MS + 1 && S.rest_total == 55);
+  CHECK(!core_rest_add(&S, -15, NOW + 24, NOW_MS + 24000));
+  CHECK(S.rest_end == NOW + 40);
+  CHECK(!core_rest_add(&S, -15, NOW + 24, NOW_MS + 24000));  // 16 s left: down to 1
+  CHECK(S.rest_end == NOW + 25);
+  core_rest_set(&S, NOW_MS + 40000, 40, NOW_MS + 25000);
+  CHECK(core_rest_add(&S, -15, NOW + 25, NOW_MS + 25002));  // exactly 15 s left: a skip
+  CHECK(!core_rest_running(&S) && S.rest_changed_ms == NOW_MS + 25002);
+  CHECK(!core_rest_add(&S, 15, NOW + 25, NOW_MS + 25003));  // no rest: nothing
+  CHECK(!core_rest_running(&S) && S.rest_changed_ms == NOW_MS + 25002);
+}
+
+TEST(same_snapshot_twice_followed_once) {
+  rest_setup();
+  phone_rest(REST_RUNNING, NOW_MS + 60000, 0, NOW_MS - 1000);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_RUN);
+  uint32_t gen = S.rest_gen;
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 15000) == FOLLOW_NONE);
+  CHECK(S.rest_gen == gen);
+}
+
+TEST(follow_needs_its_workout_running) {
+  rest_setup();
+  phone_rest(REST_RUNNING, NOW_MS + 60000, 0, NOW_MS - 1000);
+  CHECK(core_rest_follow(&W, LIVE_OVER, &S, NOW_MS) == FOLLOW_NONE);  // a Finish replayed, same id
+  snprintf(W.id, sizeof W.id, "w-2");
+  CHECK(core_rest_follow(&W, LIVE_PHONE, &S, NOW_MS) == FOLLOW_NONE);
+  CHECK(!core_rest_running(&S) && S.rest_changed_ms == 0);
+}
+
+// A phone whose clock runs ahead: once its rest is followed, the watch's own changes still count as
+// newer, or each plan would bring the same phone rest back over them (emulator run, Task 9).
+TEST(own_change_after_a_phone_stamp_ahead_stays_newer) {
+  rest_setup();
+  phone_rest(REST_RUNNING, NOW_MS + 120000, 0, NOW_MS + 60000);  // stamped a minute ahead of us
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS) == FOLLOW_RUN);
+  CHECK(!core_rest_add(&S, 15, NOW, NOW_MS + 1000));
+  CHECK(S.rest_changed_ms > NOW_MS + 60000);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 2000) == FOLLOW_NONE);
+  core_rest_clear(&S, NOW_MS + 3000);  // Skip
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 4000) == FOLLOW_NONE && !core_rest_running(&S));
+  core_rest_set(&S, NOW_MS + 90000, 90, NOW_MS + 5000);  // a set's own rest
+  CHECK(S.rest_changed_ms > NOW_MS + 60000);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 6000) == FOLLOW_NONE && S.rest_end == NOW + 90);
+  phone_rest(REST_PAUSED, 0, 30, S.rest_changed_ms + 1);  // a genuine phone change after it: followed
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 7000) == FOLLOW_PAUSE);
+}
+
+TEST(rest_after_rules) {
+  make(3, 2);
+  W.rest_s = 90;
+  W.entries[0].rest_s = 60;
+  CHECK(core_rest_after(&W, 0, 0, true) == 60);   // the finished exercise's own
+  CHECK(core_rest_after(&W, 1, 2, true) == 90);   // else the workout's
+  CHECK(core_rest_after(&W, 0, 1, false) == 0);   // core_next says none (a side, a superset turn)
+  CHECK(core_rest_after(&W, 1, 3, true) == 0);    // nothing follows: Finish
+  W.rest_s = 0;
+  CHECK(core_rest_after(&W, 1, 2, true) == 0);    // the phone's timer Off, no exercise rest
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);  // a crash still shows the results before it
   RUN(set_index_first_open);
+  RUN(echo_of_own_rest_not_followed);
+  RUN(skip_then_old_phone_rest_not_followed);
+  RUN(newer_phone_change_followed);
+  RUN(paused_phone_rest_followed);
+  RUN(phone_ended_rest_ends_ours);
+  RUN(no_restAt_only_when_none);
+  RUN(switch_clears_stamp);
+  RUN(stale_cookie_ignored);
+  RUN(expiry_consumes_once);
+  RUN(expired_phone_rest_not_followed);
+  RUN(expire_ignores_other_workout);
+  RUN(restore_after_rest_end_goes_to_set);
+  RUN(restore_during_rest_stays);
+  RUN(rest_end_rounds_up);
+  RUN(rest_plus_minus_15);
+  RUN(same_snapshot_twice_followed_once);
+  RUN(follow_needs_its_workout_running);
+  RUN(rest_after_rules);
+  RUN(own_change_after_a_phone_stamp_ahead_stays_newer);
   RUN(set_index_skips_skipped);
   RUN(skip_follows_sid_after_reorder);
   RUN(next_same_exercise_then_rest);
