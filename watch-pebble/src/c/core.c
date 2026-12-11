@@ -937,10 +937,17 @@ bool core_own_pick(const CorePersist *p, const CoreOutboxHeader *h, char *wid) {
   return true;
 }
 
-bool core_own_readable(const CorePersist *p, uint8_t *buf, size_t cap) {
+int core_own_info(const CorePersist *p, char *wid, uint32_t *len) {
   OwnPtr op;
-  if (!read_own_ptr(p, &op) || !op.wid[0]) return true;  // no Start's template to rebuild from
-  return op.len <= cap && read_values(p, KEY_OWN, buf, op.len) && core_plan_decode_template(buf, op.len, NULL);
+  int r = p->read(KEY_OWN_PTR, &op, sizeof op);  // once: a second read could fail where this worked
+  if (r < 0) return -1;
+  if (r != (int)sizeof op) return 0;
+  op.wid[sizeof op.wid - 1] = 0;
+  op.len &= ~OWN_FROM_PICK;
+  if (!fits_slot(op.len)) return 0;
+  copy_str(wid, CORE_WID_LEN, op.wid);
+  *len = op.len;
+  return 1;
 }
 
 bool core_own_unclaim_unstarted(const CorePersist *p, const CoreOutboxHeader *h) {

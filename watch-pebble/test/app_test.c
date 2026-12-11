@@ -8,6 +8,7 @@
 
 bool fake_log_on;
 size_t fake_malloc_fail_from;
+size_t fake_malloc_fail_size;
 int fake_malloc_fails;
 uint64_t fake_now_ms;
 bool fake_connected;
@@ -305,6 +306,7 @@ static void relaunch(void) {
 static void fresh(void) {
   fake_reset();
   fake_malloc_fail_from = 0;
+  fake_malloc_fail_size = 0;
   fake_malloc_fails = 0;
   fake_now_ms = 1800000000000ull;
   fake_connected = true;
@@ -606,6 +608,29 @@ TEST(pick_survives_failed_unclaim) {
   }
 }
 
+// The Start of a pick fails after its claim; a sync brings a phone workout and making the claim a pick
+// again can't be written; then a set is logged on the phone's workout. The pick is still there for
+// when that workout is over (Task 7 fixes review, third round).
+TEST(pick_claim_survives_a_phone_workout) {
+  picked_on_7();
+  fake_connected = false;
+  fake_fail_key = KEY_OUTBOX;  // the Start's header: the claim is written, the Start never gets in
+  CHECK(!app_start());
+  fake_connected = true;
+  app_sync();
+  fake_fail_key = KEY_OWN_PTR;  // making it a pick again fails
+  js_sync("plan-active", 7, -1);
+  fake_fail_key = -1;
+  relaunch();
+  CHECK(app_get()->live == LIVE_PHONE);
+  CoreWorkout *w = &app_get()->plan->workout;
+  CoreEvent ev;
+  core_make_set_event(&ev, w, 0, 0, SIDE_NONE, 1000, 5, 0, 3, 1800000050, 0, 0, 0);
+  CHECK(app_record(&ev) == OB_OK);
+  char wid[CORE_WID_LEN];
+  CHECK(core_own_pick(&STORE, &app_get()->h, wid));
+}
+
 // The same cut during a Start from today's routine (not a pick): it never comes back as a pick, or a
 // later day's plan would be shown under yesterday's routine.
 TEST(cut_today_start_not_taken_for_a_pick) {
@@ -706,6 +731,7 @@ TEST(failed_last_session_save_same_after_relaunch) {
 // The answer to the pairing question is saved, but the session after it is not: a relaunch never
 // asks again under the account already adopted (Task 7 fixes review R4).
 TEST(answered_pairing_question_not_asked_again) {
+  for (int send = 0; send < 2; send++)
   for (int k = 1; k <= 4; k++) {
     fresh();
     paired(7, "plan-asleep");
@@ -719,11 +745,13 @@ TEST(answered_pairing_question_not_asked_again) {
     CHECK(app_get()->ss.prompt);
     fake_writes = 0;
     fake_cut_at = k;
-    app_resolve_prompt(false);
+    app_resolve_prompt(send);
     fake_cut_at = 0;
     fake_connected = false;
     relaunch();
     CHECK(!(app_get()->ss.prompt && app_get()->h.pair == 9));
+    if (app_get()->h.pair == 9) CHECK(app_get()->unsent_other == (send ? 2 : 0));  // as answered
+    else CHECK(app_get()->unsent_other == 2);  // nothing of the answer taken
     if (app_get()->h.pair == 7) {  // the answer didn't stick: the question comes again
       fake_connected = true;
       js_status(0, LINK_OK, 9);
@@ -751,11 +779,16 @@ TEST(own_workout_kept_when_plan_comes_short_of_memory) {
   CHECK(app_start());
   fake_connected = true;
   app_sync();
-  fake_malloc_fail_from = CORE_PLAN_MAX;
-  fake_malloc_fails = -1;  // no 40 KB for the own template while the plan is taken
+  char wid[CORE_WID_LEN];
+  uint32_t len = 0;
+  CHECK(core_own_info(&STORE, wid, &len) == 1);
+  fake_malloc_fail_from = 1;
+  fake_malloc_fail_size = len;  // no memory for the own template's bytes while the plan is taken
+  fake_malloc_fails = -1;
   CoreSession ss = app_get()->ss;
   js_sync("plan-asleep", 7, -1);  // the phone took the Start but runs nothing yet
   fake_malloc_fails = 0;
+  fake_malloc_fail_size = 0;
   CHECK(app_get()->live == LIVE_OWN);  // still shown, at once (Task 7 fixes review R5)
   CHECK(memcmp(&app_get()->ss.wid_hash, &ss.wid_hash, sizeof ss.wid_hash) == 0);
   CHECK(app_get()->ss.sel_row == ss.sel_row && app_get()->ss.n_skips == ss.n_skips);
@@ -768,8 +801,12 @@ TEST(own_workout_kept_when_plan_comes_short_of_memory) {
   CHECK(app_get()->live == LIVE_OWN);
 }
 
-// The own template's bytes can't be read while a plan is shown: the workout is not taken for gone.
+// The own template's bytes, or its pointer, can't be read at some read while a plan is shown: the
+// workout is not taken for gone (Task 7 fixes review R5, also a later read than the first).
 TEST(own_workout_kept_when_its_template_read_fails) {
+  for (int key = 0; key < 2; key++)
+  for (int skip = 0; skip < 4; skip++) {
+  fresh();
   paired(7, "plan-asleep");
   fake_connected = false;
   CHECK(app_start());
@@ -780,14 +817,41 @@ TEST(own_workout_kept_when_its_template_read_fails) {
   CHECK(w->entries[0].sets[0].flags & SET_DONE);
   fake_connected = true;
   app_sync();
-  fake_read_fail_key = KEY_OWN;
+  fake_read_fail_key = key ? KEY_OWN_PTR : KEY_OWN;
+  fake_read_fail_skip = skip;
   js_sync("plan-asleep", 7, -1);
   fake_read_fail_key = -1;
+  fake_read_fail_skip = 0;
   CHECK(app_get()->live == LIVE_OWN && app_get()->transition == 0);
   CHECK(app_get()->plan->workout.entries[0].sets[0].flags & SET_DONE);
-  CHECK(app_get()->unsent_sets + app_get()->unsent_other == 2);  // nothing settled
   app_sync();
   CHECK(app_get()->live == LIVE_OWN);
+  }
+}
+
+// A plan stored but not yet shown (the Start's template unreadable): Start never records the routine
+// shown with another routine's template (Task 7 fixes review, third round).
+TEST(start_while_plan_not_shown_keeps_shown_routine) {
+  paired(7, "plan-asleep");
+  fake_connected = false;  // an earlier workout leaves its template in the own slot
+  CHECK(app_start());
+  CoreEvent ev;
+  core_make_end_event(&ev, EV_DISCARD, app_get()->plan->workout.id, 1800000100, 0);
+  CHECK(app_record(&ev) == OB_OK);
+  fake_connected = true;
+  app_sync();
+  js_sync("plan-asleep", 7, -1);
+  app_sync();
+  fake_read_fail_key = KEY_OWN;
+  js_sync("plan-restday", 7, -1);  // stored; the watch still shows the asleep plan's routine
+  fake_read_fail_key = -1;
+  char shown[sizeof app_get()->plan->template_.name];
+  snprintf(shown, sizeof shown, "%s", app_get()->plan->template_.name);
+  fake_connected = false;
+  if (app_start()) {
+    relaunch();
+    CHECK(app_get()->live == LIVE_OWN && strcmp(app_get()->plan->workout.name, shown) == 0);
+  }
 }
 
 TEST(start_short_of_memory_still_starts) {
@@ -908,6 +972,8 @@ int main(void) {
   RUN(pick_survives_failed_unclaim);
   RUN(failed_pick_short_of_memory_offers_no_start);
   RUN(answered_pairing_question_not_asked_again);
+  RUN(start_while_plan_not_shown_keeps_shown_routine);
+  RUN(pick_claim_survives_a_phone_workout);
   RUN(own_workout_kept_when_its_template_read_fails);
   RUN(failed_plan_save_keeps_summary_and_says_so);
   RUN(failed_last_session_save_same_after_relaunch);

@@ -303,9 +303,9 @@ bool core_own_unclaim_unstarted(const CorePersist *p, const CoreOutboxHeader *h)
 // The pick waiting for Start under this pairing: true with its wid ("", or a claim whose Start never
 // got in), false when there is none or it was made for another pairing.
 bool core_own_pick(const CorePersist *p, const CoreOutboxHeader *h, char *wid);
-// A Start's template, when one is stored, reads back whole into `buf` and holds together (so an
-// overlay can rebuild that workout). True when there is none.
-bool core_own_readable(const CorePersist *p, uint8_t *buf, size_t cap);
+// The own-template slot's pointer: 1 with its wid and length, 0 when it reads as none, -1 when the
+// read failed (absent, or unreadable: the SDK reports both as E_DOES_NOT_EXIST).
+int core_own_info(const CorePersist *p, char *wid, uint32_t *len);
 size_t core_own_load(const CorePersist *p, const char *wid, uint8_t *buf, size_t max);
 
 // The live workout: the plan's, with what the watch did and the phone has not shown yet. A plan of

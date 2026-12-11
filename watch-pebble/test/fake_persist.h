@@ -22,13 +22,15 @@ static int fake_writes;      // writes tried since fake_reset
 static int fake_cut_at;      // 0: never; else the write number that dies, with all after it
 static int fake_fail_once;   // 0: never; else the one write number that fails
 static int fake_fail_key = -1; // -1: never; else the next write (or removal) of this key fails, once
-static int fake_read_fail_key = -1; // -1: never; else the next read of this key fails, once (a busy bus)
+static int fake_read_fail_key = -1; // -1: never; else a read of this key fails, once (a busy bus)
+static int fake_read_fail_skip;      // reads of that key that still work before the one that fails
 
 static void fake_reset(void) {
   memset(FAKE, 0, sizeof FAKE);
   fake_writes = fake_cut_at = fake_fail_once = 0;
   fake_fail_key = -1;
   fake_read_fail_key = -1;
+  fake_read_fail_skip = 0;
 }
 
 static bool fake_write(uint32_t key, const void *data, size_t len) {
@@ -47,9 +49,10 @@ static bool fake_write(uint32_t key, const void *data, size_t len) {
 }
 
 static int fake_read(uint32_t key, void *buf, size_t len) {
-  if (fake_read_fail_key >= 0 && key == (uint32_t)fake_read_fail_key) {
+  if (fake_read_fail_key >= 0 && key == (uint32_t)fake_read_fail_key && fake_read_fail_skip-- <= 0) {
     fake_read_fail_key = -1;
-    return -1;
+    fake_read_fail_skip = 0;
+    return -1;  // as the SDK reports it: E_DOES_NOT_EXIST, while persist_exists says it is there
   }
   if (key >= FAKE_KEYS || !FAKE[key].used) return -1;
   size_t n = FAKE[key].len < len ? FAKE[key].len : len;

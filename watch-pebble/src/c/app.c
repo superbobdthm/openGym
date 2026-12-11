@@ -17,6 +17,14 @@ static uint8_t *s_buf;            // where the plan's parts are put together, wh
 static AppTimer *s_every, *s_expiry, *s_next;
 static const CoreWorkout *s_start_tmpl;   // while a Start is recorded: its template, already in memory
 static const char *s_start_wid;
+// The own template's bytes read once, while a plan is shown or the stored plan reloaded: the replay
+// takes them from here, so no later read can fail halfway through it (Task 7 fixes review R5).
+static struct {
+  bool on;
+  uint8_t *bytes;  // NULL: nothing stored in the slot
+  uint32_t len;
+  char wid[CORE_WID_LEN];
+} s_own;
 
 App *app_get(void) { return &s_app; }
 
@@ -52,6 +60,7 @@ static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
     if (out != s_start_tmpl) *out = *s_start_tmpl;
     return true;
   }
+  if (s_own.on) return s_own.bytes && strcmp(wid, s_own.wid) == 0 && core_plan_decode_template(s_own.bytes, s_own.len, out);
   uint8_t *buf = ctx;
   bool borrowed = !buf;
   if (borrowed && !(buf = malloc(CORE_PLAN_MAX))) {
@@ -62,6 +71,33 @@ static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
   bool ok = n > 0 && core_plan_decode_template(buf, n, out);
   if (borrowed) free(buf);
   return ok;
+}
+
+static void own_drop(void) {
+  free(s_own.bytes);
+  memset(&s_own, 0, sizeof s_own);
+}
+
+// The own template read for a replay: false when it is stored but can't be had (no memory for its
+// few KB, a key that exists but did not read, bytes that do not hold together).
+static bool own_read(void) {
+  own_drop();
+  s_own.on = true;
+  char wid[CORE_WID_LEN];
+  uint32_t len = 0;
+  int r = core_own_info(&STORE, wid, &len);
+  if (r < 0) return !persist_exists(KEY_OWN_PTR);  // PEBBLE: an existing key that reads as absent failed
+  if (r == 0 || len == 0) return true;
+  uint8_t *b = malloc(len);
+  if (!b) return false;
+  if (core_own_load(&STORE, wid, b, len) != len || !core_plan_decode_template(b, len, NULL)) {
+    free(b);
+    return false;
+  }
+  s_own.bytes = b;
+  s_own.len = len;
+  snprintf(s_own.wid, sizeof s_own.wid, "%s", wid);
+  return true;
 }
 
 // A routine picked on the watch waits in the own-template slot until Start: shown as the template
@@ -93,8 +129,9 @@ void app_changed(void) {
 // the next exchange (review R5). A pick stays picked meanwhile, so it is put back then.
 static bool reconcile(void) {
   uint8_t *buf = malloc(CORE_PLAN_MAX);
-  if (!buf || !core_own_readable(&STORE, buf, CORE_PLAN_MAX)) {
+  if (!buf || !own_read()) {
     free(buf);
+    own_drop();
     s_app.unconfirmed = true;
     return false;
   }
@@ -102,6 +139,7 @@ static bool reconcile(void) {
   s_app.unconfirmed = !ok;
   // the stored plan's template is today's: a pick waiting for Start goes back over it (review R2)
   if (s_app.picked) s_app.picked = !core_live_running(s_app.live) && restore_picked(buf);
+  own_drop();
   free(buf);
   return ok;
 }
@@ -167,8 +205,9 @@ void app_deinit(void) {
 
 int app_record(CoreEvent *ev) {
   // A pick read under a claim must be a pick again before another event moves the id the claim is
-  // known by (Task 7 fixes review R3).
-  if (ev->type != EV_START && s_app.picked && !core_own_unclaim_unstarted(&STORE, &s_app.h)) return OB_FAIL;
+  // known by, whether or not the pick is shown now (a phone workout runs over it) (Task 7 fixes
+  // review R3).
+  if (ev->type != EV_START && !core_own_unclaim_unstarted(&STORE, &s_app.h)) return OB_FAIL;
   int r = core_outbox_append(&STORE, &s_app.h, ev);
   if (r != OB_OK) return r;
   if (ev->type == EV_FINISH || ev->type == EV_DISCARD) core_mark_finished(&s_app.ss, ev->wid);
@@ -364,33 +403,33 @@ void app_on_plan(void) {
         snprintf(old, sizeof old, "%s", p->workout.id);
         ended = core_summary(&p->workout, now_s(NULL), &s_app.ss);
       }
-      // checked whole, then stored; the parts' buffer freed before the one the showing needs
-      bool stored = core_plan_decode(l->buf, l->len, NULL) && core_plan_store(&STORE, l->buf, l->len);
-      free_buf();
-      if (!stored) {
+      // checked whole, then stored
+      if (!core_plan_decode(l->buf, l->len, NULL) || !core_plan_store(&STORE, l->buf, l->len)) {
+        free_buf();
         note("Couldn't save the plan");
         return;  // no plan_ok: the ACK settles nothing
       }
-      // Everything the showing needs is had before anything shown changes: a buffer, and the bytes
-      // of a Start's template the watch runs. Without them the plan stays stored but not shown, and
-      // nothing is settled: it is shown before the next exchange (Task 7 fixes review R5).
-      uint8_t *buf = malloc(CORE_PLAN_MAX);
-      size_t n = 0;
-      if (!buf || !core_own_readable(&STORE, buf, CORE_PLAN_MAX) || !(n = core_plan_load(&STORE, buf, CORE_PLAN_MAX)) ||
-          !core_plan_decode(buf, n, p)) {
-        bool had = buf != NULL;
-        APP_LOG(APP_LOG_LEVEL_WARNING, "plan stored, not shown: %s", had ? "unreadable" : "no memory");
-        free(buf);
+      // The own template is had before anything shown changes. Without it the plan stays stored but
+      // not shown, nothing is settled, and it is shown before the next exchange; meanwhile no Start
+      // of today's routine is offered, since Start would copy the stored plan's, not the one shown
+      // (Task 7 fixes review R5, third round).
+      if (!own_read()) {
+        own_drop();
+        free_buf();
+        APP_LOG(APP_LOG_LEVEL_WARNING, "plan stored, not shown: own template not had");
         s_app.unconfirmed = true;
-        note(had ? "Couldn't read the watch's storage. Trying again." : "Low on memory. Trying again.");
+        if (!s_app.picked) p->flags &= (uint8_t)~PLAN_HAS_TEMPLATE;
+        note("Couldn't read the watch's storage. Trying again.");
         break;
       }
+      core_plan_decode(l->buf, l->len, p);  // checked above
+      free_buf();
       if (old[0]) s_app.ended = ended;
       bool confirmed;
-      s_app.transition = core_plan_show(&STORE, &s_app.h, &s_app.ss, p, &s_app.live, old, own_tmpl, buf, &confirmed);
+      s_app.transition = core_plan_show(&STORE, &s_app.h, &s_app.ss, p, &s_app.live, old, own_tmpl, NULL, &confirmed);
       s_app.unconfirmed = !confirmed;
-      if (s_app.picked) s_app.picked = restore_picked(buf);
-      free(buf);
+      if (s_app.picked) s_app.picked = restore_picked(NULL);
+      own_drop();
       l->plan_ok = true;
       {
         const CoreWorkout *w = &p->workout;

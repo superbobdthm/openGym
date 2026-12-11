@@ -29,8 +29,10 @@ extern bool fake_log_on;
 // --- Memory: a test can make the next borrowings of at least `fake_malloc_fail_from` bytes fail.
 extern size_t fake_malloc_fail_from;  // 0: never
 extern int fake_malloc_fails;         // how many of those fail before it works again (-1: all)
+extern size_t fake_malloc_fail_size;  // 0: any; else only borrowings of exactly this many bytes fail
 static inline void *fake_malloc(size_t n) {
-  if (fake_malloc_fail_from && n >= fake_malloc_fail_from && fake_malloc_fails != 0) {
+  bool sized = !fake_malloc_fail_size || n == fake_malloc_fail_size;
+  if (fake_malloc_fail_from && n >= fake_malloc_fail_from && sized && fake_malloc_fails != 0) {
     if (fake_malloc_fails > 0) fake_malloc_fails--;
     return NULL;
   }
