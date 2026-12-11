@@ -74,5 +74,5 @@ bool app_rest_commit(const CoreSession *was, bool keep);
 bool app_rest_expired(int32_t cookie, bool buzz);  // the end, once (core_rest_expire), with its buzz
 void app_rest_follow(void);  // the phone's rest in the plan now, then the alarm put right
 bool app_rest_no_alarm(void);
-bool app_rest_woke(void);  // this launch was a rest's wakeup: the app opens on the next set  // "No alarm outside the app": refused, or the rest is not in storage
+bool app_rest_take_woke(void);  // a rest's wakeup ended it (once): the app opens on the next set  // "No alarm outside the app": refused, or the rest is not in storage
 

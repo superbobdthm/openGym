@@ -48,6 +48,11 @@ void ui_refresh(void) {
   ui_start_reload();
   ui_set_reload();
   ui_rest_reload();
+  // a rest's wakeup that ended it (put off with the replay): the app opens on the next set
+  if (!ui_set_shown() && screen_open_on_set(false)) {
+    ui_set_push();
+    ui_refresh();
+  }
 }
 
 static void error_screen(const char *text) {
@@ -75,8 +80,9 @@ static void init(void) {
   // Select on it (Start's routines). The Set and Hold screens take taps themselves (touch_service).
   app_touch_navigation_enable(true);
   ui_refresh();
-  // A rest still running, or its wakeup that just ended it: the app opens on Set (and Rest over it).
-  if ((screen_rest_up() || app_rest_woke()) && screen_start_kind() == START_CONTINUE) {
+  // A rest still running, or its wakeup that just ended it: the app opens on Set (and Rest over it),
+  // but not over the pairing question (review T9 R5).
+  if (!ui_set_shown() && screen_open_on_set(true)) {
     ui_set_push();
     ui_refresh();
   }

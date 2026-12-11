@@ -429,24 +429,25 @@ static struct {
   int kind;
 } s_rest_drawn;
 
-static int rest_kind(void) {
+static int rest_kind_at(uint64_t now_ms) {
   App *a = app_get();
-  if (!core_resume_in_rest(&a->ss, &a->plan->workout, a->live, (uint32_t)(app_now_ms() / 1000))) return REST_HIDE;
+  if (!core_resume_in_rest(&a->ss, &a->plan->workout, a->live, (uint32_t)(now_ms / 1000))) return REST_HIDE;
   return core_rest_paused(&a->ss) ? REST_PAUSED_VIEW : REST_RUN;
 }
 
-bool screen_rest_up(void) { return app_get()->plan && rest_kind() != REST_HIDE; }
+bool screen_rest_up(void) { return app_get()->plan && rest_kind_at(app_now_ms()) != REST_HIDE; }
 
 const RestView *screen_rest(void) {
   static RestView v;
   App *a = app_get();
   memset(&v, 0, sizeof v);
-  v.kind = rest_kind();
+  uint64_t now_ms = app_now_ms();
+  v.kind = rest_kind_at(now_ms);
   s_rest_drawn.kind = v.kind;
   s_rest_drawn.wid = core_fnv(a->plan->workout.id);
   s_rest_drawn.gen = a->ss.rest_gen;
   if (v.kind == REST_HIDE) return &v;
-  uint32_t now = (uint32_t)(app_now_ms() / 1000);
+  uint32_t now = (uint32_t)(now_ms / 1000);
   v.left = v.kind == REST_PAUSED_VIEW ? a->ss.rest_left : (int)(a->ss.rest_end - now);
   v.total = (int)a->ss.rest_total > v.left ? (int)a->ss.rest_total : v.left;
   v.no_alarm = v.kind == REST_RUN && app_rest_no_alarm();
@@ -457,19 +458,20 @@ const RestView *screen_rest(void) {
   return &v;
 }
 
-// The rest drawn is still the rest now: the same workout, number and kind. Else the press redraws.
-static bool rest_still(void) {
+// The rest drawn is still the rest at `now_ms`: the same workout, number and kind. Else the press
+// redraws. The press acts at that same time, so it cannot check before the end and act after it (R6).
+static bool rest_still(uint64_t now_ms) {
   App *a = app_get();
-  return s_rest_drawn.kind != REST_HIDE && s_rest_drawn.kind == rest_kind() &&
+  return s_rest_drawn.kind != REST_HIDE && s_rest_drawn.kind == rest_kind_at(now_ms) &&
          s_rest_drawn.wid == core_fnv(a->plan->workout.id) && s_rest_drawn.gen == a->ss.rest_gen;
 }
 
 int screen_rest_add(int delta_s) {
-  if (!rest_still()) return SCREEN_MOVED;
+  uint64_t now = app_now_ms();
+  if (!rest_still(now)) return SCREEN_MOVED;
   App *a = app_get();
   if (s_rest_drawn.kind != REST_RUN) return 0;  // paused on the phone: Up and Down do nothing
   CoreSession was = a->ss;
-  uint64_t now = app_now_ms();
   core_rest_add(&a->ss, delta_s, (uint32_t)(now / 1000), now);
   if (!app_rest_commit(&was, false)) return OB_FAIL;
   app_changed();
@@ -477,11 +479,19 @@ int screen_rest_add(int delta_s) {
 }
 
 int screen_rest_skip(void) {
-  if (!rest_still()) return SCREEN_MOVED;
+  uint64_t now = app_now_ms();
+  if (!rest_still(now)) return SCREEN_MOVED;
   App *a = app_get();
   CoreSession was = a->ss;
-  core_rest_clear(&a->ss, app_now_ms());  // the watch's own change: a skip of a paused one too
+  core_rest_clear(&a->ss, now);  // the watch's own change: a skip of a paused one too
   if (!app_rest_commit(&was, false)) return OB_FAIL;
   app_changed();
   return OB_OK;
+}
+
+bool screen_open_on_set(bool launch) {
+  App *a = app_get();
+  if (!a->plan || a->ss.prompt) return false;  // the question first; a wakeup's Set waits for it
+  bool woke = app_rest_take_woke();
+  return screen_start_kind() == START_CONTINUE && (woke || (launch && screen_rest_up()));
 }

@@ -2089,6 +2089,25 @@ TEST(own_change_after_a_phone_stamp_ahead_stays_newer) {
   CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 7000) == FOLLOW_PAUSE);
 }
 
+// A restAt more than 5 minutes past the watch's clock: the two clocks disagree, so its order cannot be
+// trusted; it counts as no restAt (the older phone's rule) and its stamp is never taken (review T9 N1).
+TEST(phone_stamp_far_ahead_counts_as_none) {
+  rest_setup();
+  uint64_t far = NOW_MS + 30ull * 86400000;
+  core_rest_set(&S, NOW_MS + 90000, 90, NOW_MS);  // the watch's own
+  phone_rest(REST_PAUSED, 0, 30, far);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 1000) == FOLLOW_NONE);
+  CHECK(core_rest_running(&S) && S.rest_changed_ms == NOW_MS);
+  core_rest_clear(&S, NOW_MS + 2000);  // none on the watch: a running phone rest is taken, not its stamp
+  phone_rest(REST_RUNNING, NOW_MS + 60000, 0, far);
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 3000) == FOLLOW_RUN);
+  CHECK(S.rest_end == NOW + 60 && S.rest_changed_ms == NOW_MS + 2000);
+  phone_rest(REST_PAUSED, 0, 30, NOW_MS + 4000);  // the phone's clock put right: its next change counts
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 5000) == FOLLOW_PAUSE);
+  phone_rest(REST_PAUSED, 0, 20, NOW_MS + 5000 + CORE_REST_AHEAD_MS);  // exactly at the bound: trusted
+  CHECK(core_rest_follow(&W, LIVE_OWN, &S, NOW_MS + 5000) == FOLLOW_PAUSE && S.rest_left == 20);
+}
+
 TEST(rest_after_rules) {
   make(3, 2);
   W.rest_s = 90;
@@ -2123,6 +2142,7 @@ int main(void) {
   RUN(follow_needs_its_workout_running);
   RUN(rest_after_rules);
   RUN(own_change_after_a_phone_stamp_ahead_stays_newer);
+  RUN(phone_stamp_far_ahead_counts_as_none);
   RUN(set_index_skips_skipped);
   RUN(skip_follows_sid_after_reorder);
   RUN(next_same_exercise_then_rest);

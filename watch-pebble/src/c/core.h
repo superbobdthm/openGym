@@ -408,6 +408,8 @@ bool core_pick_take(const CorePersist *p, const CoreOutboxHeader *h, const CoreS
 // the alarm armed for it (-1 none). A rest is the session's workout's: `live` must be running and be
 // that workout (core_rest_owned), or nothing here acts on it.
 enum { FOLLOW_NONE = 0, FOLLOW_RUN, FOLLOW_PAUSE, FOLLOW_END };
+// A phone restAt further than this past the watch's clock is not trusted for order: as if it had none.
+#define CORE_REST_AHEAD_MS 300000ull
 bool core_rest_running(const CoreSession *ss);
 bool core_rest_paused(const CoreSession *ss);
 bool core_rest_owned(const CoreSession *ss, const CoreWorkout *live, int live_state);

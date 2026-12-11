@@ -183,15 +183,32 @@ static bool rest_owned(void) { return core_rest_owned(&s_app.ss, &s_app.plan->wo
 static bool session_save(void);
 
 static void rest_tick(void *data);
-// The app's timer for the running rest: the 10 s pulse (once per rest number), then its end.
+// The warning set for a rest (its number), so a refresh inside the last 10 s still gives it (review T9 R1).
+static bool s_warn_set;
+static uint32_t s_warn_set_gen;
+#define REST_TIMER_MAX_MS 3600000u  // PEBBLE: an AppTimer's delay is 32-bit ms (49 days): look again hourly
+// The app's timer for the running rest: the 10 s pulse (once per rest number), then its end. While
+// whose workout is live is not known (the replay put off), its tick does nothing (rest_tick).
 static void rest_timer_arm(void) {
   if (s_rest_timer) app_timer_cancel(s_rest_timer);
   s_rest_timer = NULL;
   if (!core_rest_running(&s_app.ss) || !rest_owned()) return;
   uint64_t now = now_ms(), end = (uint64_t)s_app.ss.rest_end * 1000;
-  bool warn = !(s_warned && s_warned_gen == s_app.ss.rest_gen) && end > now + 10000;
-  uint64_t at = warn ? end - 10000 : end;
-  s_rest_timer = app_timer_register(at > now ? (uint32_t)(at - now) : 0, rest_tick, warn ? (void *)1 : NULL);
+  uint32_t gen = s_app.ss.rest_gen;
+  bool warned = s_warned && s_warned_gen == gen;
+  bool owed = !warned && s_warn_set && s_warn_set_gen == gen && now < end;  // its time came meanwhile
+  bool warn = !warned && (end > now + 10000 || owed);
+  uint64_t at = !warn ? end : owed && end <= now + 10000 ? now : end - 10000;
+  uint64_t delay = at > now ? at - now : 0;
+  if (delay > REST_TIMER_MAX_MS) {
+    delay = REST_TIMER_MAX_MS;
+    warn = false;
+  }
+  if (warn) {
+    s_warn_set = true;
+    s_warn_set_gen = gen;
+  }
+  s_rest_timer = app_timer_register((uint32_t)delay, rest_tick, warn ? (void *)1 : NULL);
 }
 
 // PEBBLE: a wakeup starts the app at a time, even when it is closed. An app may not have two within
@@ -244,6 +261,7 @@ bool app_rest_expired(int32_t cookie, bool buzz) {
 
 static void rest_tick(void *data) {
   s_rest_timer = NULL;
+  if (s_app.unconfirmed) return;  // put right when the replay is done (rest_settle)
   if (data) {  // 10 s left
     s_warned = true;
     s_warned_gen = s_app.ss.rest_gen;
@@ -254,8 +272,17 @@ static void rest_tick(void *data) {
   if (!app_rest_expired((int32_t)s_app.ss.rest_gen, true)) rest_timer_arm();  // the clock is behind: soon
 }
 
+// A wakeup that came while whose workout is live was not known: acted on once it is (review T9 R3).
+static bool s_wake_held, s_woke, s_launch_due;
+static int32_t s_wake_cookie;
+
 static void on_wakeup(WakeupId id, int32_t cookie) {
   APP_LOG(APP_LOG_LEVEL_INFO, "wakeup %d cookie %d", (int)id, (int)cookie);
+  if (s_app.unconfirmed) {
+    s_wake_held = true;
+    s_wake_cookie = cookie;
+    return;
+  }
   app_rest_expired(cookie, true);
 }
 
@@ -264,15 +291,24 @@ static void on_wakeup(WakeupId id, int32_t cookie) {
 // running one keeps its own alarm when that is still there at its end, else gets one; no rest, no
 // alarm. While the replay is put off (short of memory), whose workout is live is not known: nothing
 // is touched until it is done (brief 24).
-static void rest_settle(void) {
+// `closing`: at exit. The first settle after a launch (put off with the replay) counts as the launch's:
+// an overdue rest then ends silently, unless the launch (or a wakeup since) was its own alarm; with
+// the app open it buzzes, as its timer would have (review T9 R1, R3).
+static void rest_settle_at(bool closing) {
   if (s_app.unconfirmed || !s_app.plan) return;
+  bool launch = s_launch_due;
+  s_launch_due = false;
   CoreSession *ss = &s_app.ss;
   if ((core_rest_running(ss) || core_rest_paused(ss)) && !rest_owned()) {
     core_rest_clear(ss, 0);
     if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "rest clear not saved");
   }
+  if (s_wake_held) {
+    s_wake_held = false;
+    if (app_rest_expired(s_wake_cookie, true)) s_woke = true;
+  }
   if (core_rest_running(ss) && now_s(NULL) >= ss->rest_end) {
-    app_rest_expired((int32_t)ss->rest_gen, false);
+    app_rest_expired((int32_t)ss->rest_gen, !(launch || closing));
     return;
   }
   if (core_rest_running(ss)) {
@@ -293,6 +329,7 @@ static void rest_settle(void) {
   }
   rest_timer_arm();
 }
+static void rest_settle(void) { rest_settle_at(false); }
 
 // The phone's rest in the plan now, followed by its stamp (core_rest_follow); then rest_settle.
 // Not saved: not followed (the next plan says it again).
@@ -302,7 +339,8 @@ void app_rest_follow(void) {
   int f = core_rest_follow(&s_app.plan->workout, s_app.live, &s_app.ss, now_ms());
   if (f != FOLLOW_NONE || was.rest_changed_ms != s_app.ss.rest_changed_ms) {
     if (!session_save()) {
-      s_app.ss = was;
+      s_app.ss = was;  // not followed; what was there is still put right (an old workout's alarm: R2)
+      rest_settle();
       return;
     }
     APP_LOG(APP_LOG_LEVEL_INFO, "rest follows the phone: %d", f);
@@ -315,8 +353,9 @@ void app_rest_follow(void) {
 // then armed. Not saved: put back as it was, its alarm untouched (false); or, for the rest of a set
 // just logged (`keep`), kept in memory, with the app open only (brief 10).
 bool app_rest_commit(const CoreSession *was, bool keep) {
+  bool unsaved = s_rest_unsaved;
   if (session_save()) {
-    rest_arm();
+    if (!unsaved) rest_arm();  // else session_save armed it, as it is now (review T9 R4)
     return true;
   }
   if (!keep) {
@@ -330,8 +369,11 @@ bool app_rest_commit(const CoreSession *was, bool keep) {
 
 bool app_rest_no_alarm(void) { return s_no_alarm || s_rest_unsaved; }
 
-static bool s_woke;
-bool app_rest_woke(void) { return s_woke; }
+bool app_rest_take_woke(void) {
+  bool w = s_woke;
+  s_woke = false;
+  return w;
+}
 
 static void every(void *data) {
   s_every = app_timer_register(SYNC_EVERY_MS, every, NULL);
@@ -361,9 +403,11 @@ int app_init(void) {
   // PEBBLE: launch_reason says a wakeup started the app; its cookie names the rest it was for.
   WakeupId wid;
   int32_t cookie;
-  if (launch_reason() == APP_LAUNCH_WAKEUP && wakeup_get_launch_event(&wid, &cookie) && !s_app.unconfirmed) {
+  s_launch_due = true;
+  if (launch_reason() == APP_LAUNCH_WAKEUP && wakeup_get_launch_event(&wid, &cookie)) {
     APP_LOG(APP_LOG_LEVEL_INFO, "launched by wakeup %d cookie %d", (int)wid, (int)cookie);
-    s_woke = app_rest_expired(cookie, true);
+    s_wake_held = true;  // acted on in the launch's settle, once the replay is done
+    s_wake_cookie = cookie;
   }
   app_rest_follow();
   wakeup_service_subscribe(on_wakeup);
@@ -374,7 +418,7 @@ int app_init(void) {
 }
 
 void app_deinit(void) {
-  rest_settle();  // the alarm for a rest still to come, before the app closes (brief 24, 25)
+  rest_settle_at(true);  // the alarm for a rest still to come, before the app closes (brief 24, 25)
   if (s_rest_timer) app_timer_cancel(s_rest_timer);
   s_rest_timer = NULL;
   if (s_every) app_timer_cancel(s_every);

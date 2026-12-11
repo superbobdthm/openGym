@@ -267,6 +267,8 @@ it is paired with, so the two agree to about a second; changes closer together t
 ordered wrongly (Claude's call to accept). A phone whose clock runs ahead stamps its rests ahead, so
 the watch stamps its own change at its time or just past the last stamp it has, whichever is later:
 after following such a rest, the watch's own changes still count as newer (emulator run, Task 9).
+A `restAt` more than 5 minutes past the watch's clock is not ordered by at all: it counts as no
+`restAt` (the older phone's rule) and its stamp is never taken (Task 9 review N1).
 
 With the app closed: one wakeup at the rest's end. An app may not schedule two wakeups within a
 minute of each other, so a change cancels the old one before scheduling the new one; its cookie is
@@ -276,8 +278,13 @@ wakeup while open, or a cold launch by the wakeup (`APP_LAUNCH_WAKEUP`): it canc
 saves, buzzes once and opens the next set (Set, from a wakeup launch). At every launch and exit the
 watch checks that a running rest it owns has its wakeup (`wakeup_query`, at the rest's end) and
 schedules it if not; a rest whose end has passed at a launch that is not its wakeup, or at exit,
-ends without a buzz (owner's ruling). A rest not yet saved gets no alarm until it is. While the
-pairing question defers the replay, no alarm is touched.
+ends without a buzz (owner's ruling); found past its end with the app open (a plan handled before its
+timer ran), it ends with the buzz, as the timer would have. A rest not yet saved gets no alarm until
+it is. While the replay is put off (short of memory), no alarm is touched, the rest's timer does
+nothing, and a wakeup (at launch or while open) is held until the replay is done; the launch's
+check waits with it. The app opens on Set after a wakeup only with no pairing question open. The
+app timer looks again at most hourly (its delay is 32-bit ms). A press on Rest reads the clock once,
+for its check and its change.
 If scheduling fails, the rest still runs with the app open, and the rest screen says "No alarm
 outside the app". The 10 s warning only happens with the app open.
 

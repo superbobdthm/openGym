@@ -68,10 +68,15 @@ static inline status_t persist_delete(const uint32_t key) {
 
 // --- Time: the test's clock.
 extern uint64_t fake_now_ms;  // since the epoch
+extern uint64_t fake_now_step_ms;  // the clock moves on by this after each read (0: it stands)
+extern int fake_now_reads;
 static inline uint16_t time_ms(time_t *t, uint16_t *ms) {
-  if (t) *t = (time_t)(fake_now_ms / 1000);
-  if (ms) *ms = (uint16_t)(fake_now_ms % 1000);
-  return (uint16_t)(fake_now_ms % 1000);
+  uint64_t n = fake_now_ms;
+  fake_now_ms += fake_now_step_ms;
+  fake_now_reads++;
+  if (t) *t = (time_t)(n / 1000);
+  if (ms) *ms = (uint16_t)(n % 1000);
+  return (uint16_t)(n % 1000);
 }
 #define time(t) ((time_t)(fake_now_ms / 1000))
 
