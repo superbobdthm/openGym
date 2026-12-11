@@ -12,8 +12,10 @@ int screen_start_kind(void) {
     return (p->workout.flags & WK_PHONE_ONLY) ? START_USE_PHONE : START_CONTINUE;
   // A new pairing whose plan has not come, or a plan stored but not shown yet (Task 7 fixes R5).
   if (p->pair != a->h.pair || (a->unconfirmed && !(p->flags & PLAN_HAS_TEMPLATE))) return START_SYNCING;
-  if (!(p->flags & PLAN_HAS_TEMPLATE) || !p->template_.rids[0]) return START_NONE;
-  return (p->template_.flags & WK_PHONE_ONLY) ? START_ON_PHONE : START_ROUTINE;
+  if (!(p->flags & PLAN_HAS_TEMPLATE)) return START_NONE;
+  // phone-only first: JS sends such a template with no ids (review T8 R9)
+  if (p->template_.flags & WK_PHONE_ONLY) return START_ON_PHONE;
+  return p->template_.rids[0] ? START_ROUTINE : START_NONE;
 }
 
 bool screen_start_select(void) {
@@ -54,7 +56,28 @@ void screen_pick(int i) {
   app_pick(r->rids);
 }
 
+static uint32_t mix(uint32_t h, const char *s) { return h * 31u ^ core_fnv(s); }
+
+uint32_t screen_start_sig(void) {
+  App *a = app_get();
+  const CorePlan *p = a->plan;
+  int kind = screen_start_kind();
+  uint32_t h = (uint32_t)kind + 1;
+  if (kind == START_CONTINUE || kind == START_USE_PHONE) h = mix(h, p->workout.id);
+  else if (kind == START_ROUTINE || kind == START_ON_PHONE) h = mix(mix(h, p->template_.rids), p->template_.name);
+  for (int i = 0; i < screen_others_count(); i++) {
+    const CoreRoutine *r = &p->others[screen_other_at(i)];
+    h = mix(mix(h, r->rids), r->name);
+    h = h * 31u + r->flags;
+  }
+  return h * 31u + (uint32_t)p->more_others;
+}
+
 // --- Set
+//
+// The rule (review T8 R1-R4): what the user acts on is the frame last drawn, its set found again by
+// identity (workout, row key, side) and checked to be the same kind of set (boxes, unit). Checking
+// changes nothing; only draw (screen_set) selects a row or resets the numbers being edited.
 
 // The numbers being edited, and what they belong to: kept while the workout, row and side are the same.
 static struct {
@@ -63,12 +86,16 @@ static struct {
   int32_t w;
   int r, sec, focus;
 } s_draft;
-static SetView s_view;
-// What the last view showed, taken when it was made: the user acts on that.
-static struct {
+
+// A set as the screen showed it: who it is, and what kind of set it was.
+typedef struct {
   uint32_t wid, key;
-  int side;
-} s_drawn;
+  int side, kind, has, unit;
+} Frame;
+
+static SetView s_view;     // the view last drawn, values as shown
+static Frame s_drawn;      // its frame
+static uint32_t s_open;    // the workout Set was opened for (0: whatever runs)
 
 static bool row_open(const CoreWorkout *w, const CoreSession *ss, int ei, int si) {
   if (ei < 0 || ei >= w->n_entries || si < 0 || si >= w->entries[ei].n_sets) return false;
@@ -76,12 +103,12 @@ static bool row_open(const CoreWorkout *w, const CoreSession *ss, int ei, int si
   return !(s->flags & SET_DONE) && !core_is_skipped(ss, core_row_key(w, ei, si)) && !core_is_passed(ss, w, ei);
 }
 
-// Where the selected row is now: by its key; false when it is not open any more (or none is selected).
-static bool find_selected(const CoreWorkout *w, const CoreSession *ss, int *ei, int *si) {
-  if (!ss->sel_row) return false;
+// Where row key `key` is now, if it is still open.
+static bool find_row(const CoreWorkout *w, const CoreSession *ss, uint32_t key, int *ei, int *si) {
+  if (!key) return false;
   for (int e = 0; e < w->n_entries; e++)
     for (int s = 0; s < w->entries[e].n_sets; s++)
-      if (core_row_key(w, e, s) == ss->sel_row) {
+      if (core_row_key(w, e, s) == key) {
         if (!row_open(w, ss, e, s)) return false;
         *ei = e;
         *si = s;
@@ -104,42 +131,41 @@ static int open_from(const CoreWorkout *w, const CoreSession *ss, int from) {
   return -1;
 }
 
-static void select_row(CoreSession *ss, const CoreWorkout *w, int ei, int si) {
-  uint32_t key = ei >= 0 && si >= 0 ? core_row_key(w, ei, si) : 0;
-  if (ss->sel_row == key) return;
-  ss->sel_row = key;
-  app_save_session();  // a selection lost to a close is found again from the plan: no error to show
-}
-
+// A side's numbers as JS sent them (it already put the row's in for a side without its own): a
+// zero is a zero (review T8 R10).
 static void set_values(const CoreSet *s, int side, int32_t *wt, int *r, int *sec) {
-  *wt = side == SIDE_L && s->wl ? s->wl : side == SIDE_R && s->wr ? s->wr : s->w;
-  *r = side == SIDE_L && s->rl ? s->rl : side == SIDE_R && s->rr ? s->rr : (int)s->r;
+  bool sides = (s->flags & SET_SIDES) && side != SIDE_NONE;
+  *wt = !sides ? s->w : side == SIDE_L ? s->wl : s->wr;
+  *r = !sides ? (int)s->r : side == SIDE_L ? s->rl : s->rr;
   *sec = s->sec;
 }
 
-const SetView *screen_set(void) {
+// The view of the workout now, and its frame. Changes nothing: the row it would select is in *sel.
+static void make(SetView *v, Frame *f, uint32_t *sel) {
   App *a = app_get();
   const CoreWorkout *w = &a->plan->workout;
-  CoreSession *ss = &a->ss;
-  SetView *v = &s_view;
+  const CoreSession *ss = &a->ss;
   memset(v, 0, sizeof *v);
+  memset(f, 0, sizeof *f);
   v->partner = -1;
-  memset(&s_drawn, 0, sizeof s_drawn);
-  if (!core_live_running(a->live)) return v;  // SET_NONE
-  s_drawn.wid = core_fnv(w->id);
+  *sel = ss->sel_row;
+  if (!core_live_running(a->live)) return;  // SET_NONE
+  uint32_t wid = core_fnv(w->id);
+  if (s_open && wid != s_open) return;  // another workout than the one opened: Start again (R2)
+  f->wid = wid;
   if (w->flags & WK_PHONE_ONLY) {
-    v->kind = SET_PHONE_WK;
-    return v;
+    v->kind = f->kind = SET_PHONE_WK;
+    return;
   }
   int ei, si;
-  if (!find_selected(w, ss, &ei, &si)) {
+  if (!find_row(w, ss, ss->sel_row, &ei, &si)) {
     ei = open_from(w, ss, w->cur);
     si = ei >= 0 ? core_set_index(w, ss, ei, -1) : -1;
-    select_row(ss, w, ei, si);
+    *sel = ei >= 0 && si >= 0 ? core_row_key(w, ei, si) : 0;
   }
   if (ei < 0 || si < 0) {
-    v->kind = SET_ALL_DONE;
-    return v;
+    v->kind = f->kind = SET_ALL_DONE;
+    return;
   }
   const CoreEntry *e = &w->entries[ei];
   const CoreSet *row = &e->sets[si];
@@ -154,47 +180,97 @@ const SetView *screen_set(void) {
         if (k <= si) v->set_no++;
       }
   }
-  s_drawn.key = core_row_key(w, ei, si);
-  s_drawn.side = v->side;
   v->has = core_set_boxes(e, row) & (BOX_W | BOX_R | BOX_S);
-  if (phone_entry(e) || !v->has) {
-    v->kind = SET_PHONE;
-    return v;
-  }
-  v->kind = SET_ROW;
-  uint32_t wid = core_fnv(w->id), key = core_row_key(w, ei, si);
-  if (s_draft.wid_hash != wid || s_draft.key != key || s_draft.side != v->side) {
-    s_draft.wid_hash = wid;
-    s_draft.key = key;
-    s_draft.side = v->side;
-    set_values(row, v->side, &s_draft.w, &s_draft.r, &s_draft.sec);
+  v->kind = phone_entry(e) || !v->has ? SET_PHONE : SET_ROW;
+  f->key = core_row_key(w, ei, si);
+  f->side = v->side;
+  f->kind = v->kind;
+  f->has = v->has;
+  f->unit = e->unit;
+  if (v->kind != SET_ROW) return;
+  if (s_draft.wid_hash == wid && s_draft.key == f->key && s_draft.side == v->side) {
+    v->w = s_draft.w;
+    v->r = s_draft.r;
+    v->sec = s_draft.sec;
+    v->focus = s_draft.focus;
+  } else {
+    set_values(row, v->side, &v->w, &v->r, &v->sec);
     // the outlined box starts on weight (the spec; Zepp starts on reps)
-    s_draft.focus = (v->has & BOX_W) ? BOX_W : (v->has & BOX_R) ? BOX_R : BOX_S;
+    v->focus = (v->has & BOX_W) ? BOX_W : (v->has & BOX_R) ? BOX_R : BOX_S;
   }
-  v->w = s_draft.w;
-  v->r = s_draft.r;
-  v->sec = s_draft.sec;
-  v->focus = s_draft.focus;
-  return v;
 }
 
-// The set shown (wid, key, side as drawn) is still the one to do now; the view is made again.
-static int still_shown(uint32_t wid, uint32_t key, int side);
+// A selection is saved, or not made: memory never says what storage does not (Global Constraints).
+static bool select_key(uint32_t key) {
+  CoreSession *ss = &app_get()->ss;
+  if (ss->sel_row == key) return true;
+  uint32_t was = ss->sel_row;
+  ss->sel_row = key;
+  if (app_save_session()) return true;
+  ss->sel_row = was;
+  return false;
+}
+
+void screen_set_open(void) {
+  App *a = app_get();
+  s_open = core_live_running(a->live) ? core_fnv(a->plan->workout.id) : 0;
+}
+
+bool screen_set_bound(void) {
+  App *a = app_get();
+  return core_live_running(a->live) && (!s_open || core_fnv(a->plan->workout.id) == s_open);
+}
+
+void screen_reset(void) {
+  memset(&s_draft, 0, sizeof s_draft);
+  memset(&s_view, 0, sizeof s_view);
+  memset(&s_drawn, 0, sizeof s_drawn);
+  s_open = 0;
+}
+
+const SetView *screen_set(void) {
+  uint32_t sel;
+  make(&s_view, &s_drawn, &sel);
+  select_key(sel);  // not saved: found again the same way next time
+  if (s_view.kind == SET_ROW) {
+    s_draft.wid_hash = s_drawn.wid;
+    s_draft.key = s_drawn.key;
+    s_draft.side = s_drawn.side;
+    s_draft.w = s_view.w;
+    s_draft.r = s_view.r;
+    s_draft.sec = s_view.sec;
+    s_draft.focus = s_view.focus;
+  }
+  return &s_view;
+}
 
 const SetView *screen_set_last(void) { return &s_view; }
 
+// The set of frame `want` is still the one to do: its place now in *ei/*si. Changes nothing.
+static int target(const Frame *want, int *ei, int *si) {
+  App *a = app_get();
+  if (!want->wid || !core_live_running(a->live) || core_fnv(a->plan->workout.id) != want->wid) return SCREEN_GONE;
+  SetView v;
+  Frame f;
+  uint32_t sel;
+  make(&v, &f, &sel);
+  if (!f.wid) return SCREEN_GONE;
+  if (f.key != want->key || f.side != want->side || f.kind != want->kind || f.has != want->has ||
+      f.unit != want->unit)
+    return SCREEN_MOVED;
+  *ei = v.ei;
+  *si = v.si;
+  return 0;
+}
+
 int screen_set_turn(int steps) {
-  int moved = still_shown(s_drawn.wid, s_drawn.key, s_drawn.side);
+  int ei, si, moved = target(&s_drawn, &ei, &si);
   if (moved) return moved;
-  const SetView *v = &s_view;
-  if (v->kind != SET_ROW) return 0;
-  const CoreEntry *e = &app_get()->plan->workout.entries[v->ei];
-  if (s_draft.focus == BOX_W) {
-    int unit = e->unit;
-    s_draft.w = core_step_weight(s_draft.w, e->step, unit, steps);
-  } else if (s_draft.focus == BOX_R) {
-    s_draft.r = core_step_reps(s_draft.r, steps);
-  } else {
+  if (s_drawn.kind != SET_ROW) return 0;
+  const CoreEntry *e = &app_get()->plan->workout.entries[ei];
+  if (s_draft.focus == BOX_W) s_draft.w = core_step_weight(s_draft.w, e->step, e->unit, steps);
+  else if (s_draft.focus == BOX_R) s_draft.r = core_step_reps(s_draft.r, steps);
+  else {
     int sec = s_draft.sec + steps * 5;
     s_draft.sec = sec < 0 ? 0 : sec > 3600 ? 3600 : sec;
   }
@@ -202,113 +278,101 @@ int screen_set_turn(int steps) {
 }
 
 int screen_set_switch(void) {
-  int moved = still_shown(s_drawn.wid, s_drawn.key, s_drawn.side);
+  int ei, si, moved = target(&s_drawn, &ei, &si);
   if (moved) return moved;
-  const SetView *v = &s_view;
-  if (v->kind != SET_ROW) return 0;
-  if (s_draft.focus == BOX_W && (v->has & BOX_R)) s_draft.focus = BOX_R;
-  else if (s_draft.focus == BOX_R && (v->has & BOX_W)) s_draft.focus = BOX_W;
+  if (s_drawn.kind != SET_ROW) return 0;
+  if (s_draft.focus == BOX_W && (s_drawn.has & BOX_R)) s_draft.focus = BOX_R;
+  else if (s_draft.focus == BOX_R && (s_drawn.has & BOX_W)) s_draft.focus = BOX_W;
   return 0;
 }
 
-static int still_shown(uint32_t wid, uint32_t key, int side) {
-  App *a = app_get();
-  if (!wid || !core_live_running(a->live) || core_fnv(a->plan->workout.id) != wid) return SCREEN_GONE;
-  // Made again only to compare: what counts as drawn stays what was drawn until draw() runs, so a
-  // second press before the redraw is refused too.
-  SetView was_view = s_view;
-  uint32_t was_wid = s_drawn.wid;
-  const SetView *v = screen_set();
-  bool same = (v->kind == SET_ROW || v->kind == SET_PHONE) && s_drawn.key == key && s_drawn.side == side;
-  s_view = was_view;
-  s_drawn.wid = was_wid;
-  s_drawn.key = key;
-  s_drawn.side = side;
-  return same ? 0 : SCREEN_MOVED;
-}
-
-// After a set (or a pass, or a skip) at (ei, si): the next one selected.
-static void move_on(int ei, int si) {
+// The row to select after (ei, si) is done, skipped or passed (si -1: the whole entry), as a key.
+static uint32_t next_key(int ei, int si) {
   App *a = app_get();
   const CoreWorkout *w = &a->plan->workout;
   bool rest;  // Task 9: a rest comes here when it says so; until then, straight to the next set
   int ni = core_next(w, &a->ss, ei, si, &rest);
   int nsi = ni >= 0 && ni < w->n_entries ? core_set_index(w, &a->ss, ni, -1) : -1;
-  select_row(&a->ss, w, nsi >= 0 ? ni : -1, nsi);
+  return nsi >= 0 ? core_row_key(w, ni, nsi) : 0;
 }
 
-static int log_set(int sec_held) {
+// A set logged with the values shown: the event first (what counts), then the next row selected,
+// and only then the sync and the screens (they may replace the workout: review T8 R4).
+static int log_set(int ei, int si, int side, int32_t wt, int r, int sec) {
   App *a = app_get();
-  const SetView *v = &s_view;
   const CoreWorkout *w = &a->plan->workout;
-  const CoreEntry *e = &w->entries[v->ei];
-  int ei = v->ei, si = v->si;
+  const CoreEntry *e = &w->entries[ei];
   uint16_t ms;
   uint32_t at = app_now(&ms);
   CoreEvent ev;
-  core_make_set_event(&ev, w, ei, si, v->side, s_draft.w, s_draft.r, sec_held >= 0 ? sec_held : s_draft.sec,
-                      core_set_boxes(e, &e->sets[si]), at, ms, 0, 0);  // heart rate: Task 11
-  int r = app_record(&ev);
-  if (r != OB_OK) return r;  // nothing changed: the same set stays up with its numbers
-  s_draft.key = 0;           // the next set starts from its own numbers, weight outlined
-  move_on(ei, si);
+  core_make_set_event(&ev, w, ei, si, side, wt, r, sec, core_set_boxes(e, &e->sets[si]), at, ms, 0, 0);  // HR: Task 11
+  int res = app_record_quiet(&ev);
+  if (res != OB_OK) return res;  // nothing changed: the same set stays up with its numbers
+  s_draft.key = 0;               // the next set starts from its own numbers, weight outlined
+  select_key(next_key(ei, si));
+  app_sync();
+  app_changed();
+  return OB_OK;
+}
+
+// Skip or pass: the session's change and the next selection saved together, or neither (R3).
+static int session_step(bool skip, int ei, int si) {
+  App *a = app_get();
+  const CoreWorkout *w = &a->plan->workout;
+  CoreSession was = a->ss;
+  bool room = skip ? core_skip(&a->ss, core_row_key(w, ei, si)) : core_pass_entry(&a->ss, w, ei);
+  if (!room) {
+    a->ss = was;
+    return OB_FULL;
+  }
+  a->ss.sel_row = next_key(ei, -1);  // after a skip or a pass, si = -1 (Task 1 note)
+  if (!app_save_session()) {
+    a->ss = was;
+    return OB_FAIL;
+  }
   app_changed();
   return OB_OK;
 }
 
 int screen_set_select(void) {
-  // what the user saw: the view as it was last drawn, checked against the workout now
-  int moved = still_shown(s_drawn.wid, s_drawn.key, s_drawn.side);
+  int ei, si, moved = target(&s_drawn, &ei, &si);
   if (moved) return moved;
-  const SetView *v = &s_view;
-  if (v->kind == SET_PHONE) {
-    App *a = app_get();
-    if (!core_pass_entry(&a->ss, &a->plan->workout, v->ei)) return OB_FULL;
-    move_on(v->ei, -1);
-    app_save_session();
-    app_changed();
-    return OB_OK;
-  }
-  if (v->has == BOX_S) return SCREEN_MOVED;  // a hold is logged by its Stop
-  return log_set(-1);
+  if (s_drawn.kind == SET_PHONE) return session_step(false, ei, si);
+  if (s_drawn.kind != SET_ROW || s_drawn.has == BOX_S) return SCREEN_MOVED;  // a hold is logged by its Stop
+  return log_set(ei, si, s_drawn.side, s_view.w, s_view.r, s_view.sec);
 }
 
 int screen_set_skip(void) {
-  int moved = still_shown(s_drawn.wid, s_drawn.key, s_drawn.side);
+  int ei, si, moved = target(&s_drawn, &ei, &si);
   if (moved) return moved;
-  App *a = app_get();
-  const CoreWorkout *w = &a->plan->workout;
-  if (!core_skip(&a->ss, core_row_key(w, s_view.ei, s_view.si))) return OB_FULL;
-  move_on(s_view.ei, -1);  // after Skip set, si = -1 (Task 1 note)
-  app_save_session();
-  app_changed();
-  return OB_OK;
+  if (s_drawn.kind != SET_ROW && s_drawn.kind != SET_PHONE) return SCREEN_MOVED;
+  return session_step(true, ei, si);
 }
 
-// A hold: what it is for is fixed when it starts; the Stop checks it still is.
+// A hold: what it is for is fixed when it starts (its own frame, apart from the Set screen's);
+// the Stop finds that set again.
 static struct {
   bool on;
-  uint32_t wid, key;
-  int side;
+  Frame f;
+  int32_t w;
+  int r;
 } s_hold;
 
 bool screen_hold_begin(void) {
-  uint32_t wid = s_drawn.wid, key = s_drawn.key;
-  int side = s_drawn.side;
-  if (still_shown(wid, key, side)) return false;  // the plank drawn is not the one to do now
-  const SetView *v = &s_view;
-  if (v->kind != SET_ROW || v->has != BOX_S) return false;
+  int ei, si;
+  if (target(&s_drawn, &ei, &si)) return false;  // the plank drawn is not the one to do now
+  if (s_drawn.kind != SET_ROW || s_drawn.has != BOX_S) return false;
   s_hold.on = true;
-  s_hold.wid = wid;
-  s_hold.key = key;
-  s_hold.side = side;
+  s_hold.f = s_drawn;
+  s_hold.w = s_view.w;
+  s_hold.r = s_view.r;
   return true;
 }
 
 int screen_hold_stop(uint32_t sec) {
   if (!s_hold.on) return SCREEN_MOVED;
   s_hold.on = false;
-  int moved = still_shown(s_hold.wid, s_hold.key, s_hold.side);
+  int ei, si, moved = target(&s_hold.f, &ei, &si);
   if (moved) return moved;
-  return log_set(sec > 3600 ? 3600 : (int)sec);
+  return log_set(ei, si, s_hold.f.side, s_hold.w, s_hold.r, sec > 3600 ? 3600 : (int)sec);
 }

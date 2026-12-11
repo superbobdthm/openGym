@@ -34,7 +34,7 @@ void ui_refresh(void) {
   ui_pair_remove();
   // Set stays only while a workout runs (else Start shows why). Not screen_set() here: that marks a
   // view as drawn, and Select acts on what was drawn.
-  if (ui_set_shown() && !core_live_running(a->live)) ui_set_remove();
+  if (ui_set_shown() && !screen_set_bound()) ui_set_remove();  // or another workout runs now (R2)
   if (a->ss.prompt) {
     if (!ui_prompt_shown()) ui_prompt_push();
     else ui_prompt_reload();

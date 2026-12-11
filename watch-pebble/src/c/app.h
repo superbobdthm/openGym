@@ -41,13 +41,20 @@ bool app_needs_pairing(void);  // "Pair me": not paired, and nothing from a phon
 // A new event: appended (OB_OK, OB_FULL, OB_FAIL), then applied to the live workout and the session
 // saved, then a sync. Nothing changes unless it returns OB_OK.
 int app_record(CoreEvent *ev);
+int app_record_quiet(CoreEvent *ev);  // app_record without the sync and screen change after
 bool app_start(void);              // the plan's template as a new workout started on the watch
 void app_sync(void);               // an exchange now, or right after the one under way
 void app_pick(const char *rids);   // ask the phone for that routine as the template (PICK_*)
 void app_pick_cancel(void);        // Back on "Asking your phone...": a late answer changes nothing
+void app_pick_seen(void);  // its outcome was shown: back to none, nothing redrawn
 bool app_save_session(void);       // the session as it is now (selection, skips, passes)
 uint32_t app_now(uint16_t *ms);    // the watch's clock: seconds, and the milliseconds
-void app_resolve_prompt(bool send);
+void app_resolve_prompt(bool send);  // for the pairing the phone has now
+// The pairing question's destination: the pairing the phone has now (0: none, or no question).
+uint32_t app_prompt_dest(void);
+// The answer, given for destination `dest` (as shown): false and nothing done when that is not the
+// destination now, or the save failed (review T8 R8).
+bool app_resolve_prompt_for(uint32_t dest, bool send);
 
 // From link.c: a message of JS's (BATCH 0 with LINK is a status nobody asked for); the exchange's
 // own messages could not be sent.

@@ -25,7 +25,10 @@ bool screen_start_select(void);
 // an index into plan->others. "+N more on your phone" is plan->more_others.
 int screen_others_count(void);
 int screen_other_at(int i);
-void screen_pick(int i);  // ask the phone for the i-th (as screen_other_at counts)
+void screen_pick(int i);
+// What Start shows, as one number: kind, the main row's workout or routine, the others in order.
+// A press counts only when it matches the one drawn (review T8 R2).
+uint32_t screen_start_sig(void);  // ask the phone for the i-th (as screen_other_at counts)
 
 // --- Set
 
@@ -54,6 +57,9 @@ typedef struct {
 const SetView *screen_set(void);
 // The view as last drawn, not made again: what a button handler reads (kind, has, focus).
 const SetView *screen_set_last(void);
+void screen_set_open(void);   // Set opened: bound to the workout running now (review T8 R2)
+bool screen_set_bound(void);  // that workout still runs: else Set closes
+void screen_reset(void);      // forgets the drawn view, draft and binding (tests)
 int screen_set_turn(int steps);  // Up (+1) / Down (-1) on the outlined box; 0, or SCREEN_MOVED/GONE
 int screen_set_switch(void);      // long Select: the other box; 0, or SCREEN_MOVED/GONE
 // Select: logs the set as shown (OB_OK, OB_FULL, OB_FAIL), or passes a phone-only exercise (OB_OK).

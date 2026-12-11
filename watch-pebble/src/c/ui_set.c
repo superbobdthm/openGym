@@ -27,6 +27,7 @@ static void msg_clear(void *data) {
   if (s_canvas) layer_mark_dirty(s_canvas);
 }
 static void msg_show(const char *text) {
+  if (!s_win) return;  // the Set screen went while the press was handled
   snprintf(s_msg, sizeof s_msg, "%s", text);
   if (s_msg_timer) app_timer_cancel(s_msg_timer);
   s_msg_timer = app_timer_register(4000, msg_clear, NULL);
@@ -171,7 +172,8 @@ static void hold_tick(struct tm *t, TimeUnits u) {
 static void hold_stop(void) {
   if (!s_hold) return;
   int r = screen_hold_stop((uint32_t)(time(NULL) - s_hold_from));
-  window_stack_remove(s_hold, true);
+  // logging may have synced and closed the screens: each is checked before it is touched (R4)
+  if (s_hold) window_stack_remove(s_hold, true);
   if (!show_result(r)) gone();
   else if (s_canvas) layer_mark_dirty(s_canvas);
 }
@@ -218,7 +220,7 @@ static void menu_draw(GContext *ctx, const Layer *cell, MenuIndex *idx, void *da
 }
 static void menu_select(MenuLayer *m, MenuIndex *idx, void *ctx) {
   int r = screen_set_skip();
-  window_stack_remove(s_menu_win, true);
+  if (s_menu_win) window_stack_remove(s_menu_win, true);
   if (r == OB_FULL) msg_show(fmt_str(S_SKIPS_FULL));
   else if (r != OB_OK && !show_result(r)) gone();
   if (s_canvas) layer_mark_dirty(s_canvas);
@@ -268,7 +270,7 @@ static void on_select(ClickRecognizerRef r, void *ctx) {
     gone();
     return;
   }
-  layer_mark_dirty(s_canvas);
+  if (s_canvas) layer_mark_dirty(s_canvas);  // logging may have synced and closed Set (R4)
 }
 static void on_long_select(ClickRecognizerRef r, void *ctx) { after_press(screen_set_switch()); }
 static void on_long_up(ClickRecognizerRef r, void *ctx) { menu_push(); }
@@ -315,6 +317,7 @@ static void unload(Window *w) {
 
 void ui_set_push(void) {
   if (s_win) return;
+  screen_set_open();  // Set belongs to the workout running now
   s_win = window_create();
   window_set_window_handlers(s_win, (WindowHandlers){
     .load = load, .appear = appear, .disappear = disappear, .unload = unload });

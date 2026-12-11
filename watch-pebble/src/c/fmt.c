@@ -48,7 +48,7 @@ static const char *const STR[S_COUNT] = {
   [S_PROMPT_ONE] = "1 set was logged under an earlier pairing. Send it to this account?",
   [S_PROMPT_OTHER] = "A workout was logged under an earlier pairing. Send it to this account?",
   [S_PROMPT_KEYS] = "Select: send\nHold Down: delete",
-  [S_PROMPT_SURE] = "Delete them for good? Hold Down again.",
+  [S_PROMPT_SURE] = "Delete them for good? Hold Down again. Select keeps them.",
 };
 
 const char *fmt_str(StrId id) { return id < S_COUNT && STR[id] ? STR[id] : ""; }

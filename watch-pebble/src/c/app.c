@@ -15,6 +15,7 @@
 static App s_app;
 static uint8_t *s_buf;            // where the plan's parts are put together, while an exchange needs it
 static AppTimer *s_every, *s_expiry, *s_next;
+static AppTimer *s_pick_timer;  // a pick gives up 30 s after it was chosen (the plan, Task 8)
 static const CoreWorkout *s_start_tmpl;   // while a Start is recorded: its template, already in memory
 static const char *s_start_wid;
 // The own template's bytes read once, while a plan is shown or the stored plan reloaded: the replay
@@ -196,6 +197,7 @@ void app_deinit(void) {
   if (s_every) app_timer_cancel(s_every);
   if (s_expiry) app_timer_cancel(s_expiry);
   if (s_next) app_timer_cancel(s_next);
+  if (s_pick_timer) app_timer_cancel(s_pick_timer);
   free_buf();
   free(s_app.plan);
   s_app.plan = NULL;
@@ -204,6 +206,16 @@ void app_deinit(void) {
 // --- Logging
 
 int app_record(CoreEvent *ev) {
+  int r = app_record_quiet(ev);
+  if (r != OB_OK) return r;
+  app_sync();
+  app_changed();
+  return OB_OK;
+}
+
+// The event kept and applied, nothing else: no sync, no screen change, so the caller can finish
+// what follows from it on the workout it acted on (review T8 R4).
+int app_record_quiet(CoreEvent *ev) {
   // A pick read under a claim must be a pick again before another event moves the id the claim is
   // known by, whether or not the pick is shown now (a phone workout runs over it) (Task 7 fixes
   // review R3).
@@ -221,8 +233,6 @@ int app_record(CoreEvent *ev) {
   if (ev->type == EV_START) core_session_for(&s_app.ss, ev->wid);
   // The event is what counts; a session that could not be saved is put right at the next launch.
   if (!core_session_save(&STORE, &s_app.ss)) APP_LOG(APP_LOG_LEVEL_WARNING, "session not saved");
-  app_sync();
-  app_changed();
   return OB_OK;
 }
 
@@ -276,8 +286,12 @@ static void on_expiry(void *data) {
 static void start_pick(void);
 static void next_sync(void *data) {
   s_next = NULL;
-  if (s_app.pick == PICK_WAITING) start_pick();  // a pick asked during the sync goes first
-  else app_sync();
+  if (s_app.pick == PICK_WAITING) {  // a pick asked during the sync goes first
+    start_pick();
+    app_changed();  // asking, or failed: the screen says which (review T8 R7)
+  } else {
+    app_sync();
+  }
 }
 
 // The exchange has ended, one way or another.
@@ -324,6 +338,12 @@ static bool begin(bool pick) {
 
 void app_sync(void) {
   if (s_app.ss.prompt) return;  // the pairing question comes first
+  // a pick waiting for the link goes before any sync, the 15 s one too; the sync comes after it
+  if (s_app.pick == PICK_WAITING && !s_app.link.active) {
+    s_app.again = true;
+    next_sync(NULL);
+    return;
+  }
   if (!begin(false)) return;
   s_app.again = false;
   link_send_sync();
@@ -339,8 +359,29 @@ static void start_pick(void) {
   link_send_pick(s_app.pick_rids);
 }
 
+// 30 s after a pick was chosen it is over, waiting or asking: "Needs your phone".
+static void pick_deadline(void *data) {
+  s_pick_timer = NULL;
+  if (s_app.pick != PICK_WAITING && s_app.pick != PICK_ASKING) return;
+  if (s_app.pick == PICK_ASKING && s_app.link.active && s_app.link.kind == XCH_PICK) {
+    core_link_cancel(&s_app.link);
+    link_over();
+  }
+  s_app.pick = PICK_FAILED;
+  s_app.pick_rids[0] = 0;
+  app_changed();
+}
+
+// A pick belongs to the pairing it was chosen under: another one ends it (review T8 R6).
+static void pick_drop(void) {
+  if (s_app.pick == PICK_WAITING || s_app.pick == PICK_ASKING) s_app.pick = PICK_FAILED;
+  s_app.pick_rids[0] = 0;
+}
+
 void app_pick(const char *rids) {
   snprintf(s_app.pick_rids, sizeof s_app.pick_rids, "%s", rids);
+  if (s_pick_timer) app_timer_cancel(s_pick_timer);
+  s_pick_timer = app_timer_register(30000, pick_deadline, NULL);
   if (s_app.link.active) s_app.pick = PICK_WAITING;  // after the exchange under way
   else start_pick();
   app_changed();
@@ -354,6 +395,10 @@ void app_pick_cancel(void) {
   }
   s_app.pick = PICK_IDLE;
   app_changed();
+}
+
+void app_pick_seen(void) {
+  if (s_app.pick != PICK_WAITING && s_app.pick != PICK_ASKING) s_app.pick = PICK_IDLE;
 }
 
 bool app_save_session(void) { return core_session_save(&STORE, &s_app.ss); }
@@ -378,6 +423,7 @@ static void on_status(int link, uint32_t pair) {
 void app_on_pair(uint32_t pair) {
   int r = core_pair_heard(&STORE, &s_app.h, &s_app.ss, pair);
   if (r == PAIR_SAME || r == PAIR_FAIL) return;
+  pick_drop();
   // Another pairing: nothing under way may be used for it (Task 6 review R5).
   if (s_app.link.active) {
     core_link_cancel(&s_app.link);
@@ -397,18 +443,25 @@ void app_on_pair(uint32_t pair) {
   }
 }
 
-void app_resolve_prompt(bool send) {
-  if (!s_app.ss.prompt || !s_app.js_pair) return;
-  if (!core_pair_resolve(&STORE, &s_app.h, &s_app.ss, s_app.js_pair, send)) {
+uint32_t app_prompt_dest(void) { return s_app.ss.prompt ? s_app.js_pair : 0; }
+
+void app_resolve_prompt(bool send) { app_resolve_prompt_for(app_prompt_dest(), send); }
+
+bool app_resolve_prompt_for(uint32_t dest, bool send) {
+  // the answer was given for `dest`: another pairing since, or none, and it counts for nothing
+  if (!s_app.ss.prompt || !dest || dest != s_app.js_pair) return false;
+  if (!core_pair_resolve(&STORE, &s_app.h, &s_app.ss, dest, send)) {
     note("Couldn't save. Try again.");
-    return;
+    return false;
   }
   s_app.picked = false;  // the pick was the earlier pairing's (core_pair_resolve dropped it)
+  pick_drop();
   s_app.live = core_overlay(s_app.plan, &STORE, &s_app.h, &s_app.ss, own_tmpl, NULL);
   core_session_for(&s_app.ss, core_live_running(s_app.live) ? s_app.plan->workout.id : "");
   core_session_save(&STORE, &s_app.ss);
   app_sync();
   app_changed();
+  return true;
 }
 
 void app_on_plan(void) {
@@ -527,6 +580,13 @@ void app_on_message(const CoreMsg *m) {
     if (!s_buf) APP_LOG(APP_LOG_LEVEL_ERROR, "no memory for %d plan parts", (int)m->parts);
   }
   int r = core_link_on_message(l, m);
+  // A status that ended the exchange (another account, unpaired): it is over before the status is
+  // acted on, which may start the next one (review T8 R6). A status carries nothing else to use.
+  bool over = false;
+  if ((r & LK_STATUS) && !l->active) {
+    link_over();
+    over = true;
+  }
   if (r & LK_STATUS) {
     on_status(l->link, l->link_pair);
     if (l->link == LINK_UNPAIRED) note("Pair me first");
@@ -539,6 +599,6 @@ void app_on_message(const CoreMsg *m) {
     if (s_app.pick == PICK_ASKING) s_app.pick = PICK_CHANGED;
   }
   if ((r & LK_FAILED) && !(r & LK_STATUS)) note("Sync failed");
-  if (r && !l->active) link_over();
+  if (r && !l->active && !over) link_over();
   if (r) app_changed();
 }

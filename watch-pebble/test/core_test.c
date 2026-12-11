@@ -1853,6 +1853,20 @@ TEST(side_event_on_plain_row_is_no_evidence) {
   CHECK(ev_at(0)->confirmed == 0);
 }
 
+// review T8 R10 ruling: the phone keeps no seconds per side, so a timed per-side row keeps the
+// seconds held on the row itself, on the tick and on replay alike.
+TEST(side_tick_keeps_seconds) {
+  CoreWorkout W;
+  memset(&W, 0, sizeof W);
+  W.n_entries = 1;
+  W.entries[0].mode = MODE_TIME;
+  W.entries[0].n_sets = 1;
+  W.entries[0].sets[0].flags = SET_SIDES;
+  W.entries[0].sets[0].sec = 30;
+  core_tick(&W, 0, 0, SIDE_L, 0, 0, 42, HAS_SEC, 1000);
+  CHECK(W.entries[0].sets[0].sec == 42 && (W.entries[0].sets[0].flags & SET_L_DONE));
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);  // a crash still shows the results before it
   RUN(set_index_first_open);
@@ -1955,6 +1969,7 @@ int main(void) {
   RUN(discarded_start_goes_to_ring);
   RUN(replay_same_side_twice_follows_the_last);
   RUN(side_event_on_plain_row_is_no_evidence);
+  RUN(side_tick_keeps_seconds);
   printf("%d failed\n", failures);
   return failures;
 }

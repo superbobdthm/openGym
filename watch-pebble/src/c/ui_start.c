@@ -16,6 +16,8 @@ static char s_folder[CORE_NAME_LEN];
 // The asking window: over Start while a pick is under way, then its result until Back.
 static Window *s_ask;
 static TextLayer *s_ask_text;
+static bool s_ask_closing;  // removed, its unload still to come: nothing more drawn in it
+static uint32_t s_sig;      // what the rows showed when last drawn (screen_start_sig)
 
 // Sections: 0 the main line; 1..k a folder each; then "+N more" as a last section of its own.
 static int folder_count(void) {
@@ -122,6 +124,7 @@ static void main_line(const char **title, const char **sub) {
 
 static void draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void *data) {
   const char *title = "", *sub = NULL;
+  s_sig = screen_start_sig();
   if (idx->section == 0) {
     main_line(&title, &sub);
   } else if (idx->section - 1 < folder_count()) {
@@ -137,12 +140,15 @@ static void draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void *dat
 }
 
 static void ask_close(void) {
-  if (s_ask) window_stack_remove(s_ask, true);
+  if (!s_ask || s_ask_closing) return;
+  s_ask_closing = true;
+  window_stack_remove(s_ask, true);
 }
 
+// Back: the window goes first, then the pick is over (that redraws Start under it).
 static void ask_back(ClickRecognizerRef r, void *ctx) {
-  app_pick_cancel();
   ask_close();
+  app_pick_cancel();
 }
 static void ask_clicks(void *ctx) { window_single_click_subscribe(BUTTON_ID_BACK, ask_back); }
 
@@ -157,21 +163,26 @@ static void ask_load(Window *w) {
   text_layer_set_background_color(s_ask_text, GColorClear);
   layer_add_child(root, text_layer_get_layer(s_ask_text));
 }
+// Only what the window owns: no app calls here, the stack may be closing (review T8 R5).
 static void ask_unload(Window *w) {
   text_layer_destroy(s_ask_text);
+  s_ask_text = NULL;
   window_destroy(s_ask);
   s_ask = NULL;
-  if (app_get()->pick != PICK_WAITING && app_get()->pick != PICK_ASKING) app_pick_cancel();  // result seen
+  s_ask_closing = false;
 }
 
 // The asking window follows the pick: up while asking, its result once there, gone once ready.
 static void ask_refresh(void) {
   int st = app_get()->pick;
   if (st == PICK_READY) {
+    // ready: the picked routine is the main row now, and the highlight goes to it (review T8 R7)
+    if (s_ask && !s_ask_closing && s_menu) menu_layer_set_selected_index(s_menu, (MenuIndex){ 0, 0 }, MenuRowAlignTop, false);
     ask_close();
+    app_pick_seen();
     return;
   }
-  if (!s_ask) return;
+  if (!s_ask || s_ask_closing || !s_ask_text) return;
   const char *t = st == PICK_CHANGED ? fmt_str(S_PICK_CHANGED) : st == PICK_FAILED ? fmt_str(S_PICK_FAILED)
                                                                                     : fmt_str(S_ASKING);
   text_layer_set_text(s_ask_text, t);
@@ -187,6 +198,11 @@ static void ask_push(void) {
 }
 
 static void on_select(MenuLayer *m, MenuIndex *idx, void *ctx) {
+  // the rows changed since they were drawn: draw them again, the press counts for nothing (R2)
+  if (screen_start_sig() != s_sig) {
+    ui_start_reload();
+    return;
+  }
   if (idx->section == 0) {
     if (screen_start_select()) ui_set_push();
     else ui_start_reload();  // a note may say why not
@@ -223,6 +239,7 @@ static void load(Window *w) {
 
 static void unload(Window *w) {
   menu_layer_destroy(s_menu);
+  s_menu = NULL;
   window_destroy(s_win);
   s_win = NULL;
 }

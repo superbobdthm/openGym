@@ -170,6 +170,8 @@ void core_tick(CoreWorkout *w, int ei, int si, int side, int32_t wt, int r, int 
       if (has & HAS_W) s->wr = wt;
       if (has & HAS_R) s->rr = (int16_t)r;
     }
+    // the phone keeps no seconds per side: a timed side's hold stays on the row (review T8 R10)
+    if (has & HAS_SEC) s->sec = (int16_t)sec;
     // done only when both sides are: a phone row marked done with a side open is not
     if ((s->flags & SET_L_DONE) && (s->flags & SET_R_DONE)) s->flags |= SET_DONE;
     else s->flags &= (uint8_t)~SET_DONE;

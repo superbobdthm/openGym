@@ -7,20 +7,42 @@
 static Window *s_win;
 static TextLayer *s_text, *s_keys;
 static char s_q[120];
-static bool s_armed;  // the first long Down: "Delete them for good?"
+static bool s_armed;    // the first long Down: "Delete them for good?"
+static uint32_t s_dest; // the pairing the question was shown for: the answer goes there or nowhere
+static bool s_failed;   // the last answer did not save
 
 static void fill(void) {
   App *a = app_get();
+  // another destination since it was shown (or none): what was armed is not for this one (R8)
+  if (app_prompt_dest() != s_dest) {
+    s_dest = app_prompt_dest();
+    s_armed = false;
+    s_failed = false;
+  }
   if (a->unsent_sets == 1) snprintf(s_q, sizeof s_q, "%s", fmt_str(S_PROMPT_ONE));
   else if (a->unsent_sets > 1) snprintf(s_q, sizeof s_q, fmt_str(S_PROMPT_SETS), a->unsent_sets);
   else snprintf(s_q, sizeof s_q, "%s", fmt_str(S_PROMPT_OTHER));
   text_layer_set_text(s_text, s_q);
-  text_layer_set_text(s_keys, fmt_str(s_armed ? S_PROMPT_SURE : S_PROMPT_KEYS));
+  text_layer_set_text(s_keys, !s_dest ? fmt_str(S_PICK_FAILED)
+                              : s_failed ? fmt_str(S_COULDNT_SAVE)
+                              : fmt_str(s_armed ? S_PROMPT_SURE : S_PROMPT_KEYS));
 }
 
-static void on_select(ClickRecognizerRef r, void *ctx) {
+static void answer(bool send) {
   s_armed = false;
-  app_resolve_prompt(true);  // ui_refresh takes this window away once the question is gone
+  // ui_refresh takes this window away once the question is gone; if it stays, it says why
+  s_failed = !app_resolve_prompt_for(s_dest, send);
+  if (s_win && s_text) fill();
+}
+
+// Select sends; while a delete is armed it only takes the arming back (R8)
+static void on_select(ClickRecognizerRef r, void *ctx) {
+  if (s_armed) {
+    s_armed = false;
+    fill();
+    return;
+  }
+  answer(true);
 }
 static void on_long_down(ClickRecognizerRef r, void *ctx) {
   if (!s_armed) {
@@ -28,8 +50,7 @@ static void on_long_down(ClickRecognizerRef r, void *ctx) {
     fill();
     return;
   }
-  s_armed = false;
-  app_resolve_prompt(false);
+  answer(false);
 }
 static void on_other(ClickRecognizerRef r, void *ctx) {
   if (s_armed) {
@@ -64,9 +85,12 @@ static void load(Window *w) {
 static void unload(Window *w) {
   text_layer_destroy(s_text);
   text_layer_destroy(s_keys);
+  s_text = s_keys = NULL;
   window_destroy(s_win);
   s_win = NULL;
   s_armed = false;
+  s_failed = false;
+  s_dest = 0;
 }
 
 void ui_prompt_push(void) {

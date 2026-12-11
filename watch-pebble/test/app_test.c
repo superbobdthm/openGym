@@ -141,7 +141,8 @@ static void phone_takes_all(void) {
   }
 }
 
-void ui_refresh(void) {}
+static int REFRESHES;  // screens redrawn: each pick outcome must reach the screen
+void ui_refresh(void) { REFRESHES++; }
 
 // --- Reading what was sent
 
@@ -297,7 +298,7 @@ static void relaunch(void) {
   app_deinit();
   memset(&s_app, 0, sizeof s_app);
   s_buf = NULL;
-  s_every = s_expiry = s_next = NULL;
+  s_every = s_expiry = s_next = s_pick_timer = NULL;
   memset(&s_out, 0, sizeof s_out);
   s_retry = NULL;
   memset(TIMERS, 0, sizeof TIMERS);
@@ -316,11 +317,12 @@ static void fresh(void) {
   NSENT = 0;
   memset(&s_app, 0, sizeof s_app);
   s_buf = NULL;
-  s_every = s_expiry = s_next = NULL;
+  s_every = s_expiry = s_next = s_pick_timer = NULL;
   memset(&s_out, 0, sizeof s_out);
   s_retry = NULL;
   memset(TIMERS, 0, sizeof TIMERS);
   IN_FLIGHT = OUT_BEGUN = false;
+  screen_reset();
   boot();
 }
 // Paired with `pair` and synced once with `plan`.
@@ -399,6 +401,22 @@ TEST(pick_dropped_when_repaired) {
   relaunch();
   CHECK(!app_get()->picked);
   CHECK(strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+}
+
+// review T8 R8: the answer goes to the pairing the question was shown for, or nowhere
+TEST(prompt_answer_bound_to_its_pairing) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(app_start());
+  fake_connected = true;
+  js_status(0, LINK_OK, 9);
+  CHECK(app_get()->ss.prompt && app_prompt_dest() == 9);
+  uint32_t shown = app_prompt_dest();
+  js_status(0, LINK_OK, 10);  // the phone re-paired again before the owner answered
+  CHECK(app_prompt_dest() != shown);
+  CHECK(!app_resolve_prompt_for(shown, true));
+  CHECK(app_get()->ss.prompt && app_get()->h.pair != 9);
+  CHECK(app_resolve_prompt_for(app_prompt_dest(), true) && !app_get()->ss.prompt);
 }
 
 TEST(pick_dropped_when_repair_question_answered) {
@@ -930,7 +948,7 @@ static int reopen(void) {
   app_deinit();
   memset(&s_app, 0, sizeof s_app);
   s_buf = NULL;
-  s_every = s_expiry = s_next = NULL;
+  s_every = s_expiry = s_next = s_pick_timer = NULL;
   memset(&s_out, 0, sizeof s_out);
   s_retry = NULL;
   memset(TIMERS, 0, sizeof TIMERS);
@@ -985,6 +1003,24 @@ TEST(start_kinds) {
   paired(7, "plan-asleep");
   js_status(0, LINK_OK, 9);  // a new pairing, its plan not here yet
   CHECK(screen_start_kind() == START_SYNCING);
+  // review T8 R9: a template JS marks phone-only has no ids (one had a comma): "on your phone"
+  fresh();
+  paired(7, "plan-asleep");
+  app_get()->plan->template_.rids[0] = 0;
+  app_get()->plan->template_.flags |= WK_PHONE_ONLY;
+  CHECK(screen_start_kind() == START_ON_PHONE);
+  CHECK(!screen_start_select() && app_get()->live != LIVE_OWN);
+}
+
+// review T8 R10: a side's own numbers as JS resolved them, a zero kept (not the row's in its place)
+TEST(set_side_values_kept_as_sent) {
+  paired(7, "plan-active");
+  CoreSet *s = &app_get()->plan->workout.entries[1].sets[0];  // the lunge: L done, R up
+  s->wr = 0;
+  s->rr = 0;
+  sel_on(1);
+  const SetView *v = screen_set();
+  CHECK(v->side == SIDE_R && v->w == 0 && v->r == 0);
 }
 
 TEST(start_select_starts_today) {
@@ -995,6 +1031,20 @@ TEST(start_select_starts_today) {
   CHECK(screen_start_kind() == START_CONTINUE);
   CHECK(screen_start_select());  // Continue: to the set, nothing new started
   CHECK(app_get()->unsent_other == 1);
+}
+
+// review T8 R2: Start acts on the rows as drawn: a list changed since gives another signature
+TEST(start_signature_follows_the_list) {
+  paired(7, "plan-asleep");
+  uint32_t drawn = screen_start_sig();
+  CHECK(drawn == screen_start_sig());
+  CoreRoutine t = app_get()->plan->others[0];  // the phone reorders two routines
+  app_get()->plan->others[0] = app_get()->plan->others[1];
+  app_get()->plan->others[1] = t;
+  CHECK(screen_start_sig() != drawn);
+  drawn = screen_start_sig();
+  snprintf(app_get()->plan->template_.rids, sizeof app_get()->plan->template_.rids, "r-other");
+  CHECK(screen_start_sig() != drawn);  // today's routine changed
 }
 
 TEST(others_grouped_by_folder) {
@@ -1019,6 +1069,60 @@ TEST(pick_waits_for_running_sync) {
   js_pick("plan-asleep", 7);
   CHECK(app_get()->pick == PICK_READY && app_get()->picked);
   CHECK(strcmp(app_get()->plan->template_.name, PICK_NAME) == 0);
+}
+
+// review T8 R6: a pairing change ends a pick, asked or waiting: its ids are not sent under the new one
+TEST(pick_dropped_on_pairing_change) {
+  paired(7, "plan-asleep");
+  app_pick(PICK_RIDS);
+  CHECK(app_get()->pick == PICK_ASKING);
+  js_status(app_get()->link.batch, LINK_OK, 9);  // the phone answers for another account
+  CHECK(app_get()->pick == PICK_FAILED && !app_get()->pick_rids[0]);
+  fake_advance(500);
+  CHECK(!app_get()->link.active || app_get()->link.kind == XCH_SYNC);
+  fresh();
+  paired(7, "plan-asleep");
+  app_sync();
+  app_pick(PICK_RIDS);
+  CHECK(app_get()->pick == PICK_WAITING);
+  js_status(0, LINK_OK, 9);  // re-paired on the phone meanwhile
+  CHECK(app_get()->pick == PICK_FAILED && !app_get()->pick_rids[0]);
+  fake_advance(500);
+  CHECK(!app_get()->link.active || app_get()->link.kind == XCH_SYNC);
+}
+
+// review T8 R7: a queued pick goes before the periodic sync; its failure reaches the screen; it gives
+// up 30 s after it was chosen (the plan: "Asking your phone..." for up to 30 s)
+TEST(queued_pick_goes_first_and_ends) {
+  paired(7, "plan-asleep");
+  app_sync();
+  app_pick(PICK_RIDS);
+  js_sync("plan-asleep", 7, -1);  // the sync ends: the pick is due in 200 ms
+  app_sync();                     // the 15 s tick comes first
+  CHECK(app_get()->pick == PICK_ASKING && app_get()->link.kind == XCH_PICK);
+  fresh();
+  paired(7, "plan-asleep");
+  app_sync();
+  app_pick(PICK_RIDS);
+  js_sync("plan-asleep", 7, -1);
+  fake_connected = false;  // gone in the handoff
+  int seen = REFRESHES;
+  fake_advance(500);
+  CHECK(app_get()->pick == PICK_FAILED && REFRESHES > seen);
+  fresh();
+  paired(7, "plan-asleep");
+  app_pick(PICK_RIDS);
+  CHECK(app_get()->pick == PICK_ASKING);
+  fake_advance(29000);
+  CHECK(app_get()->pick == PICK_ASKING);
+  fake_advance(1500);
+  CHECK(app_get()->pick == PICK_FAILED);
+  fresh();
+  paired(7, "plan-asleep");
+  app_sync();  // a sync the phone never answers
+  app_pick(PICK_RIDS);
+  fake_advance(30100);  // the pick's 30 s are up while it still waits
+  CHECK(app_get()->pick == PICK_FAILED);
 }
 
 TEST(pick_cancelled_answer_changes_nothing) {
@@ -1199,6 +1303,69 @@ TEST(buttons_act_on_the_drawn_view) {
   CHECK(!screen_hold_begin());  // no hold for a set the phone logged
 }
 
+// review T8 R1: a sync puts the drawn set at another index and another set where it was: Select
+// logs the set drawn, at its place now, with the numbers drawn.
+TEST(set_reordered_logs_the_drawn_set) {
+  paired(7, "plan-active");
+  CoreEntry *e = &app_get()->plan->workout.entries[0];
+  e->sets[0].flags &= (uint8_t)~SET_DONE;  // both bench rows open
+  sel_on(0);
+  app_get()->ss.sel_row = core_row_key(&app_get()->plan->workout, 0, 1);
+  const SetView *v = screen_set();
+  CHECK(v->si == 1);
+  char drawn[CORE_SID_LEN];
+  snprintf(drawn, sizeof drawn, "%s", e->sets[1].sid);
+  int32_t w = v->w;
+  CoreSet t = e->sets[0];  // the phone reorders the two
+  e->sets[0] = e->sets[1];
+  e->sets[1] = t;
+  fake_connected = false;
+  CHECK(screen_set_select() == OB_OK);
+  CoreEvent ev = last_event();
+  CHECK(strcmp(ev.sid, drawn) == 0 && ev.si == 0 && ev.w == w);
+}
+
+// review T8 R1: the same row now wants other boxes or another unit: not what was drawn
+TEST(set_unit_changed_refused) {
+  paired(7, "plan-active");
+  sel_on(2);  // Cable Row, lb
+  screen_set();
+  app_get()->plan->workout.entries[2].unit = UNIT_KG;
+  int before = app_get()->unsent_sets;
+  CHECK(screen_set_select() == SCREEN_MOVED && app_get()->unsent_sets == before);
+}
+
+// review T8 R2: Set belongs to the workout it was opened for; another one means Start again
+TEST(set_bound_to_its_workout) {
+  paired(7, "plan-active");
+  screen_set_open();
+  CHECK(screen_set_bound() && screen_set()->kind == SET_ROW);
+  app_sync();
+  js_sync("plan-other", 7, -1);  // "Other day" now runs
+  CHECK(!screen_set_bound());
+  CHECK(screen_set()->kind == SET_NONE);
+  CHECK(screen_set_select() == SCREEN_GONE);
+}
+
+// review T8 R3: a skip or a pass is kept only with its save; else nothing changed and it says so
+TEST(skip_and_pass_need_their_save) {
+  paired(7, "plan-active");
+  sel_on(0);
+  screen_set();
+  CoreSession was = app_get()->ss;
+  fake_fail_key = KEY_SESSION;
+  CHECK(screen_set_skip() == OB_FAIL);
+  CHECK(memcmp(&was, &app_get()->ss, sizeof was) == 0);
+  sel_on(6);  // the treadmill: Select passes it
+  CHECK(screen_set()->kind == SET_PHONE);
+  was = app_get()->ss;
+  fake_fail_key = KEY_SESSION;
+  CHECK(screen_set_select() == OB_FAIL);
+  CHECK(memcmp(&was, &app_get()->ss, sizeof was) == 0);
+  CHECK(screen_set_select() == OB_OK && !core_is_passed(&was, &app_get()->plan->workout, 6) &&
+        core_is_passed(&app_get()->ss, &app_get()->plan->workout, 6));
+}
+
 TEST(fmt_lines) {
   char b[64];
   SetView v;
@@ -1280,6 +1447,15 @@ int main(void) {
   RUN(hold_stop_after_workout_swapped);
   RUN(set_all_done);
   RUN(fmt_lines);
+  RUN(set_side_values_kept_as_sent);
+  RUN(start_signature_follows_the_list);
+  RUN(prompt_answer_bound_to_its_pairing);
+  RUN(pick_dropped_on_pairing_change);
+  RUN(queued_pick_goes_first_and_ends);
+  RUN(set_reordered_logs_the_drawn_set);
+  RUN(set_unit_changed_refused);
+  RUN(set_bound_to_its_workout);
+  RUN(skip_and_pass_need_their_save);
   RUN(buttons_act_on_the_drawn_view);
   RUN(failed_last_session_save_same_after_relaunch);
   RUN(launch_short_of_memory_reconciles_before_next_exchange);
