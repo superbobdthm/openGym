@@ -2513,6 +2513,41 @@ TEST(phone_end_shows_summary_once) {
   CHECK(screen_summary() == NULL);  // cleared, not hidden
 }
 
+// The phone re-pairs to another account, whose first plan has no workout: the old account's workout
+// is not shown as "Ended on your phone" under the new pairing.
+TEST(no_phone_end_summary_across_a_repair) {
+  paired(7, "plan-active");
+  CHECK(core_live_running(app_get()->live));
+  js_status(0, LINK_OK, 9);
+  js_sync("plan-asleep", 9, -1);
+  CHECK(app_get()->h.pair == 9);
+  CHECK(screen_summary() == NULL);
+  fresh();  // with a set waiting: the pairing question comes up first
+  paired(7, "plan-active");
+  fake_connected = false;
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  fake_connected = true;
+  js_status(0, LINK_OK, 9);
+  js_sync("plan-asleep", 9, -1);
+  CHECK(screen_summary() == NULL);
+  app_resolve_prompt(true);
+  CHECK(screen_summary() == NULL);
+  app_sync();
+  js_sync("plan-asleep", 9, -1);  // the new account's plan, now shown
+  CHECK(screen_summary() == NULL);
+}
+
+// A -> B: the phone runs another workout now; A's summary is shown.
+TEST(phone_switch_shows_old_summary) {
+  paired(7, "plan-active");
+  app_sync();
+  js_sync("plan-other", 7, -1);
+  const AppEnded *s = screen_summary();
+  CHECK(app_get()->transition == 1 && s && !s->here && s->wid == core_fnv("w1"));
+}
+
 // A workout the phone discarded shows no summary.
 TEST(phone_discard_shows_no_summary) {
   paired(7, "plan-active");
@@ -2573,6 +2608,33 @@ TEST(superset_next_after_failed_selection_saves) {
   fake_fail_key_left = 0;
   relaunch();
   v = screen_set();
+  CHECK(v->kind == SET_ROW && v->ei == 3 && v->si == 1);
+}
+
+// The same after the server took A1 and B1 and the phone's plan shows them done (the watch's events
+// confirmed, no longer what marks them): A2 still follows, from the header's anchor.
+TEST(superset_next_after_confirm) {
+  paired(7, "plan-superset");
+  sel_on(3);
+  CHECK(app_save_session());
+  fake_fail_key = KEY_SESSION;
+  fake_fail_key_left = 50;
+  fake_connected = false;
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);  // A1
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);  // B1
+  CHECK(app_get()->h.end - app_get()->h.first == 2 && app_get()->unsent_sets == 2);
+  fake_fail_key = -1;  // storage works again; the selection in memory is still A1's (not moved)
+  fake_fail_key_left = 0;
+  fake_connected = true;
+  app_sync();
+  CHECK(js_sync("plan-superset-ab", 7, -1) == 2);  // the server takes both; the phone shows them done
+  app_sync();
+  js_sync("plan-superset-ab", 7, -1);
+  CHECK(app_get()->h.first == app_get()->h.end && app_get()->unsent_sets == 0);  // the ring let both go
+  relaunch();
+  const SetView *v = screen_set();
   CHECK(v->kind == SET_ROW && v->ei == 3 && v->si == 1);
 }
 
@@ -2712,10 +2774,13 @@ int main(void) {
   RUN(discard_acts_on_the_drawn_workout);
   RUN(phone_end_shows_summary_once);
   RUN(phone_discard_shows_no_summary);
+  RUN(no_phone_end_summary_across_a_repair);
+  RUN(phone_switch_shows_old_summary);
   RUN(phone_end_retires_alarm_while_unconfirmed);
   RUN(reconcile_publishes_phone_end);
   RUN(superset_next_after_failed_selection_saves);
   RUN(superset_selection_newer_than_anchor);
+  RUN(superset_next_after_confirm);
   printf("%d failed\n", failures);
   return failures != 0;
 }
