@@ -2,13 +2,13 @@
 //
 // Set: what waits to sync, "Set 2 of 4" with Warm-up / Left / Right, the exercise, the superset
 // partner, the weight and reps boxes (seconds for a hold) with the one Up/Down changes outlined, and
-// last time. Select logs the set (a buzz), long Select switches the box, long Down opens the menu
+// last time. Select logs the set (a buzz), long Select switches the box, long Up opens the menu
 // (Skip set; Finish and Discard come with Task 10). Back leaves the app: everything is kept.
 //
 // PEBBLE: a Layer with an update_proc draws itself with graphics_* calls each time it is marked
 // dirty (layer_mark_dirty); that is cheaper than a TextLayer per number. A button can repeat while
-// held or have a long press, not both (pebble.h, window_single_repeating_click_subscribe): Up
-// repeats, so the menu is on long Down (Task 8 ruling).
+// held or have a long press, not both (pebble.h, window_single_repeating_click_subscribe): the menu
+// is on long Up as the design says, so Down repeats and Up does not (owner's decision, 2026-12-11).
 #include "ui.h"
 #include "fmt.h"
 
@@ -271,16 +271,16 @@ static void on_select(ClickRecognizerRef r, void *ctx) {
   layer_mark_dirty(s_canvas);
 }
 static void on_long_select(ClickRecognizerRef r, void *ctx) { after_press(screen_set_switch()); }
-static void on_long_down(ClickRecognizerRef r, void *ctx) { menu_push(); }
+static void on_long_up(ClickRecognizerRef r, void *ctx) { menu_push(); }
 static void on_back(ClickRecognizerRef r, void *ctx) {
   // All done: back to Start. Otherwise Back leaves the app (the spec): every set is already kept.
   if (screen_set_last()->kind == SET_ALL_DONE) gone();
   else window_stack_pop_all(true);
 }
 static void clicks(void *ctx) {
-  window_single_repeating_click_subscribe(BUTTON_ID_UP, 120, on_up);
-  window_single_click_subscribe(BUTTON_ID_DOWN, on_down);
-  window_long_click_subscribe(BUTTON_ID_DOWN, 600, on_long_down, NULL);
+  window_single_click_subscribe(BUTTON_ID_UP, on_up);
+  window_long_click_subscribe(BUTTON_ID_UP, 600, on_long_up, NULL);
+  window_single_repeating_click_subscribe(BUTTON_ID_DOWN, 120, on_down);
   window_single_click_subscribe(BUTTON_ID_SELECT, on_select);
   window_long_click_subscribe(BUTTON_ID_SELECT, 500, on_long_select, NULL);
   window_single_click_subscribe(BUTTON_ID_BACK, on_back);

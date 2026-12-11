@@ -234,7 +234,7 @@ Black background, one accent (the openGym lime), large numbers. Layout from the 
 | --- | --- | --- | --- |
 | Pair me | how to pair (openGym Settings → Watches → Zepp OS watch, then the openGym settings page in the Pebble app) | Back leaves | none |
 | Start | week streak, today's routine and its size, Start; "Continue workout" when one runs on the phone; other routines | Select starts today's, Up/Down move through routines, Back leaves | tap a row |
-| Set | exercise, "Set 2 of 4" with warm-up / L / R / superset partner, weight and reps boxes (or seconds for a hold), last time | Up/Down change the outlined box (repeat on hold), Select logs the set, long Select switches the box, long Up opens the menu (skip set, finish, discard), Back leaves the app (state is kept) | tap a box to outline it |
+| Set | exercise, "Set 2 of 4" with warm-up / L / R / superset partner, weight and reps boxes (or seconds for a hold), last time | Up/Down change the outlined box (Down repeats on hold; a Pebble button cannot both repeat and take a long press, so Up does not), Select logs the set, long Select switches the box, long Up opens the menu (skip set, finish, discard), Back leaves the app (state is kept) | tap a box to outline it |
 | Hold | seconds counting up, Stop | Select stops and logs the seconds | tap stops |
 | Rest | countdown, draining bar, up next with its numbers | Up +15 s, Down −15 s (a skip at 15 s or less), Select skips | none |
 | Finish | "Finish and save?", sets done | Select finishes, Down continues, long Down discards (asks again) | none |
