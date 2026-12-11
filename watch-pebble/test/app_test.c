@@ -612,6 +612,8 @@ TEST(pick_survives_failed_unclaim) {
 // again can't be written; then a set is logged on the phone's workout. The pick is still there for
 // when that workout is over (Task 7 fixes review, third round).
 TEST(pick_claim_survives_a_phone_workout) {
+  for (int fail_read = 0; fail_read < 2; fail_read++) {
+  fresh();
   picked_on_7();
   fake_connected = false;
   fake_fail_key = KEY_OUTBOX;  // the Start's header: the claim is written, the Start never gets in
@@ -626,9 +628,14 @@ TEST(pick_claim_survives_a_phone_workout) {
   CoreWorkout *w = &app_get()->plan->workout;
   CoreEvent ev;
   core_make_set_event(&ev, w, 0, 0, SIDE_NONE, 1000, 5, 0, 3, 1800000050, 0, 0, 0);
-  CHECK(app_record(&ev) == OB_OK);
+  if (fail_read) fake_read_fail_key = KEY_OWN_PTR;  // the pointer can't be read as the set is logged
+  bool logged = app_record(&ev) == OB_OK;
+  fake_read_fail_key = -1;
+  if (!fail_read) CHECK(logged);
+  if (!logged) CHECK(app_record(&ev) == OB_OK);  // refused once, then logged
   char wid[CORE_WID_LEN];
   CHECK(core_own_pick(&STORE, &app_get()->h, wid));
+  }
 }
 
 // The same cut during a Start from today's routine (not a pick): it never comes back as a pick, or a
@@ -750,6 +757,7 @@ TEST(answered_pairing_question_not_asked_again) {
     fake_connected = false;
     relaunch();
     CHECK(!(app_get()->ss.prompt && app_get()->h.pair == 9));
+    CHECK(app_get()->h.pair == (k <= 2 ? 7u : 9u));  // the answer, then the header: writes 1 and 2
     if (app_get()->h.pair == 9) CHECK(app_get()->unsent_other == (send ? 2 : 0));  // as answered
     else CHECK(app_get()->unsent_other == 2);  // nothing of the answer taken
     if (app_get()->h.pair == 7) {  // the answer didn't stick: the question comes again

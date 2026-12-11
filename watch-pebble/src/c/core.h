@@ -298,7 +298,8 @@ bool core_own_store(const CorePersist *p, const uint8_t *bytes, size_t len, cons
 bool core_own_copy_active(const CorePersist *p, const char *wid);  // the plan in use, as Start's template
 bool core_own_claim(const CorePersist *p, const char *wid);
 // A pick claimed by a Start that never got into the outbox is a pick again (wid ""). True when there
-// was nothing to do or it was done.
+// was nothing to do or it was done; false when the write failed or the pointer read failed (absent
+// reads the same way: the caller asks whether the key exists).
 bool core_own_unclaim_unstarted(const CorePersist *p, const CoreOutboxHeader *h);
 // The pick waiting for Start under this pairing: true with its wid ("", or a claim whose Start never
 // got in), false when there is none or it was made for another pairing.

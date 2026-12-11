@@ -207,7 +207,9 @@ int app_record(CoreEvent *ev) {
   // A pick read under a claim must be a pick again before another event moves the id the claim is
   // known by, whether or not the pick is shown now (a phone workout runs over it) (Task 7 fixes
   // review R3).
-  if (ev->type != EV_START && !core_own_unclaim_unstarted(&STORE, &s_app.h)) return OB_FAIL;
+  // PEBBLE: a pointer that exists but did not read could be such a claim: the event waits.
+  if (ev->type != EV_START && !core_own_unclaim_unstarted(&STORE, &s_app.h) && persist_exists(KEY_OWN_PTR))
+    return OB_FAIL;
   int r = core_outbox_append(&STORE, &s_app.h, ev);
   if (r != OB_OK) return r;
   if (ev->type == EV_FINISH || ev->type == EV_DISCARD) core_mark_finished(&s_app.ss, ev->wid);

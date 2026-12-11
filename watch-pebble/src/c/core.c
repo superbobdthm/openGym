@@ -952,8 +952,13 @@ int core_own_info(const CorePersist *p, char *wid, uint32_t *len) {
 
 bool core_own_unclaim_unstarted(const CorePersist *p, const CoreOutboxHeader *h) {
   OwnPtr op;
-  bool from_pick;
-  if (!read_own_ptr_from(p, &op, &from_pick) || !claim_unstarted(h, &op, from_pick)) return true;
+  int r = p->read(KEY_OWN_PTR, &op, sizeof op);  // once; a failed read is not "nothing to do"
+  if (r < 0) return false;                       // (the caller tells absent from unreadable)
+  if (r != (int)sizeof op) return true;
+  op.wid[sizeof op.wid - 1] = 0;
+  bool from_pick = (op.len & OWN_FROM_PICK) != 0;
+  op.len &= ~OWN_FROM_PICK;
+  if (!fits_slot(op.len) || !claim_unstarted(h, &op, from_pick)) return true;
   return write_own_ptr(p, op.len, "");
 }
 
