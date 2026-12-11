@@ -5,18 +5,37 @@
 #include "fmt.h"
 
 static Window *s_win;
-static TextLayer *s_text, *s_keys;
+static TextLayer *s_text;
+static Layer *s_keys;   // the keys line, drawn here: what it last showed is what a press answers
 static char s_q[120];
 static bool s_armed;    // the first long Down: "Delete them for good?"
-static uint32_t s_dest; // the pairing the question was shown for: the answer goes there or nowhere
+static uint32_t s_dest; // the pairing the question is for now
 static bool s_failed;   // the last answer did not save
-static bool s_changed;  // the destination changed since a press last counted: the next one only redraws
+// What the keys line last showed. A press acts on that and only while it is still so: another
+// destination, an arming or a disarming not yet drawn, and the press only redraws (review T8 r3
+// R13; the press counting of r2 left gaps on first load and between two presses).
+static uint32_t s_drawn_dest;
+static bool s_drawn_armed;
+
+static const char *keys_text(void) {
+  // an armed delete always says so: a failed save before does not hide it (review T8 r2)
+  return !s_dest ? fmt_str(S_PICK_FAILED)
+         : s_armed ? fmt_str(S_PROMPT_SURE)
+         : s_failed ? fmt_str(S_COULDNT_SAVE) : fmt_str(S_PROMPT_KEYS);
+}
+static void keys_draw(Layer *layer, GContext *ctx) {
+  GRect b = layer_get_bounds(layer);
+  graphics_context_set_text_color(ctx, UI_ACCENT);
+  graphics_draw_text(ctx, keys_text(), fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD), b,
+                     GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
+  s_drawn_dest = s_dest;
+  s_drawn_armed = s_armed;
+}
 
 static void fill(void) {
   App *a = app_get();
-  // another destination since it was shown (or none): what was armed is not for this one (R8)
+  // another destination since (or none): what was armed is not for this one (R8)
   if (app_prompt_dest() != s_dest) {
-    if (s_dest) s_changed = true;  // shown for another one: a press now may not have seen this
     s_dest = app_prompt_dest();
     s_armed = false;
     s_failed = false;
@@ -25,26 +44,21 @@ static void fill(void) {
   else if (a->unsent_sets > 1) snprintf(s_q, sizeof s_q, fmt_str(S_PROMPT_SETS), a->unsent_sets);
   else snprintf(s_q, sizeof s_q, "%s", fmt_str(S_PROMPT_OTHER));
   text_layer_set_text(s_text, s_q);
-  // an armed delete always says so: a failed save before does not hide it (review T8 r2)
-  text_layer_set_text(s_keys, !s_dest ? fmt_str(S_PICK_FAILED)
-                              : s_armed ? fmt_str(S_PROMPT_SURE)
-                              : s_failed ? fmt_str(S_COULDNT_SAVE) : fmt_str(S_PROMPT_KEYS));
+  layer_mark_dirty(s_keys);
 }
 
 static void answer(bool send) {
   s_armed = false;
   // ui_refresh takes this window away once the question is gone; if it stays, it says why
-  s_failed = !app_resolve_prompt_for(s_dest, send);
+  s_failed = !app_resolve_prompt_for(s_drawn_dest, send);
   if (s_win && s_text) fill();
 }
 
-// A press counts for the question as last drawn: another destination since, and it only redraws
-// (review T8 r2 R8).
+// A press counts only for the question as last drawn, still so now.
 static bool stale(void) {
-  if (app_prompt_dest() == s_dest && !s_changed) return false;
-  s_changed = false;
-  fill();
-  return true;
+  fill();  // the destination now
+  if (s_drawn_dest && s_drawn_dest == s_dest && s_drawn_armed == s_armed) return false;
+  return true;  // fill() has asked for the redraw
 }
 
 // Select sends; while a delete is armed it only takes the arming back (R8)
@@ -89,23 +103,23 @@ static void load(Window *w) {
   text_layer_set_text_color(s_text, GColorWhite);
   text_layer_set_background_color(s_text, GColorClear);
   layer_add_child(root, text_layer_get_layer(s_text));
-  s_keys = text_layer_create(GRect(8, 150, b.size.w - 16, b.size.h - 158));
-  text_layer_set_font(s_keys, fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
-  text_layer_set_text_color(s_keys, UI_ACCENT);
-  text_layer_set_background_color(s_keys, GColorClear);
-  layer_add_child(root, text_layer_get_layer(s_keys));
+  s_keys = layer_create(GRect(8, 150, b.size.w - 16, b.size.h - 158));
+  layer_set_update_proc(s_keys, keys_draw);
+  layer_add_child(root, s_keys);
   fill();
 }
 static void unload(Window *w) {
   text_layer_destroy(s_text);
-  text_layer_destroy(s_keys);
-  s_text = s_keys = NULL;
+  layer_destroy(s_keys);
+  s_text = NULL;
+  s_keys = NULL;
   window_destroy(s_win);
   s_win = NULL;
   s_armed = false;
   s_failed = false;
-  s_changed = false;
   s_dest = 0;
+  s_drawn_dest = 0;
+  s_drawn_armed = false;
 }
 
 void ui_prompt_push(void) {

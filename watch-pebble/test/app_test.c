@@ -1462,6 +1462,41 @@ TEST(pick_waits_through_a_stale_handoff) {
   CHECK(app_get()->pick == PICK_ASKING && app_get()->link.kind == XCH_PICK);
 }
 
+// review T8 r3 R12: a pick ended by an unpair heard on its own: its answer, come late, is not installed,
+// and Back ends its exchange
+TEST(dropped_pick_answer_not_installed) {
+  paired(7, "plan-asleep");
+  app_pick(PICK_RIDS);
+  CHECK(app_get()->pick == PICK_ASKING);
+  phone_takes_all();
+  uint32_t b = last_exchange();
+  js_status(b, LINK_OK, 7);  // the phone took the pick
+  js_status(0, LINK_UNPAIRED, 0);  // then unpaired, on its own
+  CHECK(app_get()->pick == PICK_FAILED);
+  app_pick_cancel();  // Back on Asking
+  CHECK(!(app_get()->link.active && app_get()->link.kind == XCH_PICK));
+  size_t len = fixture("plan-asleep", BYTES);
+  rename_routine(BYTES, len);
+  rekey(BYTES, len, 7);
+  js_plan(b, BYTES, len);  // the old answer arrives
+  CHECK(!app_get()->picked && strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+}
+// the same with no Back: the exchange still open, its answer refused
+TEST(dropped_pick_answer_refused_while_open) {
+  paired(7, "plan-asleep");
+  app_pick(PICK_RIDS);
+  phone_takes_all();
+  uint32_t b = last_exchange();
+  js_status(b, LINK_OK, 7);
+  js_status(0, LINK_UNPAIRED, 0);
+  size_t len = fixture("plan-asleep", BYTES);
+  rename_routine(BYTES, len);
+  rekey(BYTES, len, 7);
+  js_plan(b, BYTES, len);
+  CHECK(!app_get()->picked && strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+  CHECK(app_get()->pick == PICK_FAILED);
+}
+
 TEST(fmt_lines) {
   char b[64];
   SetView v;
@@ -1550,6 +1585,8 @@ int main(void) {
   RUN(hold_stop_kept_when_not_saved);
   RUN(start_signature_has_folders);
   RUN(pick_dropped_on_unpair);
+  RUN(dropped_pick_answer_not_installed);
+  RUN(dropped_pick_answer_refused_while_open);
   RUN(pick_waits_through_a_stale_handoff);
   RUN(start_signature_follows_the_list);
   RUN(prompt_answer_bound_to_its_pairing);

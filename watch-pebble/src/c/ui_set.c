@@ -158,6 +158,7 @@ static Window *s_hold;
 static Layer *s_hold_canvas;
 static time_t s_hold_from;
 static int s_hold_kept = -1;  // a Stop that did not save: its seconds, shown still, for another try
+static char s_hold_msg[64];   // why, Hold's own: Set's message timer cannot clear it (review T8 r3 R14)
 
 static void hold_draw(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
@@ -165,7 +166,7 @@ static void hold_draw(Layer *layer, GContext *ctx) {
   fmt_clock(t, sizeof t, s_hold_kept >= 0 ? s_hold_kept : (int)(time(NULL) - s_hold_from));
   draw_text(ctx, fmt_str(S_HOLD), FONT_KEY_GOTHIC_24_BOLD, GRect(0, 30, b.size.w, 30), GTextAlignmentCenter, UI_QUIET);
   draw_text(ctx, t, FONT_KEY_LECO_42_NUMBERS, GRect(0, 74, b.size.w, 50), GTextAlignmentCenter, UI_ACCENT);
-  draw_text(ctx, s_hold_kept >= 0 ? s_msg : fmt_str(S_STOP), FONT_KEY_GOTHIC_18,
+  draw_text(ctx, s_hold_kept >= 0 ? s_hold_msg : fmt_str(S_STOP), FONT_KEY_GOTHIC_18,
             GRect(6, 140, b.size.w - 12, b.size.h - 140), GTextAlignmentCenter, s_hold_kept >= 0 ? GColorOrange : GColorWhite);
 }
 static void hold_tick(struct tm *t, TimeUnits u) {
@@ -178,7 +179,7 @@ static void hold_stop(void) {
   if (r == OB_FULL || r == OB_FAIL) {
     // not saved: the hold stays with its seconds; Select tries again, Back drops it (review T8 r2)
     s_hold_kept = sec;
-    snprintf(s_msg, sizeof s_msg, "%s", fmt_str(r == OB_FULL ? S_FULL : S_COULDNT_SAVE));
+    snprintf(s_hold_msg, sizeof s_hold_msg, "%s", fmt_str(r == OB_FULL ? S_FULL : S_COULDNT_SAVE));
     if (s_hold_canvas) layer_mark_dirty(s_hold_canvas);
     return;
   }
@@ -205,7 +206,7 @@ static void hold_disappear(Window *w) { touch_service_unsubscribe(); }
 static void hold_unload(Window *w) {
   screen_hold_drop();  // gone without a saved Stop (Back): nothing logged
   s_hold_kept = -1;
-  s_msg[0] = 0;
+  s_hold_msg[0] = 0;
   tick_timer_service_unsubscribe();
   layer_destroy(s_hold_canvas);
   s_hold_canvas = NULL;

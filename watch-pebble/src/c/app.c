@@ -390,7 +390,8 @@ void app_pick(const char *rids) {
 }
 
 void app_pick_cancel(void) {
-  if (s_app.pick == PICK_ASKING && s_app.link.active && s_app.link.kind == XCH_PICK) {
+  // a pick's exchange ends with Back whatever became of the pick: one already dropped too (r3 R12)
+  if (s_app.link.active && s_app.link.kind == XCH_PICK) {
     s_app.pick = PICK_IDLE;
     core_link_cancel(&s_app.link);
     link_over();
@@ -536,6 +537,13 @@ void app_on_plan(void) {
       l->plan_ok = true;
       break;
     case USE_TEMPLATE: {
+      // an answer for a pick no longer asked (dropped by another pairing or an unpair, given up):
+      // nothing of it is used (review T8 r3 R12)
+      if (s_app.pick != PICK_ASKING) {
+        free_buf();
+        APP_LOG(APP_LOG_LEVEL_INFO, "pick answer for a pick no longer asked: not taken");
+        break;
+      }
       bool took = core_pick_take(&STORE, &s_app.h, &s_app.ss, s_app.plan, l->buf, l->len);
       free_buf();
       if (took) s_app.picked = true;
