@@ -178,9 +178,16 @@ const SetView *screen_set(void) {
   return v;
 }
 
-void screen_set_turn(int steps) {
-  const SetView *v = screen_set();
-  if (v->kind != SET_ROW) return;
+// The set shown (wid, key, side as drawn) is still the one to do now; the view is made again.
+static int still_shown(uint32_t wid, uint32_t key, int side);
+
+const SetView *screen_set_last(void) { return &s_view; }
+
+int screen_set_turn(int steps) {
+  int moved = still_shown(s_drawn.wid, s_drawn.key, s_drawn.side);
+  if (moved) return moved;
+  const SetView *v = &s_view;
+  if (v->kind != SET_ROW) return 0;
   const CoreEntry *e = &app_get()->plan->workout.entries[v->ei];
   if (s_draft.focus == BOX_W) {
     int unit = e->unit;
@@ -191,23 +198,33 @@ void screen_set_turn(int steps) {
     int sec = s_draft.sec + steps * 5;
     s_draft.sec = sec < 0 ? 0 : sec > 3600 ? 3600 : sec;
   }
+  return 0;
 }
 
-void screen_set_switch(void) {
-  const SetView *v = screen_set();
-  if (v->kind != SET_ROW) return;
+int screen_set_switch(void) {
+  int moved = still_shown(s_drawn.wid, s_drawn.key, s_drawn.side);
+  if (moved) return moved;
+  const SetView *v = &s_view;
+  if (v->kind != SET_ROW) return 0;
   if (s_draft.focus == BOX_W && (v->has & BOX_R)) s_draft.focus = BOX_R;
   else if (s_draft.focus == BOX_R && (v->has & BOX_W)) s_draft.focus = BOX_W;
+  return 0;
 }
 
-// The set shown (wid, key, side as drawn) is still the one to do now; the view is made again.
 static int still_shown(uint32_t wid, uint32_t key, int side) {
   App *a = app_get();
   if (!wid || !core_live_running(a->live) || core_fnv(a->plan->workout.id) != wid) return SCREEN_GONE;
+  // Made again only to compare: what counts as drawn stays what was drawn until draw() runs, so a
+  // second press before the redraw is refused too.
+  SetView was_view = s_view;
+  uint32_t was_wid = s_drawn.wid;
   const SetView *v = screen_set();
-  if (v->kind != SET_ROW && v->kind != SET_PHONE) return SCREEN_MOVED;
-  if (s_drawn.key != key || s_drawn.side != side) return SCREEN_MOVED;
-  return 0;
+  bool same = (v->kind == SET_ROW || v->kind == SET_PHONE) && s_drawn.key == key && s_drawn.side == side;
+  s_view = was_view;
+  s_drawn.wid = was_wid;
+  s_drawn.key = key;
+  s_drawn.side = side;
+  return same ? 0 : SCREEN_MOVED;
 }
 
 // After a set (or a pass, or a skip) at (ei, si): the next one selected.
@@ -276,12 +293,15 @@ static struct {
 } s_hold;
 
 bool screen_hold_begin(void) {
-  const SetView *v = screen_set();
+  uint32_t wid = s_drawn.wid, key = s_drawn.key;
+  int side = s_drawn.side;
+  if (still_shown(wid, key, side)) return false;  // the plank drawn is not the one to do now
+  const SetView *v = &s_view;
   if (v->kind != SET_ROW || v->has != BOX_S) return false;
   s_hold.on = true;
-  s_hold.wid = s_drawn.wid;
-  s_hold.key = s_drawn.key;
-  s_hold.side = s_drawn.side;
+  s_hold.wid = wid;
+  s_hold.key = key;
+  s_hold.side = side;
   return true;
 }
 

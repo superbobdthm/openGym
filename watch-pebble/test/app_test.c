@@ -1178,6 +1178,27 @@ TEST(hold_stop_after_workout_swapped) {
   CHECK(screen_hold_stop(30) == SCREEN_GONE);
 }
 
+// Every button acts on the view as drawn (screen_set_last), never on one made at the press: Up,
+// long Select and Hold after the phone moved the row change nothing (Task 8 advisor, ui_set.c).
+TEST(buttons_act_on_the_drawn_view) {
+  paired(7, "plan-active");
+  sel_on(0);
+  screen_set();  // drawn: bench, set 2
+  int w0 = app_get()->plan->workout.entries[0].sets[1].w;
+  app_get()->plan->workout.entries[0].sets[1].flags |= SET_DONE;  // the phone ticks it meanwhile
+  CHECK(screen_set_last()->ei == 0);  // a handler reads what was drawn
+  CHECK(screen_set_turn(1) == SCREEN_MOVED);
+  CHECK(screen_set_switch() == SCREEN_MOVED);
+  const SetView *v = screen_set();  // the redraw: the lunge, untouched by the presses
+  CHECK(v->ei == 1 && v->focus == BOX_W && v->w == app_get()->plan->workout.entries[1].sets[0].w);
+  CHECK(app_get()->plan->workout.entries[0].sets[1].w == w0);
+  CHECK(screen_set_turn(1) == 0 && screen_set_switch() == 0);  // drawn and current agree
+  sel_on(5);
+  screen_set();  // drawn: the plank
+  app_get()->plan->workout.entries[5].sets[0].flags |= SET_DONE;
+  CHECK(!screen_hold_begin());  // no hold for a set the phone logged
+}
+
 TEST(fmt_lines) {
   char b[64];
   SetView v;
@@ -1259,6 +1280,7 @@ int main(void) {
   RUN(hold_stop_after_workout_swapped);
   RUN(set_all_done);
   RUN(fmt_lines);
+  RUN(buttons_act_on_the_drawn_view);
   RUN(failed_last_session_save_same_after_relaunch);
   RUN(launch_short_of_memory_reconciles_before_next_exchange);
   RUN(own_workout_kept_when_plan_comes_short_of_memory);

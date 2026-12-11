@@ -52,8 +52,10 @@ typedef struct {
 // The view to draw, made again from the workout now. Call it only to draw: it records what was shown,
 // and Select, Skip and Hold act on that (a sync between drawing and the press makes them SCREEN_MOVED).
 const SetView *screen_set(void);
-void screen_set_turn(int steps);  // Up (+1) / Down (-1) on the outlined box
-void screen_set_switch(void);     // long Select: the other box
+// The view as last drawn, not made again: what a button handler reads (kind, has, focus).
+const SetView *screen_set_last(void);
+int screen_set_turn(int steps);  // Up (+1) / Down (-1) on the outlined box; 0, or SCREEN_MOVED/GONE
+int screen_set_switch(void);      // long Select: the other box; 0, or SCREEN_MOVED/GONE
 // Select: logs the set as shown (OB_OK, OB_FULL, OB_FAIL), or passes a phone-only exercise (OB_OK).
 // SCREEN_MOVED when the set shown is no longer the one to do (a sync changed it): nothing is logged
 // and the screen shows the set now. SCREEN_GONE when its workout no longer runs.

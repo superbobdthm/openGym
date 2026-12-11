@@ -240,4 +240,9 @@ void ui_start_reload(void) {
   ask_refresh();
 }
 
+void ui_start_remove(void) {
+  if (s_ask) window_stack_remove(s_ask, false);
+  if (s_win) window_stack_remove(s_win, false);  // unload destroys it
+}
+
 bool ui_start_shown(void) { return s_win != NULL; }

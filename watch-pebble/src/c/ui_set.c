@@ -66,10 +66,13 @@ static void draw_box(GContext *ctx, GRect r, const char *value, const char *labe
     graphics_context_set_stroke_width(ctx, 3);
     graphics_draw_round_rect(ctx, grect_inset(r, GEdgeInsets(1)), 9);
   }
-  // "23.75" in the 32-point digits is wider than a half-width box: longer values a size down
-  bool small = strlen(value) > 4 && r.size.w < 110;
-  draw_text(ctx, value, small ? FONT_KEY_LECO_26_BOLD_NUMBERS_AM_PM : FONT_KEY_LECO_32_BOLD_NUMBERS,
-            GRect(r.origin.x, r.origin.y + (small ? 12 : 8), r.size.w, 40),
+  // In a half-width box "23.75" is too wide for the 32-point digits and "999.99" for the 26: a size
+  // down for each (emulator runs, largest plan).
+  size_t n = strlen(value);
+  int size = r.size.w >= 110 || n <= 4 ? 32 : n == 5 ? 26 : 20;
+  const char *font = size == 32 ? FONT_KEY_LECO_32_BOLD_NUMBERS
+                     : size == 26 ? FONT_KEY_LECO_26_BOLD_NUMBERS_AM_PM : FONT_KEY_LECO_20_BOLD_NUMBERS;
+  draw_text(ctx, value, font, GRect(r.origin.x, r.origin.y + (32 - size) / 2 + 8, r.size.w, 40),
             GTextAlignmentCenter, GColorWhite);
   draw_text(ctx, label, FONT_KEY_GOTHIC_14, GRect(r.origin.x, r.origin.y + r.size.h - 22, r.size.w, 18),
             GTextAlignmentCenter, UI_QUIET);
@@ -237,7 +240,7 @@ static void menu_unload(Window *w) {
 }
 static void menu_push(void) {
   if (s_menu_win) return;
-  const SetView *v = screen_set();
+  const SetView *v = screen_set_last();
   if (v->kind != SET_ROW && v->kind != SET_PHONE) return;
   s_menu_win = window_create();
   window_set_window_handlers(s_menu_win, (WindowHandlers){ .load = menu_load, .unload = menu_unload });
@@ -246,16 +249,15 @@ static void menu_push(void) {
 
 // --- Set's buttons and taps
 
-static void on_up(ClickRecognizerRef r, void *ctx) {
-  screen_set_turn(1);
-  layer_mark_dirty(s_canvas);
+// Handlers read screen_set_last (the view as drawn); screen_set() is for draw() only (screen.h).
+static void after_press(int r) {
+  if (r == SCREEN_GONE) gone();
+  else if (s_canvas) layer_mark_dirty(s_canvas);
 }
-static void on_down(ClickRecognizerRef r, void *ctx) {
-  screen_set_turn(-1);
-  layer_mark_dirty(s_canvas);
-}
+static void on_up(ClickRecognizerRef r, void *ctx) { after_press(screen_set_turn(1)); }
+static void on_down(ClickRecognizerRef r, void *ctx) { after_press(screen_set_turn(-1)); }
 static void on_select(ClickRecognizerRef r, void *ctx) {
-  const SetView *v = screen_set();
+  const SetView *v = screen_set_last();
   if (v->kind == SET_ROW && v->has == BOX_S) {
     hold_push();
     return;
@@ -268,14 +270,11 @@ static void on_select(ClickRecognizerRef r, void *ctx) {
   }
   layer_mark_dirty(s_canvas);
 }
-static void on_long_select(ClickRecognizerRef r, void *ctx) {
-  screen_set_switch();
-  layer_mark_dirty(s_canvas);
-}
+static void on_long_select(ClickRecognizerRef r, void *ctx) { after_press(screen_set_switch()); }
 static void on_long_down(ClickRecognizerRef r, void *ctx) { menu_push(); }
 static void on_back(ClickRecognizerRef r, void *ctx) {
   // All done: back to Start. Otherwise Back leaves the app (the spec): every set is already kept.
-  if (screen_set()->kind == SET_ALL_DONE) gone();
+  if (screen_set_last()->kind == SET_ALL_DONE) gone();
   else window_stack_pop_all(true);
 }
 static void clicks(void *ctx) {
@@ -290,9 +289,8 @@ static void on_touch(const TouchEvent *ev, void *ctx) {
   if (ev->type != TouchEvent_Liftoff || ev->non_navigational) return;
   for (int i = 0; i < 2; i++)
     if (s_box_id[i] && grect_contains_point(&s_box[i], &GPoint(ev->x, ev->y))) {
-      const SetView *v = screen_set();
-      if (v->focus != s_box_id[i]) screen_set_switch();
-      layer_mark_dirty(s_canvas);
+      int moved = screen_set_last()->focus != s_box_id[i] ? screen_set_switch() : 0;
+      after_press(moved);
     }
 }
 

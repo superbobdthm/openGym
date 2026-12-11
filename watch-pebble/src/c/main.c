@@ -23,9 +23,11 @@ void ui_refresh(void) {
   App *a = app_get();
   if (!a->plan) return;
   if (app_needs_pairing()) {
+    // "Pair me" alone: nothing under it to go Back to, and nothing that could start a workout
     if (!ui_pair_shown()) ui_pair_push();
     ui_prompt_remove();
     ui_set_remove();
+    ui_start_remove();
     return;
   }
   if (!ui_start_shown()) ui_start_push();

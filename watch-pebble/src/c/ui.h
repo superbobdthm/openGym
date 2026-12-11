@@ -16,6 +16,7 @@ bool ui_pair_shown(void);
 
 void ui_start_push(void);
 void ui_start_reload(void);
+void ui_start_remove(void);
 bool ui_start_shown(void);
 
 void ui_set_push(void);
