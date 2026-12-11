@@ -399,6 +399,9 @@ static void every(void *data) {
 }
 
 int app_init(void) {
+  // the launch's time, before any of its work: a rest still running now is not ended silently by the
+  // launch's check, even if that work takes it past its end (review T9 round 3)
+  s_launch_at = now_s(NULL);
   if (!store_init()) return APP_NO_STORAGE;
   // PEBBLE: malloc'd, not a global: a 38 KB global would be counted against the app's size at load.
   s_app.plan = malloc(sizeof(CorePlan));
@@ -422,7 +425,6 @@ int app_init(void) {
   WakeupId wid;
   int32_t cookie;
   s_launch_due = true;
-  s_launch_at = now_s(NULL);
   if (launch_reason() == APP_LAUNCH_WAKEUP && wakeup_get_launch_event(&wid, &cookie)) {
     APP_LOG(APP_LOG_LEVEL_INFO, "launched by wakeup %d cookie %d", (int)wid, (int)cookie);
     s_wake_held = true;  // acted on in the launch's settle, once the replay is done
@@ -573,6 +575,7 @@ static bool begin(bool pick) {
       return false;
     }
     app_rest_follow();  // whose workout is live is known now: its rest and alarm (brief 24)
+    app_changed();  // and the screens for it (Rest again), whether or not the exchange starts (round 3)
   }
   free_buf();
   uint32_t now = now_s(NULL);

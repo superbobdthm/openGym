@@ -8,6 +8,7 @@
 
 bool fake_log_on;
 size_t fake_malloc_fail_from;
+uint64_t fake_malloc_step_ms;
 size_t fake_malloc_fail_size;
 int fake_malloc_fails;
 uint64_t fake_now_ms, fake_now_step_ms;
@@ -1621,6 +1622,7 @@ static int log_bench(void) {  // Barbell Bench Press set 2: a 120 s rest follows
 }
 static CoreSession *SS(void) { return &app_get()->ss; }
 static bool LOSE_ALARM_AT_BOOT, ID_LOST_AT_BOOT;
+static uint64_t BOOT_STEP_MS;
 // The app closed, `after_ms` pass, and it opens again (by the wakeup `cookie` when `why` says so).
 static void close_open(uint64_t after_ms, AppLaunchReason why, int32_t cookie) {
   link_deinit();
@@ -1654,7 +1656,9 @@ static void close_open(uint64_t after_ms, AppLaunchReason why, int32_t cookie) {
   LAUNCH = why;
   LAUNCH_COOKIE = cookie;
   LAUNCH_ID = alarm_one(NULL, NULL);
+  fake_malloc_step_ms = BOOT_STEP_MS;  // the clock moving while the launch works
   boot();
+  fake_malloc_step_ms = BOOT_STEP_MS = 0;
   LAUNCH = APP_LAUNCH_USER;
 }
 
@@ -2280,6 +2284,36 @@ TEST(unsaved_rest_then_follow_schedules_once) {
   CHECK(alarms_live() == 1 && NEXT_ALARM_ID == before + 1 && SS()->rest_end == (uint32_t)((TL + 90000 + 999) / 1000));
 }
 
+
+// --- Task 9 review round 3
+
+// R1: opened just before the end, its alarm lost, the launch's work crossing the end: the rest was
+// running at the launch, so it ends with its buzz
+TEST(launch_just_before_the_end_crossing_it_buzzes) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  LOSE_ALARM_AT_BOOT = true;
+  uint64_t end_ms = (uint64_t)SS()->rest_end * 1000;
+  BOOT_STEP_MS = 1;
+  close_open(end_ms - 1 - fake_now_ms, APP_LAUNCH_USER, 0);
+  CHECK(!core_rest_running(SS()) && DOUBLE_PULSES == 1);
+}
+
+// R2: the put-off replay done by a sync whose exchange then cannot start: the screens are redrawn
+TEST(deferred_replay_done_redraws_even_if_the_sync_fails) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  fake_malloc_fail_from = CORE_PLAN_MAX;
+  fake_malloc_fails = 1;
+  close_open(1000, APP_LAUNCH_USER, 0);
+  CHECK(app_get()->unconfirmed && !screen_rest_up());
+  int before = REFRESHES;
+  fake_fail_key = KEY_SESSION;  // the batch number's save
+  app_sync();
+  CHECK(!app_get()->unconfirmed && screen_rest_up() && REFRESHES > before);
+  fake_fail_key = -1;
+}
+
 TEST(fmt_lines) {
   char b[64];
   SetView v;
@@ -2410,6 +2444,8 @@ int main(void) {
   RUN(held_wakeup_not_replaced_by_a_stale_one);
   RUN(set_logged_while_deferred_touches_no_alarm);
   RUN(unsaved_rest_then_follow_schedules_once);
+  RUN(launch_just_before_the_end_crossing_it_buzzes);
+  RUN(deferred_replay_done_redraws_even_if_the_sync_fails);
   RUN(pick_dropped_on_unpair);
   RUN(dropped_pick_answer_not_installed);
   RUN(dropped_pick_answer_refused_while_open);

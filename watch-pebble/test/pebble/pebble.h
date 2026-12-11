@@ -31,7 +31,10 @@ extern bool fake_log_on;
 extern size_t fake_malloc_fail_from;  // 0: never
 extern int fake_malloc_fails;         // how many of those fail before it works again (-1: all)
 extern size_t fake_malloc_fail_size;  // 0: any; else only borrowings of exactly this many bytes fail
+extern uint64_t fake_malloc_step_ms;  // the clock moves on by this at each borrowing (work takes time)
+extern uint64_t fake_now_ms;
 static inline void *fake_malloc(size_t n) {
+  fake_now_ms += fake_malloc_step_ms;
   bool sized = !fake_malloc_fail_size || n == fake_malloc_fail_size;
   if (fake_malloc_fail_from && n >= fake_malloc_fail_from && sized && fake_malloc_fails != 0) {
     if (fake_malloc_fails > 0) fake_malloc_fails--;
