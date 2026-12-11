@@ -21,14 +21,20 @@ static FakeValue FAKE[FAKE_KEYS];
 static int fake_writes;      // writes tried since fake_reset
 static int fake_cut_at;      // 0: never; else the write number that dies, with all after it
 static int fake_fail_once;   // 0: never; else the one write number that fails
+static int fake_fail_key = -1; // -1: never; else the next write (or removal) of this key fails, once
 
 static void fake_reset(void) {
   memset(FAKE, 0, sizeof FAKE);
   fake_writes = fake_cut_at = fake_fail_once = 0;
+  fake_fail_key = -1;
 }
 
 static bool fake_write(uint32_t key, const void *data, size_t len) {
   fake_writes++;
+  if (fake_fail_key >= 0 && key == (uint32_t)fake_fail_key) {
+    fake_fail_key = -1;
+    return false;
+  }
   if (fake_cut_at && fake_writes >= fake_cut_at) return false;
   if (fake_fail_once && fake_writes == fake_fail_once) return false;
   if (key >= FAKE_KEYS || len > 256) return false;
@@ -47,6 +53,10 @@ static int fake_read(uint32_t key, void *buf, size_t len) {
 
 static bool fake_remove(uint32_t key) {
   fake_writes++;
+  if (fake_fail_key >= 0 && key == (uint32_t)fake_fail_key) {
+    fake_fail_key = -1;
+    return false;
+  }
   if (fake_cut_at && fake_writes >= fake_cut_at) return false;
   if (fake_fail_once && fake_writes == fake_fail_once) return false;
   if (key < FAKE_KEYS) FAKE[key].used = false;

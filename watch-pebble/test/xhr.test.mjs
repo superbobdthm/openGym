@@ -29,3 +29,10 @@ test('error_and_timeout_reject', async () => {
     await assert.rejects(xhr.requestWith(f.X)('GET', 'https://a.b', {}, null))
   }
 })
+
+test('own_timer_when_no_callback_comes', async () => {
+  const f = fakeXhr(() => {})  // neither onload nor onerror nor ontimeout, ever
+  f.X.prototype.abort = function () { this.aborted = true }
+  await assert.rejects(xhr.requestWith(f.X, 20)('GET', 'https://a.b', {}, null), /timeout/)
+  assert.equal(f.made[0].aborted, true)
+})

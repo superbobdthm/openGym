@@ -21,6 +21,7 @@ static struct {
   CoreSession ss;
   CorePlan plan;  // after the overlay: plan.workout is the live workout
   int live;
+  bool unconfirmed;  // the confirm against the stored plan failed a write: done again before an exchange
 } M;
 
 static size_t fixture(const char *name, uint8_t *buf) {
@@ -51,12 +52,7 @@ static void launch(void) {
     M.h.pair = 7;
   }
   if (!core_session_load(FP, &M.ss)) memset(&M.ss, 0, sizeof M.ss);
-  if (core_note_ends(&M.ss, FP, &M.h)) core_session_save(FP, &M.ss);
-  size_t n = core_plan_load(FP, BYTES, sizeof BYTES);
-  if (n && core_plan_decode(BYTES, n, &M.plan)) core_outbox_confirm(FP, &M.h, &M.plan, &M.ss);
-  else memset(&M.plan, 0, sizeof M.plan);
-  M.live = core_overlay(&M.plan, FP, &M.h, &M.ss, own_tmpl, NULL);
-  core_session_for(&M.ss, M.live != LIVE_NONE ? M.plan.workout.id : "");
+  M.unconfirmed = !core_reconcile(FP, &M.h, &M.ss, &M.plan, &M.live, BYTES, sizeof BYTES, own_tmpl, NULL);
 }
 
 // A plan from JS, the way the app takes it: stored and decoded, then confirmed, overlaid and the
@@ -66,7 +62,10 @@ static int install(const char *name) {
   strcpy(old, live_wid());
   size_t n = fixture(name, BYTES);
   if (!core_plan_install(FP, BYTES, n, &M.plan)) return -1;
-  return core_plan_show(FP, &M.h, &M.ss, &M.plan, &M.live, old, own_tmpl, NULL);
+  bool ok;
+  int tr = core_plan_show(FP, &M.h, &M.ss, &M.plan, &M.live, old, own_tmpl, NULL, &ok);
+  M.unconfirmed = !ok;
+  return tr;
 }
 
 // Start the plan's routine: its template saved for this Start, then the start event.
@@ -503,22 +502,32 @@ static CoreLink L;
 static uint8_t ASSEMBLY[CORE_PLAN_MAX];
 static int SETTLED;
 
+// Before an exchange: the stored plan's evidence used, if its confirm failed, before a new plan can
+// replace it (the exchange's buffer, free until then, holds it).
+static bool confirm_first(void) {
+  if (M.unconfirmed && !core_reconcile(FP, &M.h, &M.ss, &M.plan, &M.live, ASSEMBLY, sizeof ASSEMBLY, own_tmpl, NULL))
+    return false;
+  M.unconfirmed = false;
+  return true;
+}
 static bool sync_begin(uint32_t now) {
   L.buf = ASSEMBLY;
-  return core_link_begin(&L, &M.ss, FP, &M.h, now);
+  return confirm_first() && core_link_begin(&L, &M.ss, FP, &M.h, now);
 }
 static bool pick_begin(uint32_t now) {
   L.buf = ASSEMBLY;
-  return core_link_begin_pick(&L, &M.ss, FP, &M.h, now);
+  return confirm_first() && core_link_begin_pick(&L, &M.ss, FP, &M.h, now);
 }
 
 static void take_plan(void) {
-  switch (core_link_plan_use(&L)) {
+  switch (core_link_plan_use(&L, &M.h, &M.ss)) {
   case USE_INSTALL: {
     char old[CORE_WID_LEN];
     strcpy(old, live_wid());
     if (!core_plan_install(FP, L.buf, L.len, &M.plan)) return;
-    core_plan_show(FP, &M.h, &M.ss, &M.plan, &M.live, old, own_tmpl, NULL);
+    bool ok;
+    core_plan_show(FP, &M.h, &M.ss, &M.plan, &M.live, old, own_tmpl, NULL, &ok);
+    M.unconfirmed = !ok;
     L.plan_ok = true;
     break;
   }
@@ -538,7 +547,7 @@ static int deliver(CoreMsg *m) {
   int r = core_link_on_message(&L, m);
   if (r & LK_PLAN_READY) take_plan();
   if (r & LK_ACK) {
-    SETTLED = core_link_settle(&L, &M.h, m->ack);
+    SETTLED = core_link_settle(&L, &M.h, &M.ss, m->ack);
     if (SETTLED) core_outbox_settle(FP, &M.h, SETTLED);
   }
   return r;
@@ -768,6 +777,162 @@ TEST(tick_during_exchange_not_settled) {
   CHECK(M.h.end - M.h.sent == 1);
 }
 
+
+// --- Task 6 review
+
+// A pick answered for pairing 7 while the watch took pairing 9: the old account's routine is not saved.
+TEST(pick_reply_after_repair_not_taken) {
+  on_active();
+  char name[CORE_NAME_LEN];
+  strcpy(name, M.plan.template_.name);
+  CHECK(pick_begin(T0));
+  size_t n = fixture("plan-other", BYTES);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_part(L.batch, 0, 2, BYTES, 400) == 0);
+  CHECK(core_pair_heard(FP, &M.h, &M.ss, 9) == PAIR_ADOPTED);  // nothing unsent: taken at once
+  js_part(L.batch, 1, 2, BYTES + 400, n - 400);
+  CHECK(core_own_load(FP, "", TMP, sizeof TMP) == 0);
+  CHECK(strcmp(M.plan.template_.name, name) == 0);
+}
+
+// The same for a sync's plan: the old account's plan is not stored.
+TEST(sync_plan_after_repair_not_installed) {
+  on_active();
+  CHECK(sync_begin(T0));
+  size_t n = fixture("plan-newer", BYTES);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_part(L.batch, 0, 2, BYTES, 1000) == 0);
+  CHECK(core_pair_heard(FP, &M.h, &M.ss, 9) == PAIR_ADOPTED);
+  js_part(L.batch, 1, 2, BYTES + 1000, n - 1000);
+  CHECK(stored_is("plan-active") && !L.plan_ok);
+}
+
+// An ACK that comes once the pairing question is up settles nothing: the question still offers all.
+TEST(ack_after_prompt_settles_nothing) {
+  three_unsent();
+  CHECK(sync_begin(T0 + 130));
+  size_t n = fixture("plan-active", BYTES);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY);
+  CHECK(core_pair_heard(FP, &M.h, &M.ss, 9) == PAIR_PROMPT);
+  js_ack(L.batch, "pb-3,pb-4,pb-5");
+  CHECK(SETTLED <= 0 && M.h.end - M.h.sent == 3);
+}
+
+// The page applied pb-3, its ACK was lost, the owner unticked it on the phone, and the write marking
+// it confirmed failed. The stored plan's evidence is used before the next exchange, whose snapshot no
+// longer lists pb-3: the untick stands.
+TEST(failed_confirm_retried_before_next_exchange) {
+  on_active();
+  CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);  // pb-3
+  fake_fail_key = (int)(KEY_EVENTS + (M.h.end - 1) % CORE_OUTBOX_MAX);
+  CHECK(install("plan-untick") == 0);
+  CHECK(fake_fail_key < 0);  // that write did fail
+  CHECK(sync_begin(T0 + 60));
+  CHECK(!is_done(0, 1));
+  size_t n = fixture("plan-untick-later", BYTES);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY);
+  CHECK(js_ack(L.batch, "pb-3") == LK_ACK && SETTLED == 1);
+  CHECK(!is_done(0, 1));
+  launch();
+  CHECK(!is_done(0, 1));
+}
+
+// The phone took the watch's Start, but saving that failed; the next snapshot shows another workout.
+// The Start is not rebuilt.
+TEST(failed_adoption_save_retried_before_next_exchange) {
+  fake_reset();
+  launch();
+  CHECK(install("plan-asleep") == 0);
+  CHECK(start(T0) == OB_OK);
+  CHECK(tick(0, 1, SIDE_NONE, 4000, 10, T0 + 60) == OB_OK);
+  CHECK(core_outbox_settle(FP, &M.h, 2));
+  fake_fail_key = KEY_SESSION;
+  install("plan-started");
+  CHECK(fake_fail_key < 0);
+  CHECK(sync_begin(T0 + 120));
+  size_t n = fixture("plan-other", BYTES);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY);
+  CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w2") == 0);
+  launch();
+  CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w2") == 0);
+}
+
+// The page took the watch's Start (its ACK lost) and the owner discarded it on the phone. Once the
+// discard has left the phone's list, the watch still does not rebuild it.
+TEST(discarded_start_stays_ended) {
+  fake_reset();
+  launch();
+  CHECK(install("plan-asleep") == 0);
+  CHECK(start(T0) == OB_OK);  // watch-pb-1
+  install("plan-gone");
+  CHECK(!core_live_running(M.live));
+  install("plan-asleep");
+  CHECK(!core_live_running(M.live));
+  launch();
+  CHECK(!core_live_running(M.live));
+}
+
+// finish_stays_ended_through_confirm with no relaunch between: the ring the failed save lost is
+// stored before the confirm lets the Finish go, at every cut.
+TEST(finish_ring_saved_before_confirm_lets_go) {
+  int last = 0;
+  for (int k = 1; k < 100; k++) {
+    on_active();
+    CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);  // pb-3
+    fake_fail_once = fake_writes + 3;                    // the Finish's session write fails
+    CHECK(finish(T0 + 60) == OB_OK);                     // pb-4
+    fake_fail_once = 0;
+    CHECK(core_outbox_settle(FP, &M.h, 2));
+    fake_cut_at = fake_writes + k;
+    install("plan-stale");
+    bool whole = fake_writes < fake_cut_at;
+    fake_cut_at = 0;
+    launch();
+    CHECK(!core_live_running(M.live));
+    if (whole) { last = k; break; }
+  }
+  CHECK(last > 2);
+}
+
+// The app closed during exchange N; after the relaunch, N's late answer is ignored while N+1 assembles.
+TEST(relaunch_then_late_answer_ignored) {
+  on_active();
+  CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);  // pb-3
+  CHECK(sync_begin(T0));
+  uint32_t b1 = L.batch;
+  launch();
+  memset(&L, 0, sizeof L);
+  CHECK(sync_begin(T0 + 40) && L.batch == b1 + 1);
+  CHECK(fixture("plan-newer", BYTES) > 1000);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_part(L.batch, 0, 2, BYTES, 1000) == 0);
+  static uint8_t OLD[CORE_PLAN_MAX + 16];
+  size_t no = fixture("plan-untick", OLD);
+  uint32_t sent = M.h.sent;
+  CHECK(js_link(b1, LINK_OK, 7) == 0);
+  CHECK(js_plan(b1, OLD, no) == 0);
+  CHECK(js_ack(b1, "pb-3") == 0);
+  CHECK(L.active && L.next == 1 && L.len == 1000 && M.h.sent == sent && stored_is("plan-active"));
+}
+
+// The ACK's header write fails: the next exchange sends the same ids again.
+TEST(failed_settle_write_resends_same_ids) {
+  three_unsent();
+  CHECK(sync_begin(T0 + 130));
+  size_t n = fixture("plan-active", BYTES);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY);
+  fake_fail_key = KEY_OUTBOX;
+  CHECK(js_ack(L.batch, "pb-3,pb-4,pb-5") == LK_ACK && SETTLED == 3);
+  CHECK(fake_fail_key < 0 && M.h.end - M.h.sent == 3);
+  CHECK(sync_begin(T0 + 200) && L.sent_n == 3 && strcmp(L.sent_ids[0], "pb-3") == 0);
+  launch();
+  CHECK(M.h.end - M.h.sent == 3);
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   RUN(offline_start_ticks_survive_cuts);
@@ -795,6 +960,15 @@ int main(void) {
   RUN(plan_of_other_pairing_not_installed);
   RUN(plan_failure_settles_nothing);
   RUN(tick_during_exchange_not_settled);
+  RUN(pick_reply_after_repair_not_taken);
+  RUN(sync_plan_after_repair_not_installed);
+  RUN(ack_after_prompt_settles_nothing);
+  RUN(failed_confirm_retried_before_next_exchange);
+  RUN(failed_adoption_save_retried_before_next_exchange);
+  RUN(discarded_start_stays_ended);
+  RUN(finish_ring_saved_before_confirm_lets_go);
+  RUN(relaunch_then_late_answer_ignored);
+  RUN(failed_settle_write_resends_same_ids);
   printf("%d failed\n", failures);
   return failures ? 1 : 0;
 }

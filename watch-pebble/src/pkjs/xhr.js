@@ -6,7 +6,8 @@
 
 const TIMEOUT_MS = 15000
 
-function requestWith (XHR) {
+function requestWith (XHR, timeoutMs) {
+  const ms = timeoutMs || TIMEOUT_MS
   return function request (method, url, headers, body) {
     return new Promise(function (resolve, reject) {
       const x = new XHR()
@@ -14,7 +15,7 @@ function requestWith (XHR) {
       const timer = setTimeout(function () {
         end(null, new Error('timeout'))
         try { x.abort() } catch (e) { /* gone already */ }
-      }, TIMEOUT_MS + 1000)
+      }, ms + 1000)
       function end (res, err) {
         if (over) return
         over = true
@@ -23,7 +24,7 @@ function requestWith (XHR) {
         else resolve(res)
       }
       x.open(method, url)
-      x.timeout = TIMEOUT_MS
+      x.timeout = ms
       Object.keys(headers || {}).forEach(function (k) { x.setRequestHeader(k, headers[k]) })
       x.onload = function () { end({ status: x.status, text: x.responseText }) }
       x.onerror = function () { end(null, new Error('network')) }

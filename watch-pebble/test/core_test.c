@@ -1507,7 +1507,7 @@ TEST(link_parts_assemble) {
   CHECK(m_part(b, 0, 2, BUF, 700) == 0 && LK.next == 1 && LK.len == 700);  // again: ignored
   CHECK(m_part(b, 1, 2, BUF + 700, n - 700) == LK_PLAN_READY);
   CHECK(LK.len == n && memcmp(ASM, BUF, n) == 0 && LK.active);
-  CHECK(core_link_plan_use(&LK) == USE_INSTALL);
+  CHECK(core_link_plan_use(&LK, &H, &S) == USE_INSTALL);
 }
 
 TEST(link_parts_refused) {
@@ -1552,33 +1552,33 @@ TEST(link_parts_refused) {
 TEST(link_plan_use_cases) {
   size_t n = load("plan-active.bin");
   link_new();
-  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK) == USE_INSTALL);
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H, &S) == USE_INSTALL);
   BUF[1] |= PLAN_DEBUG;
   reseal(n);
   link_new();
-  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK) == USE_DEBUG);
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H, &S) == USE_DEBUG);
   n = load("plan-active.bin");
   BUF[2] = 9;  // another pairing
   reseal(n);
   link_new();
-  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK) == USE_BAD);
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H, &S) == USE_BAD);
   n = load("plan-active.bin");
   BUF[20] ^= 1;  // the checksum no longer holds
   link_new();
-  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK) == USE_BAD);
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H, &S) == USE_BAD);
   n = load("plan-null.bin");
   link_new();
-  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK) == USE_KEEP);
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H, &S) == USE_KEEP);
   link_new();
-  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE) && core_link_plan_use(&LK) == USE_BAD);  // a pick needs a template
+  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE) && core_link_plan_use(&LK, &H, &S) == USE_BAD);  // a pick needs a template
   n = load("plan-asleep.bin");
   link_new();
-  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE) && core_link_plan_use(&LK) == USE_TEMPLATE);
+  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE) && core_link_plan_use(&LK, &H, &S) == USE_TEMPLATE);
   link_new();
   CHECK(core_link_begin(&LK, &S, FP, &H, 100));
   m_link(LK.batch, LINK_OK, 7);
   CHECK(m_part(LK.batch, 0, 2, BUF, 300) == 0);
-  CHECK(core_link_plan_use(&LK) == USE_BAD);  // not all there
+  CHECK(core_link_plan_use(&LK, &H, &S) == USE_BAD);  // not all there
 }
 
 TEST(link_settle_prefix) {
@@ -1591,9 +1591,9 @@ TEST(link_settle_prefix) {
     for (int k = 0; k < 3; k++) add_set(0, 0);
     CHECK(assembled(n, false) == LK_PLAN_READY);
     LK.plan_ok = true;
-    CHECK(core_link_settle(&LK, &H, cases[i].csv) == cases[i].n);
+    CHECK(core_link_settle(&LK, &H, &S, cases[i].csv) == cases[i].n);
     CHECK(!LK.active);
-    CHECK(core_link_settle(&LK, &H, "pb-1") == 0);  // over
+    CHECK(core_link_settle(&LK, &H, &S, "pb-1") == 0);  // over
   }
   for (int i = 0; i < 3; i++) {  // the plan not taken; the pairing moved on; what was sent dealt with
     link_new();
@@ -1603,7 +1603,7 @@ TEST(link_settle_prefix) {
     CoreOutboxHeader h = H;
     if (i == 1) h.pair = 9;
     if (i == 2) h.sent = h.end;
-    CHECK(core_link_settle(&LK, &h, "pb-1") == 0);
+    CHECK(core_link_settle(&LK, &h, &S, "pb-1") == 0);
   }
 }
 
@@ -1679,6 +1679,156 @@ TEST(plan_install_keeps_plan_on_failure) {
   CHECK(strcmp(P.workout.id, "w1") == 0);
   static uint8_t OUT[CORE_PLAN_MAX];
   CHECK(core_plan_load(FP, OUT, sizeof OUT) == n);
+}
+
+
+TEST(link_last_part_again_after_buffer_freed) {
+  size_t n = load("plan-active.bin");
+  link_new();
+  CHECK(add_set(0, 0) == OB_OK);  // pb-1
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  m_link(LK.batch, LINK_OK, 7);
+  CHECK(m_part(LK.batch, 0, 2, BUF, 700) == 0);
+  CHECK(m_part(LK.batch, 1, 2, BUF + 700, n - 700) == LK_PLAN_READY);
+  LK.buf = NULL;  // the app took the plan and freed the buffer
+  LK.plan_ok = true;
+  CHECK(m_part(LK.batch, 1, 2, BUF + 700, n - 700) == 0 && LK.active);  // sent again: ignored
+  CHECK(m_part(LK.batch, 0, 2, BUF, 700) == 0 && LK.active);
+  CHECK(m_ack(LK.batch, "pb-1") == LK_ACK);
+  CHECK(core_link_settle(&LK, &H, &S, "pb-1") == 1);
+}
+
+TEST(link_part_past_the_count_fails) {
+  size_t n = load("plan-active.bin");
+  link_new();
+  CHECK(core_link_begin(&LK, &S, FP, &H, 100));
+  m_link(LK.batch, LINK_OK, 7);
+  CHECK(m_part(LK.batch, 0, 1, BUF, n) == LK_PLAN_READY);
+  CHECK(m_part(LK.batch, 1, 1, BUF, 10) == (LK_FAILED | LK_DONE));  // no part 1 of 1: nothing written
+  CHECK(LK.len == n);
+}
+
+TEST(link_use_and_settle_follow_pairing) {
+  size_t n = load("plan-active.bin");
+  for (int how = 0; how < 2; how++) {
+    link_new();
+    for (int k = 0; k < 2; k++) add_set(0, 0);
+    CHECK(assembled(n, false) == LK_PLAN_READY);
+    CHECK(core_link_plan_use(&LK, &H, &S) == USE_INSTALL);
+    if (how == 0) H.pair = 9;  // the watch took another pairing meanwhile
+    else S.prompt = 1;         // or is asking its owner about it
+    CHECK(core_link_plan_use(&LK, &H, &S) == USE_BAD);
+    LK.plan_ok = true;
+    CHECK(core_link_settle(&LK, &H, &S, "pb-1,pb-2") == 0);
+  }
+  n = load("plan-asleep.bin");
+  link_new();
+  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE));
+  H.pair = 9;
+  CHECK(core_link_plan_use(&LK, &H, &S) == USE_BAD);
+}
+
+TEST(events_ms_in_range) {
+  plan_with("w1", 1, 1);
+  CoreEvent ev;
+  core_make_set_event(&ev, &P.workout, 0, 0, SIDE_NONE, 100, 5, 0, HAS_W | HAS_R, 1800000000u, 1000, 0, 0);
+  CHECK(ev.ms == 999);
+  core_make_start_event(&ev, "w1", "r-a", 1800000000u, 65535);
+  CHECK(ev.ms == 999);
+  core_make_end_event(&ev, EV_FINISH, "w1", 1800000000u, 1000);
+  CHECK(ev.ms == 999);
+}
+
+TEST(decode_refuses_replay_marks) {
+  size_t n = load("plan-active.bin");
+  size_t at = 0;
+  for (size_t i = 0; i + 3 < n; i++)
+    if (BUF[i] == 2 && BUF[i + 1] == 's' && BUF[i + 2] == '1') { at = i + 3 + 8; break; }  // set s1: sid, u64 at, flags
+  CHECK(at > 0 && core_plan_decode(BUF, n, &P));
+  BUF[at] |= SET_MINE;
+  reseal(n);
+  CHECK(!core_plan_decode(BUF, n, &P));
+}
+
+TEST(confirm_says_when_a_write_failed) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  add_ev(EV_SET_DONE, "w1", NULL, 0, 0, 0, 1);  // pb-1
+  plan_with("w1", 1, 1);
+  P.n_acked = 1;
+  strcpy(P.acked[0], "pb-1");
+  fake_fail_key = KEY_EVENTS + 0;  // marking it
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == -1);
+  CHECK(ev_at(0)->confirmed == 0);
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 1);
+}
+
+TEST(confirm_saves_ring_before_letting_go) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  add_ev(EV_FINISH, "A", NULL, 0, 0, 0, 1);  // pb-1
+  core_outbox_settle(FP, &H, 1);
+  fake_fail_key = KEY_SESSION;
+  CHECK(core_note_ends(&S, FP, &H) && !core_session_save(FP, &S));  // launch noted it; the save failed
+  plan_with("B", 1, 1);
+  P.n_acked = 1;
+  strcpy(P.acked[0], "pb-1");
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 1);
+  CHECK(H.first == 1);  // let go of
+  static CoreSession L;
+  CHECK(core_session_load(FP, &L) && core_is_ended(&L, NULL, "A"));  // only after the ring was stored
+}
+
+TEST(discarded_start_goes_to_ring) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  add_ev(EV_START, "watch-pb-1", NULL, 0, 0, 0, 1);
+  memset(&P, 0, sizeof P);
+  P.pair = 7;
+  P.n_discarded = 1;
+  strcpy(P.discarded[0], "watch-pb-1");
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) >= 0);
+  CHECK(core_is_ended(&S, NULL, "watch-pb-1"));
+  static CoreSession L;
+  CHECK(core_session_load(FP, &L) && core_is_ended(&L, NULL, "watch-pb-1"));
+}
+
+static int add_side(int side, uint32_t at, int r) {
+  CoreEvent ev;
+  memset(&ev, 0, sizeof ev);
+  ev.type = EV_SET_DONE;
+  strcpy(ev.wid, "w1");
+  strcpy(ev.ex_id, "ex0");
+  ev.side = (uint8_t)side;
+  ev.at = at;
+  ev.has = HAS_R;
+  ev.r = (int16_t)r;
+  return core_outbox_append(FP, &H, &ev);
+}
+
+TEST(replay_same_side_twice_follows_the_last) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  plan_with("w1", 1, 1);
+  CoreSet *s = &P.workout.entries[0].sets[0];
+  s->flags = SET_SIDES | SET_R_DONE;  // the phone did R at 300 s; L open
+  s->rr = 9;
+  s->at = 300000;
+  CHECK(add_side(SIDE_L, 100, 5) == OB_OK);
+  CHECK(add_side(SIDE_L, 200, 7) == OB_OK);  // the watch's L again, edited
+  CHECK(core_overlay(&P, FP, &H, &S, NULL, NULL) == LIVE_PHONE);
+  CHECK(s->rl == 7 && s->rr == 9 && (s->flags & SET_DONE) && s->at == 300000);
+}
+
+TEST(side_event_on_plain_row_is_no_evidence) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  CHECK(add_side(SIDE_L, 100, 5) == OB_OK);
+  core_outbox_settle(FP, &H, 1);
+  plan_with("w1", 1, 1);
+  P.workout.entries[0].sets[0].flags = SET_DONE;  // a plain row now, done, no stamp
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == 0);  // the overlay would not apply it either
+  CHECK(ev_at(0)->confirmed == 0);
 }
 
 int main(void) {
@@ -1771,6 +1921,16 @@ int main(void) {
   RUN(pick_refused_while_own_runs);
   RUN(own_running_after_overlay);
   RUN(plan_install_keeps_plan_on_failure);
+  RUN(link_last_part_again_after_buffer_freed);
+  RUN(link_part_past_the_count_fails);
+  RUN(link_use_and_settle_follow_pairing);
+  RUN(events_ms_in_range);
+  RUN(decode_refuses_replay_marks);
+  RUN(confirm_says_when_a_write_failed);
+  RUN(confirm_saves_ring_before_letting_go);
+  RUN(discarded_start_goes_to_ring);
+  RUN(replay_same_side_twice_follows_the_last);
+  RUN(side_event_on_plain_row_is_no_evidence);
   printf("%d failed\n", failures);
   return failures;
 }

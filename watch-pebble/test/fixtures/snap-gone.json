@@ -1,0 +1,190 @@
+{
+  "v": 1,
+  "unit": "kg",
+  "restSec": 90,
+  "ready": {
+    "today": {
+      "routineIds": [
+        "r-pt"
+      ],
+      "name": "Pebble test",
+      "entries": [
+        {
+          "id": "0025",
+          "name": "Barbell Bench Press",
+          "mode": "reps",
+          "restSec": 120,
+          "last": "40×10, 40×10",
+          "step": 1.25,
+          "sets": [
+            {
+              "w": 20,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": true
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": 40,
+              "r": 10,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            }
+          ],
+          "best": {
+            "w": 57.5,
+            "r": 6
+          }
+        },
+        {
+          "id": "0001",
+          "name": "3/4 Sit-Up",
+          "mode": "reps",
+          "restSec": null,
+          "last": null,
+          "bodyweight": true,
+          "step": 1.25,
+          "sets": [
+            {
+              "w": null,
+              "r": 15,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            },
+            {
+              "w": null,
+              "r": 15,
+              "sec": null,
+              "done": false,
+              "warmup": false
+            }
+          ]
+        }
+      ]
+    },
+    "others": [
+      {
+        "routineIds": [
+          "r-a"
+        ],
+        "name": "Pull day",
+        "entries": []
+      },
+      {
+        "routineIds": [
+          "r-b"
+        ],
+        "name": "Leg day",
+        "entries": [],
+        "folder": "Strength"
+      },
+      {
+        "routineIds": [
+          "r-c"
+        ],
+        "name": "Hips and back",
+        "entries": [],
+        "folder": "Mobility"
+      }
+    ]
+  },
+  "active": null,
+  "settings": {
+    "health": false,
+    "restHaptics": true,
+    "crown": "reps",
+    "show": {
+      "hr": true,
+      "last": false,
+      "next": true
+    },
+    "lang": "en"
+  },
+  "streak": {
+    "weeks": 3,
+    "thisWeekDone": true
+  },
+  "now": 1800000100000,
+  "discarded": [
+    "watch-pb-1"
+  ]
+}

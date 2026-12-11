@@ -6,10 +6,23 @@
 
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ESCAPES[c])
+const NAME_MAX = 40
+// Text the page can carry: a lone UTF-16 half (which encodeURIComponent refuses) becomes U+FFFD.
+function whole (v) {
+  const s = String(v == null ? '' : v)
+  let out = ''
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i), d = i + 1 < s.length ? s.charCodeAt(i + 1) : 0
+    if (c >= 0xD800 && c <= 0xDBFF && d >= 0xDC00 && d <= 0xDFFF) { out += s[i] + s[i + 1]; i++ } else if (c >= 0xD800 && c <= 0xDFFF) out += '\uFFFD'
+    else out += s[i]
+  }
+  return out
+}
+const cut = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s)
 
 function stateText (o) {
   if (o.state === 'failed') return 'That code did not work. Make a new one in openGym and try again.'
-  if (o.paired) return o.name ? 'Paired with ' + o.name + '.' : 'Paired.'
+  if (o.paired) return o.name ? 'Paired with ' + whole(cut(String(o.name), NAME_MAX)) + '.' : 'Paired.'
   return 'Not paired yet. In openGym, open Settings, Watches, Zepp OS watch, Pair a watch, and type the code here.'
 }
 
@@ -34,7 +47,7 @@ function configUrl (o) {
     '<h1>openGym</h1>' +
     '<p id="state">' + esc(stateText(o)) + '</p>' +
     '<label for="server">Your openGym address</label>' +
-    '<input id="server" type="url" autocapitalize="none" autocorrect="off" placeholder="gym.example.com" value="' + esc(o.server) + '">' +
+    '<input id="server" type="url" autocapitalize="none" autocorrect="off" placeholder="gym.example.com" value="' + esc(whole(o.server)) + '">' +
     '<label for="code">Pairing code</label>' +
     '<input id="code" autocapitalize="characters" autocomplete="off" autocorrect="off">' +
     '<button id="pair">Pair</button>' +
@@ -48,10 +61,12 @@ function configUrl (o) {
 /** What the page handed back: { server, code }, { unpair: true }, { debug }, or null (closed, or not ours). */
 function parseConfigResponse (str) {
   if (typeof str !== 'string' || !str) return null
-  let text = str
-  try { text = decodeURIComponent(str) } catch (e) { text = str }
+  // The Pebble app hands it back percent-encoded or already decoded: read it as it is first, so a
+  // decoded "%2F" in it stays as typed.
   let o
-  try { o = JSON.parse(text) } catch (e) { return null }
+  try { o = JSON.parse(str) } catch (e) {
+    try { o = JSON.parse(decodeURIComponent(str)) } catch (e2) { return null }
+  }
   if (!o || typeof o !== 'object' || Array.isArray(o)) return null
   if (o.unpair === true) return { unpair: true }
   if (typeof o.debug === 'string') return { debug: o.debug.trim() }

@@ -18,15 +18,24 @@ test('url_has_fields', () => {
   assert.match(html, /Doug/)
   assert.match(html, /id="debug"/)
   assert.match(html, /pebblejs:\/\/close#/)
-  const evil = htmlOf(configUrl({ server: '"><script>x()</script>', paired: false, name: '<b>', state: 'none' }))
+  const evil = htmlOf(configUrl({ server: '"><script>x()</script>', paired: true, name: '<b>', state: 'paired' }))
   assert.doesNotMatch(evil, /<script>x\(\)/)
   assert.doesNotMatch(evil, /<b>/)
+  assert.match(evil, /Paired with &lt;b&gt;/)
+  // a name the server sent with a broken character, or a very long one: shown, cut, never a throw
+  const odd = htmlOf(configUrl({ server: 'https://a.b', paired: true, name: 'Do\uD800ug' + 'x'.repeat(200), state: 'paired' }))
+  assert.match(odd, /Paired with Do\uFFFDug/)
+  assert.ok(!odd.includes('x'.repeat(100)))
+  for (const name of ['\uDC00\uDC00', 'y'.repeat(39) + '\u{1F600}', '\uD800\uD800z'])  // two lone halves; an emoji cut in two
+    assert.doesNotThrow(() => configUrl({ server: 'https://a.b', paired: true, name, state: 'paired' }))
 })
 
 test('parse_roundtrip', () => {
   const enc = o => encodeURIComponent(JSON.stringify(o))
   assert.deepEqual(parseConfigResponse(enc({ server: 'gym.example.com', code: 'ABC123' })), { server: 'gym.example.com', code: 'ABC123' })
   assert.deepEqual(parseConfigResponse(JSON.stringify({ server: 'a.b', code: 'X' })), { server: 'a.b', code: 'X' })
+  // handed back already decoded: read as it is, so a %2F in it stays
+  assert.deepEqual(parseConfigResponse(JSON.stringify({ server: 'https://example.test/a%2Fb', code: 'X' })), { server: 'https://example.test/a%2Fb', code: 'X' })
   assert.deepEqual(parseConfigResponse(enc({ unpair: true })), { unpair: true })
   assert.deepEqual(parseConfigResponse(enc({ debug: 'bigplan' })), { debug: 'bigplan' })
 })

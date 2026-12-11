@@ -9,7 +9,7 @@ const { planFromSnapshot, encodePlan, splitParts, largestPlanView, PLAN_MAX } = 
 const fx = name => new URL('./fixtures/' + name, import.meta.url)
 const snapText = name => readFileSync(fx('snap-' + name + '.json'), 'utf8')
 const OPTS = { prefix: 'pb', pair: 7 }
-const NAMES = ['asleep', 'active', 'newer', 'untick', 'other', 'paused', 'started', 'stale', 'backlog', 'stamp']
+const NAMES = ['asleep', 'active', 'newer', 'untick', 'other', 'paused', 'started', 'stale', 'backlog', 'stamp', 'untick-later', 'gone']
 const utf8Len = s => Buffer.byteLength(s, 'utf8')
 
 // A reader for the layout at the top of plan.js, for the tests only (the watch's is core.c).

@@ -33,12 +33,23 @@ const tick = () => new Promise(r => setTimeout(r, 0))
 function watch (init) {
   const st = storage(init), srv = server(), sent = []
   const clock = { t: 1800000000000 }
-  const s = sync.createSync({ storage: st, request: srv.request, send: m => { sent.push(m); return Promise.resolve() }, now: () => clock.t })
-  return { s, st, srv, sent, clock }
+  // send: delivered at once, unless the test holds the next ones ('hold': until released, 'fail',
+  // 'never': no callback at all)
+  const gate = { mode: null, held: [] }
+  const send = m => {
+    if (gate.mode === 'fail') return Promise.reject(new Error('nack'))
+    if (gate.mode === 'never') return new Promise(() => {})
+    if (gate.mode === 'hold') return new Promise(resolve => gate.held.push(() => { sent.push(m); resolve() }))
+    sent.push(m)
+    return Promise.resolve()
+  }
+  const s = sync.createSync({ storage: st, request: srv.request, send, now: () => clock.t, sendTimeoutMs: 30 })
+  return { s, st, srv, sent, clock, gate }
 }
+const wait = ms => new Promise(r => setTimeout(r, ms))
 const pairOf = b => (b[2] | b[3] << 8 | b[4] << 16 | b[5] << 24) >>> 0
 const frame = (batch, id, more) => Object.assign({ BATCH: batch, T: 3, ID: id, WID: 'w1', AT: 1800000000, MS: 0 }, more || {})
-const syncMsg = (batch, count, pair) => ({ BATCH: batch, SYNC: 1, COUNT: count, PFX: 'pb', PAIR: pair == null ? 7 : pair })
+const syncMsg = (batch, count, pair) => ({ SYNC: batch, COUNT: count, PFX: 'pb', PAIR: pair == null ? 7 : pair })  // as the message table says
 async function frames (w, batch, ids) { for (const id of ids) await w.s.onMessage(frame(batch, id)) }
 const join = parts => parts.reduce((a, p) => a.concat(p.PLAN), [])
 const partsOf = (sent, batch) => sent.filter(m => m.BATCH === batch && m.PART != null)
@@ -81,9 +92,9 @@ test('count_mismatch_fails', async () => {
   // an older batch's collector is dropped when a newer one begins
   await frames(w, 2, ['pb-1'])
   await frames(w, 3, ['pb-2'])
-  await w.s.onMessage(syncMsg(2, 1))
+  await w.s.onMessage(syncMsg(2, 1))  // the watch is on 3 already: nothing to answer
   assert.equal(w.srv.posts.length, 0)
-  assert.deepEqual(w.sent[1], { BATCH: 2, LINK: 2 })
+  assert.equal(w.sent.length, 1)
 })
 
 test('order_is_link_plan_ack', async () => {
@@ -316,4 +327,120 @@ test('pair_stores_together', async () => {
   assert.equal(w.st.getItem('og_server'), 'https://gym.example.com')
   assert.equal(w.st.getItem('og_name'), 'Doug')
   assert.deepEqual(w.s.status(), { server: 'https://gym.example.com', paired: true, name: 'Doug' })
+})
+
+test('documented_sync_frame', async () => {
+  const w = watch(PAIRED)
+  await w.s.onMessage({ BATCH: 42, T: 3, ID: 'pb-9', WID: 'w1', AT: 1800000000, MS: 0 })
+  const done = w.s.onMessage({ SYNC: 42, COUNT: 1, PFX: 'pb', PAIR: 7 })
+  await tick()
+  assert.deepEqual(w.srv.posts[0].body.events.map(e => e.id), ['pb-9'])
+  w.srv.ok(['pb-9'], SNAP)
+  await done
+  assert.deepEqual(w.sent[0], { BATCH: 42, LINK: 1, PAIR: 7 })
+  assert.deepEqual(w.sent[w.sent.length - 1], { BATCH: 42, ACK: 'pb-9' })
+})
+
+test('repeated_sync_posts_once', async () => {
+  const w = watch(PAIRED)
+  await frames(w, 9, ['pb-1'])
+  const one = w.s.onMessage(syncMsg(9, 1))
+  const again = w.s.onMessage(syncMsg(9, 1))  // the watch never heard that JS had it
+  await tick()
+  assert.equal(w.srv.posts.length, 1)
+  w.srv.ok(['pb-1'], SNAP)
+  await one
+  await again
+  await w.s.onMessage(frame(9, 'pb-2'))  // too late for 9
+  await w.s.onMessage(syncMsg(9, 1))     // and once it is over
+  await tick()
+  assert.equal(w.srv.posts.length, 1)
+  assert.equal(w.sent.filter(m => m.LINK != null).length, 1)
+  await frames(w, 10, ['pb-1', 'pb-2'])  // the watch's next exchange sends every unsent one again
+  const next = w.s.onMessage(syncMsg(10, 2))
+  await tick()
+  assert.deepEqual(w.srv.posts[1].body.events.map(e => e.id), ['pb-1', 'pb-2'])
+  w.srv.ok([], SNAP)
+  await next
+})
+
+test('stale_answer_not_sent_after_unpair', async () => {
+  const w = watch(PAIRED)
+  w.gate.mode = 'hold'
+  const ready = w.s.onReady()  // its status waits for the watch
+  const done = w.s.onMessage(syncMsg(1, 0))
+  await tick()
+  w.srv.ok([], SNAP)
+  await tick()
+  await w.s.unpair()
+  w.gate.mode = null
+  while (w.gate.held.length) w.gate.held.shift()()
+  await ready
+  await done
+  await tick()
+  // the status queued before Unpair went out as it was (it was current when sent); nothing of
+  // exchange 1 did, and Unpair's status came after
+  assert.equal(w.sent.filter(m => m.BATCH === 1).length, 0)
+  assert.deepEqual(w.sent[w.sent.length - 1], { BATCH: 0, LINK: 0, PAIR: 0 })
+})
+
+test('deadline_counts_from_arrival', async () => {
+  const w = watch(PAIRED)
+  const one = w.s.onMessage(syncMsg(1, 0))
+  await tick()
+  const two = w.s.onMessage(syncMsg(2, 0))  // waits behind 1
+  w.clock.t += 26000
+  w.srv.ok([], SNAP)
+  await one
+  await two
+  await tick()
+  assert.equal(w.srv.posts.length, 1)  // 2 was over before its turn came
+  assert.deepEqual(w.sent, [])
+})
+
+test('send_that_fails_or_never_answers_does_not_wedge', async () => {
+  const w = watch(PAIRED)
+  w.gate.mode = 'fail'
+  const one = w.s.onMessage(syncMsg(1, 0))
+  await tick()
+  w.srv.ok([], SNAP)
+  await one
+  assert.deepEqual(w.sent, [])  // the first message failed: nothing after it
+  w.gate.mode = 'never'
+  const two = w.s.onMessage(syncMsg(2, 0))
+  await tick()
+  w.srv.ok([], SNAP)
+  await two  // released after the send timeout
+  w.gate.mode = null
+  const three = w.s.onMessage(syncMsg(3, 0))
+  await tick()
+  w.srv.ok([], SNAP)
+  await three
+  assert.deepEqual(w.sent[0], { BATCH: 3, LINK: 1, PAIR: 7 })
+  assert.deepEqual(w.sent[w.sent.length - 1], { BATCH: 3, ACK: '' })
+})
+
+test('unpair_during_redeem_wins', async () => {
+  const w = watch({})
+  const paired = w.s.pair('gym.example.com', 'CODE12', 'Pebble')
+  await tick()
+  await w.s.unpair()
+  w.srv.answer({ status: 200, text: JSON.stringify({ token: 'tok2', name: 'Doug' }) })
+  assert.equal(await paired, false)
+  assert.equal(w.st.getItem('og_token'), null)
+  assert.equal(w.s.status().paired, false)
+  assert.equal(w.sent.filter(m => m.LINK === 1).length, 0)
+})
+
+test('newest_pair_wins', async () => {
+  const w = watch({})
+  const a = w.s.pair('a.example.com', 'AAA', 'Pebble')
+  const b = w.s.pair('b.example.com', 'BBB', 'Pebble')
+  await tick()
+  w.srv.answerLast({ status: 200, text: JSON.stringify({ token: 'tokB', name: 'B' }) })
+  assert.equal(await b, true)
+  w.srv.answer({ status: 200, text: JSON.stringify({ token: 'tokA', name: 'A' }) })
+  assert.equal(await a, false)
+  assert.equal(w.st.getItem('og_token'), 'tokB')
+  assert.equal(w.st.getItem('og_server'), 'https://b.example.com')
 })

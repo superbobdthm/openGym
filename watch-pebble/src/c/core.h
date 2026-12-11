@@ -29,6 +29,10 @@
 
 enum { MODE_REPS = 0, MODE_TIME = 1, MODE_CARDIO = 2 };
 enum { SET_DONE = 1, SET_WARMUP = 2, SET_SIDES = 4, SET_L_DONE = 8, SET_R_DONE = 16 };
+// Marks in the live workout only (never in plan bytes: the decoder refuses them): the watch's own edit
+// of the whole row, or of one side, is in it. A later edit of the watch to the same place follows it,
+// whatever the phone's stamp, which was already weighed against the first.
+enum { SET_MINE = 32, SET_MINE_L = 64, SET_MINE_R = 128 };
 enum { HAS_W = 1, HAS_R = 2, HAS_SEC = 4, HAS_HR = 8 };  // set values and event fields
 enum { EX_BODYWEIGHT = 1, EX_ASSISTED = 2, EX_PER_SIDE = 4, EX_HAS_BEST = 8, EX_PHONE_ONLY = 16 };
 enum { WK_PHONE_ONLY = 1 };
@@ -266,7 +270,9 @@ void core_outbox_counts(const CorePersist *p, const CoreOutboxHeader *h, int *un
 // when its workout is neither the phone's nor the watch's own running one. A watch Start the plan
 // shows is adopted (its keys moved, the session saved before the Start is let go of). Ends in the
 // outbox go into the session's ring first. Confirmed events at the front are let go of. Returns how
-// many it marked.
+// many it marked, or -1 when a write failed: the plan holding the evidence must then be confirmed
+// against again (core_reconcile) before another replaces it. A watch Start whose workout the plan
+// lists as discarded goes into the ended ring too.
 int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePlan *plan, CoreSession *ss);
 // Every Finish and Discard in the outbox into the session's ring of ended workouts; true when that
 // changed it (then the caller saves the session). At launch, before the overlay.
@@ -353,20 +359,29 @@ void core_link_cancel(CoreLink *l);  // Back on "Asking your phone…": anything
 // LK_* bits. A message of another exchange returns 0 and changes nothing; a part again is ignored; a
 // part out of order, of more than CORE_PART_MAX bytes, or more than CORE_PARTS_MAX parts fails it.
 int core_link_on_message(CoreLink *l, const CoreMsg *m);
-int core_link_plan_use(const CoreLink *l);  // USE_*, for the assembled plan
+// USE_*, for the assembled plan; USE_BAD as well once the outbox's pairing is no longer the exchange's,
+// or while the pairing question is up.
+int core_link_plan_use(const CoreLink *l, const CoreOutboxHeader *h, const CoreSession *ss);
 // How many of the events sent match the start of `csv`, in order: only once the plan was taken
-// (plan_ok) and while the outbox's pairing and first unsent position are still those of the start.
-// The exchange is over after it, so an ACK again settles nothing.
-int core_link_settle(CoreLink *l, const CoreOutboxHeader *h, const char *csv);
+// (plan_ok) and while the outbox's pairing and first unsent position are still those of the start,
+// with no pairing question up. The exchange is over after it, so an ACK again settles nothing.
+int core_link_settle(CoreLink *l, const CoreOutboxHeader *h, const CoreSession *ss, const char *csv);
 bool core_link_expired(const CoreLink *l, uint32_t now);
 
 // A sync's plan, taken in the app's order. core_plan_install: checked, stored, decoded into *plan
 // (false, with *plan and storage as they were, when the bytes do not hold or the store fails); the
 // app then frees the assembly buffer before core_plan_show: the outbox confirmed against the phone's
-// workout, the overlay, the session moved to the live workout and saved. Returns the transition.
+// workout, the overlay, the session moved to the live workout and saved. Returns the transition;
+// *confirmed false when the confirm could not write everything (then core_reconcile before the next
+// exchange, so the evidence in the stored plan is used before a new plan replaces it).
 bool core_plan_install(const CorePersist *p, const uint8_t *bytes, size_t len, CorePlan *plan);
 int core_plan_show(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, CorePlan *plan, int *live,
-                   const char *old_wid, CoreOwnTemplate own_template, void *ctx);
+                   const char *old_wid, CoreOwnTemplate own_template, void *ctx, bool *confirmed);
+// What a launch does with the header and session loaded: the outbox's ends into the session, the
+// stored plan decoded into *plan (through buf, `cap` bytes), the outbox confirmed against it, the
+// overlay, the session moved to the live workout. False when a write failed: try again later.
+bool core_reconcile(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, CorePlan *plan, int *live,
+                    uint8_t *buf, size_t cap, CoreOwnTemplate own_template, void *ctx);
 // A pick's plan: its template stored as the own template (no Start yet) and shown as plan->template_;
 // nothing else of it is taken. False while the watch's own workout runs (its template is still in
 // use), or when the bytes hold no template, or the store fails.
