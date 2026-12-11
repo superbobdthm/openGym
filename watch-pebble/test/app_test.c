@@ -16,6 +16,8 @@ bool fake_connected;
 #include "../src/c/store.c"
 #include "../src/c/link.c"
 #include "../src/c/app.c"
+#include "../src/c/screen.c"
+#include "../src/c/fmt.c"
 
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { failures++; printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
@@ -959,6 +961,261 @@ TEST(old_layout_not_blessed_until_cleared) {
   CHECK(app_get()->h.pair == 0 && app_needs_pairing());  // nothing of the old layout was read
 }
 
+
+// --- Task 8: the screens' decisions (screen.c) and the pick's state
+
+static uint32_t sel_on(int ei) {  // select entry ei's set to do, as the screen keeps it
+  const CoreWorkout *w = &app_get()->plan->workout;
+  int si = core_set_index(w, &app_get()->ss, ei, -1);
+  app_get()->ss.sel_row = core_row_key(w, ei, si);
+  return app_get()->ss.sel_row;
+}
+
+TEST(start_kinds) {
+  paired(7, "plan-asleep");
+  CHECK(screen_start_kind() == START_ROUTINE);
+  fresh();
+  paired(7, "plan-active");
+  CHECK(screen_start_kind() == START_CONTINUE);
+  fresh();
+  paired(7, "plan-restday");
+  CHECK(screen_start_kind() == START_NONE);
+  CHECK(screen_others_count() == 3);  // the other routines are still offered
+  fresh();
+  paired(7, "plan-asleep");
+  js_status(0, LINK_OK, 9);  // a new pairing, its plan not here yet
+  CHECK(screen_start_kind() == START_SYNCING);
+}
+
+TEST(start_select_starts_today) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(screen_start_select());
+  CHECK(app_get()->live == LIVE_OWN && strcmp(app_get()->plan->workout.name, template_name("plan-asleep")) == 0);
+  CHECK(screen_start_kind() == START_CONTINUE);
+  CHECK(screen_start_select());  // Continue: to the set, nothing new started
+  CHECK(app_get()->unsent_other == 1);
+}
+
+TEST(others_grouped_by_folder) {
+  paired(7, "plan-asleep");
+  CorePlan *p = app_get()->plan;
+  snprintf(p->others[0].folder, sizeof p->others[0].folder, "B");
+  snprintf(p->others[1].folder, sizeof p->others[1].folder, "A");
+  snprintf(p->others[2].folder, sizeof p->others[2].folder, "B");
+  CHECK(screen_others_count() == 3);
+  CHECK(screen_other_at(0) == 0 && screen_other_at(1) == 2 && screen_other_at(2) == 1);
+}
+
+TEST(pick_waits_for_running_sync) {
+  paired(7, "plan-asleep");
+  app_sync();  // a sync on its way, unanswered
+  CHECK(app_get()->link.active);
+  app_pick(PICK_RIDS);
+  CHECK(app_get()->pick == PICK_WAITING);  // not "Busy"
+  js_sync("plan-asleep", 7, -1);
+  fake_advance(500);  // the pick goes once the sync is over
+  CHECK(app_get()->pick == PICK_ASKING && app_get()->link.active);
+  js_pick("plan-asleep", 7);
+  CHECK(app_get()->pick == PICK_READY && app_get()->picked);
+  CHECK(strcmp(app_get()->plan->template_.name, PICK_NAME) == 0);
+}
+
+TEST(pick_cancelled_answer_changes_nothing) {
+  paired(7, "plan-asleep");
+  app_pick(PICK_RIDS);
+  CHECK(app_get()->pick == PICK_ASKING);
+  app_pick_cancel();
+  CHECK(app_get()->pick == PICK_IDLE && !app_get()->link.active);
+  js_pick("plan-asleep", 7);  // too late
+  CHECK(!app_get()->picked && strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+  app_sync();
+  app_pick(PICK_RIDS);
+  app_pick_cancel();  // waiting behind the sync: just forgotten
+  CHECK(app_get()->pick == PICK_IDLE);
+  js_sync("plan-asleep", 7, -1);
+  fake_advance(500);
+  CHECK(!app_get()->link.active);
+}
+
+TEST(pick_changed_or_failed_said) {
+  paired(7, "plan-asleep");
+  app_pick(PICK_RIDS);
+  uint32_t b = last_exchange();
+  phone_takes_all();
+  js_status(b, LINK_OK, 7);
+  in_begin(b);
+  in_int(MESSAGE_KEY_PICKED, 0);
+  in_deliver();
+  CHECK(app_get()->pick == PICK_CHANGED);
+  fake_connected = false;
+  app_pick(PICK_RIDS);
+  CHECK(app_get()->pick == PICK_FAILED);
+}
+
+TEST(set_shows_the_open_row) {
+  paired(7, "plan-active");
+  CHECK(screen_set()->ei == app_get()->plan->workout.cur);  // nothing selected: the phone's exercise
+  sel_on(0);
+  const SetView *v = screen_set();
+  CHECK(v->kind == SET_ROW && v->ei == 0 && v->si == 1);  // the bench press's first set is done
+  CHECK(v->set_no == 2 && v->set_of == 2 && v->focus == BOX_W && v->has == (BOX_W | BOX_R));
+  const CoreSet *row = &app_get()->plan->workout.entries[0].sets[1];
+  CHECK(v->w == row->w && v->r == row->r);
+}
+
+TEST(set_turn_then_log_moves_on) {
+  paired(7, "plan-active");
+  sel_on(0);
+  const SetView *v = screen_set();
+  int32_t w0 = v->w;
+  screen_set_turn(1);
+  screen_set_turn(1);
+  CHECK(screen_set()->w == core_step_weight(w0, app_get()->plan->workout.entries[0].step, UNIT_KG, 2));
+  screen_set_switch();
+  CHECK(screen_set()->focus == BOX_R);
+  int r0 = screen_set()->r;
+  screen_set_turn(-1);
+  int32_t w = screen_set()->w;
+  CHECK(screen_set_select() == OB_OK);
+  const CoreSet *row = &app_get()->plan->workout.entries[0].sets[1];
+  CHECK((row->flags & SET_DONE) && row->w == w && row->r == r0 - 1);
+  app_get()->plan->workout.entries[1].sets[0].flags &= (uint8_t)~SET_L_DONE;  // the fixture's L is done
+  v = screen_set();
+  CHECK(v->ei == 1 && v->side == SIDE_L && v->focus == BOX_W);  // the lunge, left first
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(screen_set()->ei == 1 && screen_set()->side == SIDE_R);  // then right, no other exercise between
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(screen_set()->ei == 2);
+}
+
+TEST(set_superset_partner_and_lb) {
+  paired(7, "plan-active");
+  const CoreWorkout *w = &app_get()->plan->workout;
+  sel_on(3);
+  CHECK(screen_set()->ei == 3 && screen_set()->partner == 4);
+  sel_on(2);  // the lb exercise moves on its own grid
+  int32_t w0 = screen_set()->w;
+  screen_set_turn(1);
+  CHECK(screen_set()->w == core_step_weight(w0, w->entries[2].step, UNIT_LB, 1));
+}
+
+TEST(set_hold_logs_seconds) {
+  paired(7, "plan-active");
+  sel_on(5);
+  const SetView *v = screen_set();
+  CHECK(v->kind == SET_ROW && v->has == BOX_S && v->focus == BOX_S);
+  CHECK(screen_hold_begin());
+  CHECK(screen_hold_stop(42) == OB_OK);
+  const CoreSet *row = &app_get()->plan->workout.entries[5].sets[0];
+  CHECK((row->flags & SET_DONE) && row->sec == 42);
+}
+
+TEST(set_cardio_passed_over) {
+  paired(7, "plan-active");
+  sel_on(6);
+  CHECK(screen_set()->kind == SET_PHONE);
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(core_is_passed(&app_get()->ss, &app_get()->plan->workout, 6));
+  CHECK(screen_set()->ei != 6);
+}
+
+TEST(set_skip_moves_on) {
+  paired(7, "plan-active");
+  sel_on(0);
+  CHECK(screen_set()->ei == 0);
+  CHECK(screen_set_skip() == OB_OK);
+  CHECK(screen_set()->ei == 1);  // Skip set advances with si = -1 (Task 1 note)
+  CHECK(app_get()->unsent_sets == 0);  // nothing logged
+  sel_on(1);  // the lunge, its right side up: Skip set passes the whole row, not to its other side
+  CHECK(screen_set()->side == SIDE_R);
+  CHECK(screen_set_skip() == OB_OK);
+  CHECK(screen_set()->ei == 2 && app_get()->unsent_sets == 0);
+}
+
+TEST(set_edit_kept_through_a_sync) {
+  paired(7, "plan-active");
+  screen_set();
+  screen_set_turn(3);
+  int32_t w = screen_set()->w;
+  app_sync();
+  js_sync("plan-active", 7, -1);  // the workout rebuilt in place
+  CHECK(screen_set()->w == w);
+}
+
+// A sync replaces the workout between drawing a set and Select: nothing is logged against the wrong
+// workout or row.
+TEST(set_select_after_workout_swapped) {
+  paired(7, "plan-active");
+  screen_set();
+  app_sync();
+  js_sync("plan-other", 7, -1);  // the phone now runs another workout
+  int before = app_get()->unsent_sets;
+  CHECK(screen_set_select() == SCREEN_GONE);
+  CHECK(app_get()->unsent_sets == before);
+}
+
+TEST(set_select_after_row_done_on_phone) {
+  paired(7, "plan-active");
+  sel_on(0);
+  const SetView *v = screen_set();
+  CHECK(v->ei == 0 && v->si == 1);
+  // the phone ticks that row meanwhile
+  app_get()->plan->workout.entries[0].sets[1].flags |= SET_DONE;
+  int before = app_get()->unsent_sets;
+  CHECK(screen_set_select() == SCREEN_MOVED);
+  CHECK(app_get()->unsent_sets == before);
+  CHECK(screen_set()->ei == 1);
+}
+
+TEST(hold_stop_after_workout_swapped) {
+  paired(7, "plan-active");
+  sel_on(5);
+  screen_set();
+  CHECK(screen_hold_begin());
+  app_sync();
+  js_sync("plan-other", 7, -1);
+  CHECK(screen_hold_stop(30) == SCREEN_GONE);
+}
+
+TEST(fmt_lines) {
+  char b[64];
+  SetView v;
+  memset(&v, 0, sizeof v);
+  v.set_no = 2;
+  v.set_of = 4;
+  v.side = SIDE_L;
+  fmt_set_line(b, sizeof b, &v);
+  CHECK(strcmp(b, "Set 2 of 4  Left") == 0);
+  v.set_no = 0;
+  v.side = SIDE_NONE;
+  fmt_set_line(b, sizeof b, &v);
+  CHECK(strcmp(b, "Warm-up") == 0);
+  fmt_clock(b, sizeof b, 65);
+  CHECK(strcmp(b, "1:05") == 0);
+  paired(7, "plan-active");
+  fake_connected = false;
+  sel_on(0);
+  screen_set();  // drawn: Select acts on what the screen showed
+  CHECK(screen_set_select() == OB_OK);
+  fmt_waiting(b, sizeof b);
+  CHECK(strcmp(b, "1 set waiting to sync") == 0);
+  for (int i = 0; i < S_COUNT; i++) CHECK(fmt_str((StrId)i)[0] && !strstr(fmt_str((StrId)i), "\xe2\x80\x94"));  // no em dash
+}
+
+TEST(set_all_done) {
+  paired(7, "plan-active");
+  for (int k = 0; k < 40 && screen_set()->kind != SET_ALL_DONE; k++) {
+    if (screen_set()->kind == SET_ROW && screen_set()->has == BOX_S) {
+      screen_hold_begin();
+      CHECK(screen_hold_stop(10) == OB_OK);
+    } else {
+      CHECK(screen_set_select() == OB_OK);
+    }
+  }
+  CHECK(screen_set()->kind == SET_ALL_DONE);
+}
+
 int main(void) {
   RUN(gate_pair_then_plan);
   RUN(gate_relaunch_shows_plan_before_sync);
@@ -984,6 +1241,24 @@ int main(void) {
   RUN(pick_claim_survives_a_phone_workout);
   RUN(own_workout_kept_when_its_template_read_fails);
   RUN(failed_plan_save_keeps_summary_and_says_so);
+  RUN(start_kinds);
+  RUN(start_select_starts_today);
+  RUN(others_grouped_by_folder);
+  RUN(pick_waits_for_running_sync);
+  RUN(pick_cancelled_answer_changes_nothing);
+  RUN(pick_changed_or_failed_said);
+  RUN(set_shows_the_open_row);
+  RUN(set_turn_then_log_moves_on);
+  RUN(set_superset_partner_and_lb);
+  RUN(set_hold_logs_seconds);
+  RUN(set_cardio_passed_over);
+  RUN(set_skip_moves_on);
+  RUN(set_edit_kept_through_a_sync);
+  RUN(set_select_after_workout_swapped);
+  RUN(set_select_after_row_done_on_phone);
+  RUN(hold_stop_after_workout_swapped);
+  RUN(set_all_done);
+  RUN(fmt_lines);
   RUN(failed_last_session_save_same_after_relaunch);
   RUN(launch_short_of_memory_reconciles_before_next_exchange);
   RUN(own_workout_kept_when_plan_comes_short_of_memory);

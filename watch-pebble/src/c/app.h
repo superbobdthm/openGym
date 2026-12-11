@@ -12,7 +12,8 @@ typedef struct {
   bool unconfirmed;    // the last confirm could not write: done again before the next exchange
   bool again;          // a sync was asked for while one ran
   bool picked;         // plan->template_ came from a pick: its bytes wait in the own-template slot
-  bool paused;         // test menu only: no exchange begins (sets queue up, as with the phone away)
+  int pick;            // PICK_*: a routine asked of the phone, and how that went
+  char pick_rids[CORE_RIDS_LEN];
   int js;              // the phone half's last status (LINK_*), or -1 before it said anything
   uint32_t js_pair;    // the pairing it named
   int transition;      // what became of the live workout at the last plan (core_plan_transition)
@@ -20,6 +21,15 @@ typedef struct {
   int unsent_sets, unsent_other, accepted;  // for the waiting line, counted at each change
   char note[48];       // the last thing worth telling ("3 settled", "No answer from your phone")
 } App;
+
+enum {
+  PICK_IDLE = 0,
+  PICK_WAITING,   // asked while a sync was on its way: goes as soon as that one is over
+  PICK_ASKING,    // "Asking your phone..."
+  PICK_READY,     // its template is shown, ready to start
+  PICK_CHANGED,   // "That routine changed on your phone"
+  PICK_FAILED,    // "Needs your phone" (no phone, no answer, or it could not be taken)
+};
 
 App *app_get(void);
 enum { APP_OK = 0, APP_NO_MEMORY = 1, APP_NO_STORAGE = 2 };
@@ -33,7 +43,10 @@ bool app_needs_pairing(void);  // "Pair me": not paired, and nothing from a phon
 int app_record(CoreEvent *ev);
 bool app_start(void);              // the plan's template as a new workout started on the watch
 void app_sync(void);               // an exchange now, or right after the one under way
-void app_pick(const char *rids);   // ask the phone for that routine as the template
+void app_pick(const char *rids);   // ask the phone for that routine as the template (PICK_*)
+void app_pick_cancel(void);        // Back on "Asking your phone...": a late answer changes nothing
+bool app_save_session(void);       // the session as it is now (selection, skips, passes)
+uint32_t app_now(uint16_t *ms);    // the watch's clock: seconds, and the milliseconds
 void app_resolve_prompt(bool send);
 
 // From link.c: a message of JS's (BATCH 0 with LINK is a status nobody asked for); the exchange's

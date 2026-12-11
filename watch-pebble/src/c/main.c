@@ -6,23 +6,41 @@
 #include <pebble.h>
 #include "app.h"
 #include "link.h"
+#include "screen.h"
 #include "ui.h"
 
 static Window *s_error;
 static TextLayer *s_error_text;
 
-// The screen that fits the state on top: "Pair me" or the debug menu. A new screen goes on before
-// the old one comes off, so the stack is never empty (that would close the app).
+void ui_heap(const char *where) {
+  APP_LOG(APP_LOG_LEVEL_INFO, "heap free %d (%s)", (int)heap_bytes_free(), where);
+}
+
+// The screens that fit the state: "Pair me" alone, or Start at the bottom with Set over it when the
+// owner opened it, and the pairing question over everything while it is open. A new screen goes on
+// before the old one comes off, so the stack is never empty (that would close the app).
 void ui_refresh(void) {
-  if (!app_get()->plan) return;
+  App *a = app_get();
+  if (!a->plan) return;
   if (app_needs_pairing()) {
     if (!ui_pair_shown()) ui_pair_push();
-    ui_debug_remove();
-  } else {
-    if (!ui_debug_shown()) ui_debug_push();
-    else ui_debug_reload();
-    ui_pair_remove();
+    ui_prompt_remove();
+    ui_set_remove();
+    return;
   }
+  if (!ui_start_shown()) ui_start_push();
+  ui_pair_remove();
+  // Set stays only while a workout runs (else Start shows why). Not screen_set() here: that marks a
+  // view as drawn, and Select acts on what was drawn.
+  if (ui_set_shown() && !core_live_running(a->live)) ui_set_remove();
+  if (a->ss.prompt) {
+    if (!ui_prompt_shown()) ui_prompt_push();
+    else ui_prompt_reload();
+  } else {
+    ui_prompt_remove();
+  }
+  ui_start_reload();
+  ui_set_reload();
 }
 
 static void error_screen(const char *text) {
@@ -46,6 +64,9 @@ static void init(void) {
                                      : "Not enough memory to open openGym.");
     return;
   }
+  // PEBBLE: on the Time 2, opt in to the system's touch navigation: a tap on a MenuLayer row is a
+  // Select on it (Start's routines). The Set and Hold screens take taps themselves (touch_service).
+  app_touch_navigation_enable(true);
   ui_refresh();
   link_init();  // last: JS's first status may come at once and needs everything above
 }

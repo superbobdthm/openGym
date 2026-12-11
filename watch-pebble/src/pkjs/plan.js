@@ -69,6 +69,7 @@ function utf8 (s, max) {
   }
   return out
 }
+// The watch's system fonts have no × (U+00D7): last time's "55×8" goes as "55x8".
 const textOf = (s, max) => (s == null ? '' : bytesText(utf8(s, max)))
 // Back to a JS string (the view holds strings already cut, so encoding them again changes nothing).
 function bytesText (b) {
@@ -130,7 +131,7 @@ function entryView (e, workoutUnit, groups) {
   }
   const sets = Array.isArray(e.sets) ? e.sets : []
   return {
-    exId: exId, name: textOf(e.name, LEN.name), last: textOf(e.last, LEN.last), mode: mode, flags: flags,
+    exId: exId, name: textOf(e.name, LEN.name), last: textOf(e.last == null ? e.last : String(e.last).replace(/\u00d7/g, 'x'), LEN.last), mode: mode, flags: flags,
     unit: (e.unit === 'lb' || e.unit === 'kg' ? e.unit : workoutUnit) === 'lb' ? 1 : 0,
     group: group, restSec: int(num(e.restSec)), step: hund(num(e.step)),
     bestW: b && flags & 8 ? hund(num(b.w)) : 0, bestR: b && flags & 8 ? int(num(b.r)) : 0, bestSec: b && flags & 8 ? int(num(b.sec)) : 0,

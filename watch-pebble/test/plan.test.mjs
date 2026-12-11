@@ -70,6 +70,12 @@ test('layout_reads_back', () => {
   assert.equal(p.template.rids, 'r-pt')
 })
 
+// The watch's system fonts have no multiplication sign: "55×8" drew as a box (Task 8 emulator run).
+test('last_time_uses_x_the_fonts_have', () => {
+  const p = decode(planFromSnapshot(snapText('active'), OPTS))
+  assert.equal(p.workout.entries[7].last, '55x8, 57.5x6')
+})
+
 test('long_ids_never_cut', () => {
   const snap = JSON.parse(snapText('active'))
   snap.active.entries[0].sets[0].sid = 'a'.repeat(20)

@@ -114,6 +114,28 @@ TEST(next_superset_turn) {
   CHECK(rest);
 }
 
+// The set screen names the superset member whose turn comes next (Task 8).
+TEST(partner_in_superset) {
+  make(4, 1);
+  W.entries[1].group = 1;
+  W.entries[2].group = 1;
+  W.entries[3].group = 1;
+  CHECK(core_partner(&W, 1) == 2);
+  CHECK(core_partner(&W, 2) == 3);
+  CHECK(core_partner(&W, 3) == 1);  // the last member's turn goes back to the first
+}
+
+TEST(partner_none_outside_group) {
+  make(4, 1);
+  W.entries[0].group = 1;
+  W.entries[1].group = 2;
+  W.entries[2].group = 1;
+  CHECK(core_partner(&W, 0) == -1);  // group 1 alone here: entry 2 is another run
+  CHECK(core_partner(&W, 1) == -1);
+  CHECK(core_partner(&W, 3) == -1);  // no group
+  CHECK(core_partner(&W, -1) == -1 && core_partner(&W, 4) == -1);
+}
+
 TEST(next_after_last_is_finish) {
   make(2, 1);
   done(0, 0); done(1, 0);
@@ -639,7 +661,7 @@ TEST(plan_decode_active) {
   CHECK(w->n_entries == 8 && w->more_entries == 0);
   CoreEntry *e = w->entries;
   ENTRY_IS(e[0], "0025", "Barbell Bench Press", MODE_REPS, EX_HAS_BEST, UNIT_KG, 0, 120, 125, 2);
-  CHECK(strcmp(e[0].last, "55\xc3\x97" "8, 57.5\xc3\x97" "6") == 0);
+  CHECK(strcmp(e[0].last, "55x8, 57.5x6") == 0);
   CHECK(e[0].best_w == 5750 && e[0].best_r == 6 && e[0].best_sec == 0);
   SET_IS(e[0].sets[0], "s1", 1800000050000ull, SET_DONE, HAS_W | HAS_R, 6000, 8, 0);
   SET_IS(e[0].sets[1], "s2", 0, 0, HAS_W | HAS_R, 6000, 8, 0);
@@ -1839,6 +1861,8 @@ int main(void) {
   RUN(next_same_exercise_then_rest);
   RUN(next_per_side_no_rest);
   RUN(next_superset_turn);
+  RUN(partner_in_superset);
+  RUN(partner_none_outside_group);
   RUN(next_after_last_is_finish);
   RUN(next_tail_superset_wraps_to_earlier);
   RUN(next_separated_equal_groups_are_separate);

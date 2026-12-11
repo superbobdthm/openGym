@@ -89,6 +89,15 @@ static int first_open(const CoreWorkout *w, const CoreSession *ss, int from, int
   return -1;
 }
 
+int core_partner(const CoreWorkout *w, int ei) {
+  if (ei < 0 || ei >= w->n_entries || !w->entries[ei].group) return -1;
+  int g = w->entries[ei].group, lo = ei, hi = ei;
+  while (lo > 0 && w->entries[lo - 1].group == g) lo--;
+  while (hi + 1 < w->n_entries && w->entries[hi + 1].group == g) hi++;
+  if (hi == lo) return -1;
+  return ei < hi ? ei + 1 : lo;
+}
+
 int core_next(const CoreWorkout *w, const CoreSession *ss, int ei, int si, bool *rest) {
   *rest = false;
   if (ei < 0 || ei >= w->n_entries) return w->cur;

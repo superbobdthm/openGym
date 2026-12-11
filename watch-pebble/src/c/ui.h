@@ -1,16 +1,29 @@
-// ui.h: the screens. Task 7 has two: Pair me, and a debug menu (Task 8 replaces it with Start).
+// ui.h: the screens. Each draws what screen.c says and calls it on a button; main.c's ui_refresh
+// decides which is on top.
 #pragma once
 #include <pebble.h>
 
 #define UI_ACCENT GColorSpringBud  // the openGym lime, as near as the Pebble's 64 colours come
+#define UI_QUIET GColorLightGray
+#define UI_TILE GColorDarkGray
 
-void ui_refresh(void);  // the right screen on top, redrawn (main.c)
+void ui_refresh(void);            // the right screen on top, redrawn (main.c)
+void ui_heap(const char *where);  // logs the free heap (main.c)
 
 void ui_pair_push(void);
 void ui_pair_remove(void);
 bool ui_pair_shown(void);
 
-void ui_debug_push(void);
-void ui_debug_remove(void);
-void ui_debug_reload(void);
-bool ui_debug_shown(void);
+void ui_start_push(void);
+void ui_start_reload(void);
+bool ui_start_shown(void);
+
+void ui_set_push(void);
+void ui_set_remove(void);
+void ui_set_reload(void);
+bool ui_set_shown(void);
+
+void ui_prompt_push(void);
+void ui_prompt_remove(void);
+void ui_prompt_reload(void);
+bool ui_prompt_shown(void);

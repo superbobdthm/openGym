@@ -179,9 +179,9 @@ int app_init(void) {
   }
   if (!core_session_load(&STORE, &s_app.ss)) memset(&s_app.ss, 0, sizeof s_app.ss);
 #ifdef OG_DEMO
-  // The demo plan (snap-active, pairing 7) when nothing else is stored: the screens without a phone.
-  uint8_t probe[8];
-  if (core_plan_load(&STORE, probe, sizeof probe) == 0 && core_plan_store(&STORE, DEMO_PLAN, sizeof DEMO_PLAN))
+  // The demo plan (snap-active, pairing 7) when no plan is stored: the screens without a phone. (A
+  // load into a small probe always failed for a real plan, so it overwrote one: Task 7 review N.)
+  if (!persist_exists(KEY_PLAN_PTR) && core_plan_store(&STORE, DEMO_PLAN, sizeof DEMO_PLAN))
     core_pair_heard(&STORE, &s_app.h, &s_app.ss, 7);
 #endif
   s_app.picked = true;  // a pick from before the close, if there is one: reconcile puts it back
@@ -273,9 +273,11 @@ static void on_expiry(void *data) {
   app_changed();
 }
 
+static void start_pick(void);
 static void next_sync(void *data) {
   s_next = NULL;
-  app_sync();
+  if (s_app.pick == PICK_WAITING) start_pick();  // a pick asked during the sync goes first
+  else app_sync();
 }
 
 // The exchange has ended, one way or another.
@@ -286,19 +288,16 @@ static void link_over(void) {
     app_timer_cancel(s_expiry);
     s_expiry = NULL;
   }
-  if (s_app.again && !s_next) {
-    s_app.again = false;
+  // a pick's exchange that ended with no answer taken: no phone, no answer, a failed send
+  if (s_app.link.kind == XCH_PICK && s_app.pick == PICK_ASKING) s_app.pick = PICK_FAILED;
+  if ((s_app.again || s_app.pick == PICK_WAITING) && !s_next)
     s_next = app_timer_register(200, next_sync, NULL);  // after this callback returns
-  }
+  if (s_app.pick != PICK_WAITING) s_app.again = false;  // else the sync comes after the pick
 }
 
 static bool begin(bool pick) {
   if (s_app.link.active) {
     if (!pick) s_app.again = true;
-    return false;
-  }
-  if (s_app.paused) {
-    note("Syncing paused");
     return false;
   }
   // PEBBLE: no Bluetooth link to the phone means no exchange: nothing is numbered or written for it.
@@ -331,15 +330,35 @@ void app_sync(void) {
   app_changed();
 }
 
-void app_pick(const char *rids) {
-  if (s_app.link.active) {
-    note("Busy, try again in a moment");
+static void start_pick(void) {
+  if (!begin(true)) {
+    s_app.pick = PICK_FAILED;
     return;
   }
-  if (!begin(true)) return;
-  link_send_pick(rids);
+  s_app.pick = PICK_ASKING;
+  link_send_pick(s_app.pick_rids);
+}
+
+void app_pick(const char *rids) {
+  snprintf(s_app.pick_rids, sizeof s_app.pick_rids, "%s", rids);
+  if (s_app.link.active) s_app.pick = PICK_WAITING;  // after the exchange under way
+  else start_pick();
   app_changed();
 }
+
+void app_pick_cancel(void) {
+  if (s_app.pick == PICK_ASKING && s_app.link.active && s_app.link.kind == XCH_PICK) {
+    s_app.pick = PICK_IDLE;
+    core_link_cancel(&s_app.link);
+    link_over();
+  }
+  s_app.pick = PICK_IDLE;
+  app_changed();
+}
+
+bool app_save_session(void) { return core_session_save(&STORE, &s_app.ss); }
+
+uint32_t app_now(uint16_t *ms) { return now_s(ms); }
 
 void app_on_send_failed(uint32_t batch) {
   if (!s_app.link.active || s_app.link.batch != batch) return;
@@ -468,6 +487,7 @@ void app_on_plan(void) {
       // started, the earlier pick if it is still there, else the plan's own (review R3). Until that is
       // known (short of memory) no Start is offered (Task 7 fixes review R3).
       else if (s_app.picked && !reconcile()) s_app.plan->flags &= (uint8_t)~PLAN_HAS_TEMPLATE;
+      if (s_app.pick == PICK_ASKING) s_app.pick = took ? PICK_READY : PICK_FAILED;
       APP_LOG(APP_LOG_LEVEL_INFO, "pick %s: '%s'", took ? "taken" : "refused", s_app.plan->template_.name);
       note(took ? "Routine ready to start" : "Couldn't take that routine");
       break;
@@ -514,7 +534,10 @@ void app_on_message(const CoreMsg *m) {
   }
   if (r & LK_PLAN_READY) app_on_plan();
   if (r & LK_ACK) app_on_ack(m->ack);
-  if (r & LK_PICK_MISSING) note("That routine changed on your phone");
+  if (r & LK_PICK_MISSING) {
+    note("That routine changed on your phone");
+    if (s_app.pick == PICK_ASKING) s_app.pick = PICK_CHANGED;
+  }
   if ((r & LK_FAILED) && !(r & LK_STATUS)) note("Sync failed");
   if (r && !l->active) link_over();
   if (r) app_changed();

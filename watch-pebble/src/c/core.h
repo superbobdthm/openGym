@@ -189,6 +189,9 @@ int core_set_index(const CoreWorkout *w, const CoreSession *ss, int ei, int pick
 // whether a rest comes first. ei must be a valid entry (else w->cur comes back, no rest); an si
 // outside the rows (-1 after Skip set) never gives the same row's other side a turn.
 int core_next(const CoreWorkout *w, const CoreSession *ss, int ei, int si, bool *rest);
+// The superset member whose turn comes after entry ei (the run of equal groups ei is in, wrapping
+// to its first), or -1 when ei is not in a superset of two or more.
+int core_partner(const CoreWorkout *w, int ei);
 
 // --- Sets, events, summary, heart rate (Task 2) ------------------------------------------------
 

@@ -1,0 +1,77 @@
+// fmt.c: the strings table and the shared formatters (see fmt.h). No em dashes in what the user reads.
+#include "fmt.h"
+#include <stdio.h>
+
+static const char *const STR[S_COUNT] = {
+  [S_CONTINUE] = "Continue workout",
+  [S_USE_PHONE] = "Use your phone for this workout",
+  [S_TODAY] = "Today",
+  [S_PICKED] = "Picked",
+  [S_START] = "Start",
+  [S_START_ON_PHONE] = "Start this one on your phone",
+  [S_START_A_ROUTINE] = "Start a routine on your phone",
+  [S_SYNCING] = "Syncing...",
+  [S_OTHER_ROUTINES] = "Other routines",
+  [S_MORE_ON_PHONE] = "+%d more on your phone",
+  [S_PHONE_ONLY] = "On your phone only",
+  [S_WEEK_STREAK] = "%d week streak",
+  [S_ASKING] = "Asking your phone...",
+  [S_PICK_CHANGED] = "That routine changed on your phone",
+  [S_PICK_FAILED] = "Needs your phone",
+  [S_BACK_TO_CANCEL] = "Back cancels",
+  [S_SET_OF] = "Set %d of %d",
+  [S_WARMUP] = "Warm-up",
+  [S_LEFT] = "Left",
+  [S_RIGHT] = "Right",
+  [S_SUPERSET] = "Then %s",
+  [S_REPS] = "reps",
+  [S_SECONDS] = "seconds",
+  [S_ADDED] = "+%s",
+  [S_LAST_TIME] = "Last: %s",
+  [S_LOG_ON_PHONE] = "Log this one on your phone",
+  [S_SELECT_TO_PASS] = "Select passes it",
+  [S_ALL_DONE] = "All sets done",
+  [S_ALL_DONE_HINT] = "Finish it on your phone",
+  [S_HOLD] = "Hold",
+  [S_STOP] = "Select stops",
+  [S_SKIP_SET] = "Skip set",
+  [S_FULL] = "Watch is full. Open the Pebble app on your phone to sync.",
+  [S_COULDNT_SAVE] = "Couldn't save. Try again.",
+  [S_SKIPS_FULL] = "Too many skipped",
+  [S_UPDATED] = "Updated from your phone",
+  [S_WAITING_SETS] = "%d sets waiting to sync",
+  [S_WAITING_ONE] = "1 set waiting to sync",
+  [S_WAITING] = "Waiting to sync",
+  [S_SENT] = "Sent, waiting for your phone",
+  [S_ALL_SYNCED] = "All synced",
+  [S_PROMPT_SETS] = "%d sets were logged under an earlier pairing. Send them to this account?",
+  [S_PROMPT_ONE] = "1 set was logged under an earlier pairing. Send it to this account?",
+  [S_PROMPT_OTHER] = "A workout was logged under an earlier pairing. Send it to this account?",
+  [S_PROMPT_KEYS] = "Select: send\nHold Down: delete",
+  [S_PROMPT_SURE] = "Delete them for good? Hold Down again.",
+};
+
+const char *fmt_str(StrId id) { return id < S_COUNT && STR[id] ? STR[id] : ""; }
+
+void fmt_waiting(char *buf, size_t n) {
+  App *a = app_get();
+  if (a->unsent_sets == 1) snprintf(buf, n, "%s", fmt_str(S_WAITING_ONE));
+  else if (a->unsent_sets > 1) snprintf(buf, n, fmt_str(S_WAITING_SETS), a->unsent_sets);
+  else if (a->unsent_other > 0) snprintf(buf, n, "%s", fmt_str(S_WAITING));
+  else if (a->accepted > 0) snprintf(buf, n, "%s", fmt_str(S_SENT));
+  else snprintf(buf, n, "%s", fmt_str(S_ALL_SYNCED));
+}
+
+void fmt_clock(char *buf, size_t n, int sec) {
+  if (sec < 0) sec = 0;
+  snprintf(buf, n, "%d:%02d", sec / 60, sec % 60);
+}
+
+void fmt_set_line(char *buf, size_t n, const SetView *v) {
+  const char *side = v->side == SIDE_L ? fmt_str(S_LEFT) : v->side == SIDE_R ? fmt_str(S_RIGHT) : "";
+  if (!v->set_no) snprintf(buf, n, "%s%s%s", fmt_str(S_WARMUP), side[0] ? "  " : "", side);
+  else {
+    int k = snprintf(buf, n, fmt_str(S_SET_OF), v->set_no, v->set_of);
+    if (side[0] && k > 0 && (size_t)k < n) snprintf(buf + k, n - (size_t)k, "  %s", side);
+  }
+}
