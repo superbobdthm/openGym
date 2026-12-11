@@ -23,8 +23,8 @@ openGym is self-hosted: everyone runs their own server, at their own address. Th
 only lets a watch app reach websites it names when it is built, and your server's address
 isn't known until you type it in Settings. So the app has to ask for any website.
 
-The app makes requests only to the server address you enter in Settings: one to pair, and one
-each time it syncs your workouts. It has no other addresses built in, no analytics and no ads.
+The app starts requests only to the server address you enter in Settings: one to pair, and
+one each time it syncs your workouts. It has no other addresses built in, no analytics and no ads.
 
 The optional home-network permission is only needed if your openGym server is on your home
 network (an address like 192.168.1.20 or gym.local).

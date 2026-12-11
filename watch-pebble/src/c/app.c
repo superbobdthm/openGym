@@ -165,6 +165,10 @@ int app_record(CoreEvent *ev) {
   if (r != OB_OK) return r;
   if (ev->type == EV_FINISH || ev->type == EV_DISCARD) core_mark_finished(&s_app.ss, ev->wid);
   s_app.live = core_apply_event(s_app.plan, s_app.live, ev, &s_app.ss, own_tmpl, NULL);
+  // the in-memory template serves this one call only: the sync below may reload the plan, and its
+  // replay must read the Start's saved template (Task 7 fixes review R2)
+  s_start_tmpl = NULL;
+  s_start_wid = NULL;
   if (ev->type == EV_START) core_session_for(&s_app.ss, ev->wid);
   // The event is what counts; a session that could not be saved is put right at the next launch.
   if (!core_session_save(&STORE, &s_app.ss)) APP_LOG(APP_LOG_LEVEL_WARNING, "session not saved");

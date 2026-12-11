@@ -476,6 +476,31 @@ TEST(pick_kept_through_failed_confirm_and_reload) {
   start_is(PICK_NAME, PICK_RIDS);
 }
 
+// The same, but Start is pressed with nothing on its way: the Start's own sync reloads the stored plan
+// in the middle of recording it. The workout shown is still the pick's (Task 7 fixes review R2).
+TEST(start_reload_in_the_middle_keeps_the_pick) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(app_start());
+  CoreEvent ev;
+  core_make_end_event(&ev, EV_DISCARD, app_get()->plan->workout.id, 1800000100, 0);
+  CHECK(app_record(&ev) == OB_OK);
+  fake_connected = true;
+  app_sync();
+  CHECK(js_sync("plan-asleep", 7, -1) == 2);
+  app_pick(PICK_RIDS);
+  js_pick("plan-asleep", 7);
+  app_sync();
+  fake_fail_key = KEY_EVENTS + app_get()->h.first % CORE_OUTBOX_MAX;
+  js_sync("plan-asleep", 7, -1);
+  CHECK(app_get()->unconfirmed && !app_get()->link.active);
+  CHECK(app_start());  // its sync reconciles first
+  CHECK(app_get()->live == LIVE_OWN);
+  CHECK(strcmp(app_get()->plan->workout.name, PICK_NAME) == 0);
+  relaunch();
+  CHECK(strcmp(app_get()->plan->workout.name, PICK_NAME) == 0);
+}
+
 TEST(pick_on_rest_day_can_start) {
   paired(7, "plan-restday");
   CHECK(!(app_get()->plan->flags & PLAN_HAS_TEMPLATE));  // nothing for today
@@ -720,6 +745,7 @@ int main(void) {
   RUN(pick_dropped_when_repair_question_answered);
   RUN(pick_dropped_before_repair_saved);
   RUN(pick_kept_through_failed_confirm_and_reload);
+  RUN(start_reload_in_the_middle_keeps_the_pick);
   RUN(pick_on_rest_day_can_start);
   RUN(pick_survives_failed_start);
   RUN(pick_survives_cut_during_start);
