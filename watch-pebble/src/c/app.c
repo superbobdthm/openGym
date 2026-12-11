@@ -1,0 +1,423 @@
+// app.c: the app's state and everything that changes it: launch, logging, the exchange with the
+// phone half, pairing. The rules live in core.c; this file calls them in the order they need and
+// talks to the Pebble's services.
+#include <pebble.h>
+#include "app.h"
+#include "link.h"
+#include "store.h"
+#include "ui.h"
+#ifdef OG_DEMO
+#include "demo_plan.h"
+#endif
+
+#define SYNC_EVERY_MS 15000  // an exchange every 15 s while the app is open
+
+static App s_app;
+static uint8_t *s_buf;            // where the plan's parts are put together, while an exchange needs it
+static AppTimer *s_every, *s_expiry, *s_next;
+
+App *app_get(void) { return &s_app; }
+
+// PEBBLE: time_ms gives the wall clock in seconds and the milliseconds past it.
+static uint32_t now_s(uint16_t *ms) {
+  time_t t;
+  uint16_t m = time_ms(&t, NULL);
+  if (ms) *ms = m;
+  return (uint32_t)t;
+}
+
+static void note(const char *text) {
+  snprintf(s_app.note, sizeof s_app.note, "%s", text);
+}
+
+// PEBBLE: memory is the scarce thing (about 125 KB for everything). The plan is ~38 KB; plan bytes up
+// to 40 KB are borrowed only while they are needed and given back at once.
+static void heap_log(const char *when) {
+  APP_LOG(APP_LOG_LEVEL_INFO, "heap free %d (%s)", (int)heap_bytes_free(), when);
+}
+
+static void free_buf(void) {
+  free(s_buf);
+  s_buf = NULL;
+  s_app.link.buf = NULL;
+}
+
+// The template a watch Start was built from, as saved at that Start. `ctx` lends a CORE_PLAN_MAX
+// buffer when the caller has one free; else one is borrowed for the moment.
+static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
+  uint8_t *buf = ctx;
+  bool borrowed = !buf;
+  if (borrowed && !(buf = malloc(CORE_PLAN_MAX))) {
+    APP_LOG(APP_LOG_LEVEL_ERROR, "no memory for the own template");
+    return false;
+  }
+  size_t n = core_own_load(&STORE, wid, buf, CORE_PLAN_MAX);
+  bool ok = n > 0 && core_plan_decode_template(buf, n, out);
+  if (borrowed) free(buf);
+  return ok;
+}
+
+// A routine picked on the watch waits in the own-template slot (wid "") until Start: shown as the
+// template again over whatever the last sync's plan says is today's.
+static bool restore_picked(void) {
+  CorePlan *p = s_app.plan;
+  if (!own_tmpl("", &p->template_, NULL)) return false;
+  p->flags |= PLAN_HAS_TEMPLATE;
+  return true;
+}
+
+static void count_waiting(void) {
+  core_outbox_counts(&STORE, &s_app.h, &s_app.unsent_sets, &s_app.unsent_other, &s_app.accepted);
+}
+
+void app_changed(void) {
+  count_waiting();
+  ui_refresh();
+}
+
+// The stored plan decoded, the outbox confirmed against it, the overlay: at launch, and again before
+// an exchange while the last confirm could not write.
+static bool reconcile(void) {
+  uint8_t *buf = malloc(CORE_PLAN_MAX);
+  if (!buf) return false;
+  bool ok = core_reconcile(&STORE, &s_app.h, &s_app.ss, s_app.plan, &s_app.live, buf, CORE_PLAN_MAX, own_tmpl, buf);
+  free(buf);
+  s_app.unconfirmed = !ok;
+  return ok;
+}
+
+bool app_has_plan(void) {
+  const CorePlan *p = s_app.plan;
+  return p->pair != 0 && p->pair == s_app.h.pair &&
+         ((p->flags & (PLAN_HAS_WORKOUT | PLAN_HAS_TEMPLATE | PLAN_HAS_READY)) || core_live_running(s_app.live));
+}
+
+bool app_needs_pairing(void) {
+  return (s_app.js == LINK_UNPAIRED || s_app.h.pair == 0) && !app_has_plan() && !core_live_running(s_app.live);
+}
+
+// A fresh outbox: no events, never paired, a random id prefix so this watch's ids are its own.
+static void fresh_header(CoreOutboxHeader *h) {
+  memset(h, 0, sizeof *h);
+  srand(now_s(NULL) ^ (uint32_t)heap_bytes_free());
+  snprintf(h->prefix, sizeof h->prefix, "%04x%04x", rand() & 0xffff, rand() & 0xffff);
+}
+
+static void every(void *data) {
+  s_every = app_timer_register(SYNC_EVERY_MS, every, NULL);
+  app_sync();
+}
+
+bool app_init(void) {
+  store_init();
+  // PEBBLE: malloc'd, not a global: a 38 KB global would be counted against the app's size at load.
+  s_app.plan = malloc(sizeof(CorePlan));
+  if (!s_app.plan) return false;
+  memset(s_app.plan, 0, sizeof(CorePlan));
+  s_app.js = -1;
+  if (!core_outbox_load(&STORE, &s_app.h)) {
+    fresh_header(&s_app.h);
+    if (!core_outbox_save(&STORE, &s_app.h)) APP_LOG(APP_LOG_LEVEL_ERROR, "outbox header not saved");
+  }
+  if (!core_session_load(&STORE, &s_app.ss)) memset(&s_app.ss, 0, sizeof s_app.ss);
+#ifdef OG_DEMO
+  // The demo plan (snap-active, pairing 7) when nothing else is stored: the screens without a phone.
+  uint8_t probe[8];
+  if (core_plan_load(&STORE, probe, sizeof probe) == 0 && core_plan_store(&STORE, DEMO_PLAN, sizeof DEMO_PLAN))
+    core_pair_heard(&STORE, &s_app.h, &s_app.ss, 7);
+#endif
+  if (!reconcile()) APP_LOG(APP_LOG_LEVEL_WARNING, "launch confirm incomplete: again before the next exchange");
+  s_app.picked = !core_live_running(s_app.live) && restore_picked();  // a pick from before the close
+  count_waiting();
+  heap_log("start");
+  s_every = app_timer_register(SYNC_EVERY_MS, every, NULL);
+  return true;
+}
+
+void app_deinit(void) {
+  if (s_every) app_timer_cancel(s_every);
+  if (s_expiry) app_timer_cancel(s_expiry);
+  if (s_next) app_timer_cancel(s_next);
+  free_buf();
+  free(s_app.plan);
+  s_app.plan = NULL;
+}
+
+// --- Logging
+
+int app_record(CoreEvent *ev) {
+  int r = core_outbox_append(&STORE, &s_app.h, ev);
+  if (r != OB_OK) return r;
+  if (ev->type == EV_FINISH || ev->type == EV_DISCARD) core_mark_finished(&s_app.ss, ev->wid);
+  s_app.live = core_apply_event(s_app.plan, s_app.live, ev, &s_app.ss, own_tmpl, NULL);
+  if (ev->type == EV_START) core_session_for(&s_app.ss, ev->wid);
+  // The event is what counts; a session that could not be saved is put right at the next launch.
+  if (!core_session_save(&STORE, &s_app.ss)) APP_LOG(APP_LOG_LEVEL_WARNING, "session not saved");
+  app_sync();
+  app_changed();
+  return OB_OK;
+}
+
+bool app_start(void) {
+  CorePlan *p = s_app.plan;
+  char own[CORE_WID_LEN];
+  if (!(p->flags & PLAN_HAS_TEMPLATE) || !p->template_.rids[0] || core_live_running(s_app.live) || s_app.ss.prompt)
+    return false;
+  if (core_own_running(&STORE, &s_app.h, p, &s_app.ss, own)) return false;  // its template is still in use
+  CoreOutboxHeader t = s_app.h;
+  CoreEvent ev;
+  core_assign_id(&t, &ev);  // the id the outbox gives next names the workout
+  char wid[CORE_WID_LEN];
+  snprintf(wid, sizeof wid, "watch-%s", ev.id);
+  // the template's bytes go with the Start, so a relaunch can rebuild the workout
+  bool kept = s_app.picked ? core_own_claim(&STORE, wid) : core_own_copy_active(&STORE, wid);
+  if (!kept) {
+    note("Couldn't save. Try again.");
+    return false;
+  }
+  uint16_t ms;
+  uint32_t at = now_s(&ms);
+  core_make_start_event(&ev, wid, p->template_.rids, at, ms);
+  int r = app_record(&ev);
+  if (r == OB_OK) s_app.picked = false;
+  else note(r == OB_FULL ? "Watch is full. Open the Pebble app on your phone to sync." : "Couldn't save. Try again.");
+  return r == OB_OK;
+}
+
+// --- The exchange
+
+static void link_over(void);
+
+static void on_expiry(void *data) {
+  s_expiry = NULL;
+  if (!s_app.link.active) return;
+  if (!core_link_expired(&s_app.link, now_s(NULL))) {  // the clock moved: look again shortly
+    s_expiry = app_timer_register(1000, on_expiry, NULL);
+    return;
+  }
+  core_link_cancel(&s_app.link);
+  note("No answer from your phone");
+  link_over();
+  app_changed();
+}
+
+static void next_sync(void *data) {
+  s_next = NULL;
+  app_sync();
+}
+
+// The exchange has ended, one way or another.
+static void link_over(void) {
+  free_buf();
+  link_stop();
+  if (s_expiry) {
+    app_timer_cancel(s_expiry);
+    s_expiry = NULL;
+  }
+  if (s_app.again && !s_next) {
+    s_app.again = false;
+    s_next = app_timer_register(200, next_sync, NULL);  // after this callback returns
+  }
+}
+
+static bool begin(bool pick) {
+  if (s_app.link.active) {
+    if (!pick) s_app.again = true;
+    return false;
+  }
+  if (s_app.paused) {
+    note("Syncing paused");
+    return false;
+  }
+  // PEBBLE: no Bluetooth link to the phone means no exchange: nothing is numbered or written for it.
+  if (!connection_service_peek_pebble_app_connection()) {
+    note("No phone in reach");
+    return false;
+  }
+  if (s_app.unconfirmed && !reconcile()) {  // the stored plan's evidence first (Task 6 review)
+    note("Couldn't save. Try again.");
+    return false;
+  }
+  free_buf();
+  uint32_t now = now_s(NULL);
+  bool ok = pick ? core_link_begin_pick(&s_app.link, &s_app.ss, &STORE, &s_app.h, now)
+                 : core_link_begin(&s_app.link, &s_app.ss, &STORE, &s_app.h, now);
+  if (!ok) {
+    if (!s_app.ss.prompt) note("Couldn't save. Try again.");
+    return false;
+  }
+  if (s_expiry) app_timer_cancel(s_expiry);
+  s_expiry = app_timer_register(CORE_LINK_SECONDS * 1000 + 500, on_expiry, NULL);
+  return true;
+}
+
+void app_sync(void) {
+  if (s_app.ss.prompt) return;  // the pairing question comes first
+  if (!begin(false)) return;
+  s_app.again = false;
+  link_send_sync();
+  app_changed();
+}
+
+void app_pick(const char *rids) {
+  if (s_app.link.active) {
+    note("Busy, try again in a moment");
+    return;
+  }
+  if (!begin(true)) return;
+  link_send_pick(rids);
+  app_changed();
+}
+
+void app_on_send_failed(uint32_t batch) {
+  if (!s_app.link.active || s_app.link.batch != batch) return;
+  core_link_cancel(&s_app.link);
+  note("Needs your phone");
+  link_over();
+  app_changed();
+}
+
+// The phone half's status: in an exchange, or on its own (BATCH 0) when it starts or re-pairs.
+static void on_status(int link, uint32_t pair) {
+  s_app.js = link;
+  s_app.js_pair = pair;
+  if (link == LINK_OK && pair) app_on_pair(pair);
+}
+
+void app_on_pair(uint32_t pair) {
+  int r = core_pair_heard(&STORE, &s_app.h, &s_app.ss, pair);
+  if (r == PAIR_SAME || r == PAIR_FAIL) return;
+  // Another pairing: nothing under way may be used for it (Task 6 review R5).
+  if (s_app.link.active) {
+    core_link_cancel(&s_app.link);
+    link_over();
+  }
+  if (r == PAIR_ADOPTED) {
+    // The old account's plan, own workout and accepted events are not this one's: the overlay of a
+    // plan of another pairing keeps nothing of it. The new account's plan comes with the next sync.
+    s_app.live = core_overlay(s_app.plan, &STORE, &s_app.h, &s_app.ss, own_tmpl, NULL);
+    core_session_for(&s_app.ss, core_live_running(s_app.live) ? s_app.plan->workout.id : "");
+    s_app.picked = false;
+    core_session_save(&STORE, &s_app.ss);
+    note("Paired. Syncing...");
+    app_sync();
+  } else {  // PAIR_PROMPT: unsent sets of the earlier pairing wait for the owner
+    core_session_save(&STORE, &s_app.ss);
+  }
+}
+
+void app_resolve_prompt(bool send) {
+  if (!s_app.ss.prompt || !s_app.js_pair) return;
+  if (!core_pair_resolve(&STORE, &s_app.h, &s_app.ss, s_app.js_pair, send)) {
+    note("Couldn't save. Try again.");
+    return;
+  }
+  s_app.live = core_overlay(s_app.plan, &STORE, &s_app.h, &s_app.ss, own_tmpl, NULL);
+  core_session_for(&s_app.ss, core_live_running(s_app.live) ? s_app.plan->workout.id : "");
+  core_session_save(&STORE, &s_app.ss);
+  app_sync();
+  app_changed();
+}
+
+void app_on_plan(void) {
+  CoreLink *l = &s_app.link;
+  heap_log("plan assembled");
+  switch (core_link_plan_use(l, &s_app.h, &s_app.ss)) {
+    case USE_INSTALL: {
+      CorePlan *p = s_app.plan;
+      char old[CORE_WID_LEN] = "";
+      if (core_live_running(s_app.live)) {
+        snprintf(old, sizeof old, "%s", p->workout.id);
+        s_app.ended = core_summary(&p->workout, now_s(NULL), &s_app.ss);  // for "Ended on your phone"
+      }
+      bool stored = core_plan_install(&STORE, l->buf, l->len, p);
+      free_buf();  // before the overlay may need memory for the own template
+      if (!stored) {
+        note("Couldn't save the plan");
+        return;  // no plan_ok: the ACK settles nothing
+      }
+      bool confirmed;
+      s_app.transition = core_plan_show(&STORE, &s_app.h, &s_app.ss, p, &s_app.live, old, own_tmpl, NULL, &confirmed);
+      s_app.unconfirmed = !confirmed;
+      if (s_app.picked) s_app.picked = restore_picked();
+      l->plan_ok = true;
+      {
+        const CoreWorkout *w = &p->workout;
+        char done[64] = "";
+        for (int e = 0; e < w->n_entries && strlen(done) < sizeof done - 8; e++) {
+          int d = 0;
+          for (int k = 0; k < w->entries[e].n_sets; k++) d += (w->entries[e].sets[k].flags & SET_DONE) != 0;
+          snprintf(done + strlen(done), sizeof done - strlen(done), " %d/%d", d, w->entries[e].n_sets);
+        }
+        APP_LOG(APP_LOG_LEVEL_INFO, "live %d '%s' id %s, done:%s; unconfirmed %d", s_app.live, w->name, w->id, done,
+                (int)s_app.unconfirmed);
+      }
+      APP_LOG(APP_LOG_LEVEL_INFO, "plan: flags %d, today '%s' (%d exercises), %d others (+%d)", p->flags,
+              (p->flags & PLAN_HAS_TEMPLATE) ? p->template_.name : "", p->template_.n_entries, p->n_others, p->more_others);
+      for (int i = 0; i < p->n_others; i++)
+        APP_LOG(APP_LOG_LEVEL_INFO, "  other '%s' in '%s'%s", p->others[i].name, p->others[i].folder,
+                (p->others[i].flags & RT_PHONE_ONLY) ? " (phone only)" : "");
+      break;
+    }
+    case USE_KEEP:  // the phone has published nothing yet: the plan stays
+      free_buf();
+      l->plan_ok = true;
+      break;
+    case USE_DEBUG:
+      APP_LOG(APP_LOG_LEVEL_INFO, "debug plan ok bytes %d", (int)l->len);
+      free_buf();
+      l->plan_ok = true;
+      break;
+    case USE_TEMPLATE: {
+      bool took = core_pick_take(&STORE, &s_app.h, &s_app.ss, s_app.plan, l->buf, l->len);
+      free_buf();
+      if (took) s_app.picked = true;
+      APP_LOG(APP_LOG_LEVEL_INFO, "pick %s: '%s'", took ? "taken" : "refused", s_app.plan->template_.name);
+      note(took ? "Routine ready to start" : "Couldn't take that routine");
+      break;
+    }
+    default:
+      free_buf();
+      core_link_cancel(l);
+      note("That plan could not be used");
+      break;
+  }
+}
+
+void app_on_ack(const char *csv) {
+  int n = core_link_settle(&s_app.link, &s_app.h, &s_app.ss, csv);
+  if (n > 0 && !core_outbox_settle(&STORE, &s_app.h, n)) {
+    note("Couldn't save. Try again.");
+    return;
+  }
+  APP_LOG(APP_LOG_LEVEL_INFO, "%d settled", n);
+  snprintf(s_app.note, sizeof s_app.note, "Synced, %d sent", n);
+}
+
+void app_on_message(const CoreMsg *m) {
+  if (m->batch == 0) {  // a status nobody asked for: the phone half started, or paired again
+    if (m->has & MSG_LINK) on_status((int)m->link, (m->has & MSG_PAIR) ? m->pair : 0);
+    app_changed();
+    return;
+  }
+  CoreLink *l = &s_app.link;
+  // The first part of this exchange's plan says how many come: only that much is borrowed.
+  if ((m->has & MSG_PART) && l->active && m->batch == l->batch && l->linked && !l->buf && l->next == 0 &&
+      m->parts >= 1 && m->parts <= CORE_PARTS_MAX) {
+    s_buf = malloc((size_t)m->parts * CORE_PART_MAX);
+    l->buf = s_buf;
+    if (!s_buf) APP_LOG(APP_LOG_LEVEL_ERROR, "no memory for %d plan parts", (int)m->parts);
+  }
+  int r = core_link_on_message(l, m);
+  if (r & LK_STATUS) {
+    on_status(l->link, l->link_pair);
+    if (l->link == LINK_UNPAIRED) note("Pair me first");
+    else if (l->link == LINK_AWAY) note("Needs your phone");
+  }
+  if (r & LK_PLAN_READY) app_on_plan();
+  if (r & LK_ACK) app_on_ack(m->ack);
+  if (r & LK_PICK_MISSING) note("That routine changed on your phone");
+  if ((r & LK_FAILED) && !(r & LK_STATUS)) note("Sync failed");
+  if (r && !l->active) link_over();
+  if (r) app_changed();
+}

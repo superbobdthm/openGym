@@ -12,6 +12,7 @@
   "dependencies": {},
   "pebble": {
     "displayName": "openGym",
+    "manifestVersion": 1,
     "uuid": "8b60bb02-599f-4e18-8b97-78929bda8843",
     "sdkVersion": "3",
     "enableMultiJS": true,

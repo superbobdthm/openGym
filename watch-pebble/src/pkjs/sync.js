@@ -170,6 +170,7 @@ function createSync (o) {
       let bytes
       if (debug) {
         storage.removeItem('og_debug')  // once
+        console.log('openGym: big test plan sent')
         bytes = plan.encodePlan(plan.debugPlanView(pair))
       } else {
         bytes = syncPlan(res.json, x.prefix, pair)
