@@ -6,6 +6,7 @@
 #include "link.h"
 #include "store.h"
 #include "ui.h"
+#include "hr.h"
 #ifdef OG_DEMO
 #include "demo_plan.h"
 #endif
@@ -135,6 +136,7 @@ void app_changed(void) {
 // an exchange while the last confirm could not write.
 // Short of memory, or a Start's template unreadable: nothing is changed, and it is done again before
 // the next exchange (review R5). A pick stays picked meanwhile, so it is put back then.
+static void after_replace(const char *old, const CoreSummary *sum, int transition);
 static bool reconcile(void) {
   uint8_t *buf = malloc(CORE_PLAN_MAX);
   if (!buf || !own_read()) {
@@ -143,8 +145,16 @@ static bool reconcile(void) {
     s_app.unconfirmed = true;
     return false;
   }
+  char old[CORE_WID_LEN] = "";  // the workout it may replace, and its summary, taken first (brief 6)
+  CoreSummary sum;
+  memset(&sum, 0, sizeof sum);
+  if (core_live_running(s_app.live)) {
+    snprintf(old, sizeof old, "%s", s_app.plan->workout.id);
+    sum = core_summary(&s_app.plan->workout, now_s(NULL), &s_app.ss);
+  }
   bool ok = core_reconcile(&STORE, &s_app.h, &s_app.ss, s_app.plan, &s_app.live, buf, CORE_PLAN_MAX, own_tmpl, buf);
   s_app.unconfirmed = !ok;
+  after_replace(old, &sum, core_plan_transition(old, s_app.plan, s_app.live, &s_app.ss));
   // the stored plan's template is today's: a pick waiting for Start goes back over it (review R2)
   if (s_app.picked) s_app.picked = !core_live_running(s_app.live) && restore_picked(buf);
   own_drop();
@@ -348,6 +358,42 @@ static void rest_settle_at(bool closing) {
 }
 static void rest_settle(void) { rest_settle_at(false); }
 
+// A workout ended (here, or by a plan): its rest and alarm let go now, also while the last confirm
+// still needs a retry, since the workout is known (Task 10 brief 4). A rest of another workout stays
+// for rest_settle.
+static void rest_retire(const char *wid) {
+  CoreSession *ss = &s_app.ss;
+  if (ss->wid_hash && ss->wid_hash == core_fnv(wid)) core_rest_clear(ss, 0);
+  if (core_rest_running(ss) || core_rest_paused(ss)) return;
+  wakeup_cancel_all();
+  ss->wakeup_id = -1;
+  s_rest_unsaved = false;
+  if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "rest retire not saved");
+  rest_timer_arm();
+}
+
+// Is `wid` among the workouts the plan says the phone discarded?
+static bool discarded_on_phone(const CorePlan *p, const char *wid) {
+  for (int i = 0; i < p->n_discarded && i < CORE_MAX_DISCARDED; i++)
+    if (strcmp(p->discarded[i], wid) == 0) return true;
+  return false;
+}
+
+// A plan replaced the live workout `old` (its summary `sum`, taken before): ended on the phone
+// (transition 1) shows that summary once, for this pairing; a discard there shows none. Either way
+// an ended workout's rest, alarm and heart rate stop.
+static void after_replace(const char *old, const CoreSummary *sum, int transition) {
+  if (!old[0] || transition == 0) return;
+  rest_retire(old);
+  hr_workout_stop();
+  if (transition != 1 || discarded_on_phone(s_app.plan, old)) return;
+  s_app.shown.on = true;
+  s_app.shown.here = false;
+  s_app.shown.pair = s_app.h.pair;
+  s_app.shown.wid = core_fnv(old);
+  s_app.shown.sum = *sum;
+}
+
 // The phone's rest in the plan now, followed by its stamp (core_rest_follow); then rest_settle.
 // Not saved: not followed (the next plan says it again).
 void app_rest_follow(void) {
@@ -484,6 +530,33 @@ int app_record_quiet(CoreEvent *ev) {
   rest_settle();  // a Start (or an end) moves the live workout: its rest and alarm with it
   return OB_OK;
 }
+
+int app_end(int type) {
+  const CoreWorkout *w = &s_app.plan->workout;
+  if (!core_live_running(s_app.live) || s_app.ss.prompt || (type != EV_FINISH && type != EV_DISCARD)) return OB_FAIL;
+  char wid[CORE_WID_LEN];
+  snprintf(wid, sizeof wid, "%s", w->id);
+  uint16_t ms;
+  uint32_t at = now_s(&ms);
+  CoreSummary sum = core_summary(w, at, &s_app.ss);  // as it was at the end
+  CoreEvent ev;
+  core_make_end_event(&ev, type, wid, at, ms);
+  int r = app_record_quiet(&ev);
+  if (r != OB_OK) return r;  // nothing changed: workout, rest, alarm and heart rate as they were
+  rest_retire(wid);
+  hr_workout_stop();
+  if (type == EV_FINISH) {
+    s_app.shown.on = true;
+    s_app.shown.here = true;
+    s_app.shown.pair = s_app.h.pair;
+    s_app.shown.wid = core_fnv(wid);
+    s_app.shown.sum = sum;
+  }
+  app_changed();  // the outcome up first (summary, or Start), then the sync (brief 4)
+  app_sync();
+  return OB_OK;
+}
+
 
 bool app_start(void) {
   CorePlan *p = s_app.plan;
@@ -761,6 +834,7 @@ void app_on_plan(void) {
       bool confirmed;
       s_app.transition = core_plan_show(&STORE, &s_app.h, &s_app.ss, p, &s_app.live, old, own_tmpl, NULL, &confirmed);
       s_app.unconfirmed = !confirmed;
+      after_replace(old, &ended, s_app.transition);
       if (s_app.picked) s_app.picked = restore_picked(NULL);
       own_drop();
       l->plan_ok = true;

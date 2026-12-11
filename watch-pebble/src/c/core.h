@@ -125,7 +125,9 @@ typedef struct {
   uint8_t finished_next, hr_max;
   uint16_t hr_n;
   uint32_t hr_sum;
+  uint32_t sel_seq;  // the outbox's event number when sel_row was chosen (R11); 0 in an older session
 } CoreSession;
+#define CORE_SESSION_V1 208u  // the size before sel_seq: still loaded
 
 // One thing done on the watch, as it waits in the outbox. Self-describing: it names its workout,
 // exercise, row and routine, so it means the same thing whenever it is sent.
@@ -143,10 +145,15 @@ typedef struct {
 } CoreEvent;
 
 // first ≤ sent ≤ end are running positions; an event's slot is pos % CORE_OUTBOX_MAX.
+// last_wid/last_key/last_seq: the workout, row and event number of the last set logged here, written
+// with its event, so a relaunch after failed selection saves still knows where the workout was
+// (Task 10, R11; the session's sel_seq says whether its selection is older).
 typedef struct {
   uint32_t first, sent, end, seq, pair;
   char prefix[9];
+  uint32_t last_wid, last_key, last_seq;
 } CoreOutboxHeader;
+#define CORE_OUTBOX_HEADER_V1 32u  // the size before the anchor: still loaded, with no anchor
 
 typedef struct {
   uint32_t sum;
@@ -206,7 +213,8 @@ void core_make_set_event(CoreEvent *ev, const CoreWorkout *w, int ei, int si, in
                          uint8_t has, uint32_t at, uint16_t ms, int hr_avg, int hr_max);
 void core_make_start_event(CoreEvent *ev, const char *wid, const char *rids, uint32_t at, uint16_t ms);
 void core_make_end_event(CoreEvent *ev, int type, const char *wid, uint32_t at, uint16_t ms);
-void core_assign_id(CoreOutboxHeader *h, CoreEvent *ev);  // "<prefix>-<seq in base 36>", seq first moves on
+void core_assign_id(CoreOutboxHeader *h, CoreEvent *ev);
+uint32_t core_event_row_key(const CoreEvent *ev);  // the row key of a set's event (core_row_key)  // "<prefix>-<seq in base 36>", seq first moves on
 // A new workout from a routine: its exercises and targets, nothing done, no set ids yet.
 void core_start_from(CoreWorkout *dst, const CoreWorkout *tmpl, const char *wid, uint32_t at);
 // A weight moved by `steps` on the exercise's grid (an off-grid weight lands on it first), never below

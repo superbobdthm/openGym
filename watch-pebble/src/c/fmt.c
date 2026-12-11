@@ -31,7 +31,7 @@ static const char *const STR[S_COUNT] = {
   [S_LOG_ON_PHONE] = "Log this one on your phone",
   [S_SELECT_TO_PASS] = "Select passes it",
   [S_ALL_DONE] = "All sets done",
-  [S_ALL_DONE_HINT] = "Finish it on your phone",
+  [S_ALL_DONE_HINT] = "Select to finish",
   [S_HOLD] = "Hold",
   [S_STOP] = "Select stops",
   [S_SKIP_SET] = "Skip set",
@@ -52,6 +52,23 @@ static const char *const STR[S_COUNT] = {
   [S_UP_NEXT] = "Up next",
   [S_REST_PAUSED] = "Paused on your phone",
   [S_NO_ALARM] = "No alarm outside the app",
+  [S_FINISH] = "Finish",
+  [S_DISCARD] = "Discard",
+  [S_FINISH_Q] = "Finish and save?",
+  [S_FINISH_KEYS] = "Select: finish   Down: back",
+  [S_DISCARD_Q] = "Discard this workout?",
+  [S_DISCARD_KEYS] = "Select discards, Back keeps it.",
+  [S_SETS_DONE] = "%d sets done",
+  [S_ONE_SET_DONE] = "1 set done",
+  [S_NOT_ON_WATCH] = "Not on the watch: %d exercises, %d sets. Log them on your phone.",
+  [S_SAVED] = "Saved",
+  [S_ENDED_ON_PHONE] = "Ended on your phone",
+  [S_TIME] = "Time",
+  [S_SETS] = "Sets",
+  [S_VOLUME] = "Volume",
+  [S_HEART] = "Heart rate",
+  [S_PRS] = "PRs",
+  [S_HR_AVG_MAX] = "%d / %d",
   [S_PROMPT_SURE] = "Delete them for good? Hold Down again. Select keeps them.",
 };
 
@@ -69,6 +86,25 @@ void fmt_waiting(char *buf, size_t n) {
 void fmt_clock(char *buf, size_t n, int sec) {
   if (sec < 0) sec = 0;
   snprintf(buf, n, "%d:%02d", sec / 60, sec % 60);
+}
+
+void fmt_duration(char *buf, size_t n, uint32_t sec) {
+  if (sec >= 3600) snprintf(buf, n, "%d:%02d:%02d", (int)(sec / 3600), (int)(sec / 60 % 60), (int)(sec % 60));
+  else fmt_clock(buf, n, (int)sec);
+}
+
+void fmt_volume(char *buf, size_t n, int64_t hundredths, int unit) {
+  int64_t v = hundredths < 0 ? 0 : (hundredths + 50) / 100;  // whole units
+  if (v > 4000000000) v = 4000000000;
+  char digits[24], grouped[32];
+  // PEBBLE: the SDK's printf has no %lld; whole units fit an unsigned long
+  int k = snprintf(digits, sizeof digits, "%lu", (unsigned long)v), j = 0;
+  for (int i = 0; i < k && j < (int)sizeof grouped - 2; i++) {
+    if (i && (k - i) % 3 == 0) grouped[j++] = ',';
+    grouped[j++] = digits[i];
+  }
+  grouped[j] = 0;
+  snprintf(buf, n, "%s %s", grouped, unit == UNIT_LB ? "lb" : "kg");
 }
 
 void fmt_set_line(char *buf, size_t n, const SetView *v) {

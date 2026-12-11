@@ -225,15 +225,32 @@ static void hold_push(void) {
   ui_heap("hold");
 }
 
-// --- The set menu: Skip set (Finish and Discard come with Task 10)
+// --- The set menu: Skip set (with a set or phone-only exercise shown), Finish, Discard (Task 10)
 
+enum { ITEM_SKIP, ITEM_FINISH, ITEM_DISCARD };
 static Window *s_menu_win;
 static MenuLayer *s_menu;
-static uint16_t menu_rows(MenuLayer *m, uint16_t s, void *ctx) { return 1; }
+static int s_items[3], s_n_items;  // what the menu offers, fixed when it opens
+static uint16_t menu_rows(MenuLayer *m, uint16_t s, void *ctx) { return (uint16_t)s_n_items; }
 static void menu_draw(GContext *ctx, const Layer *cell, MenuIndex *idx, void *data) {
-  menu_cell_basic_draw(ctx, cell, fmt_str(S_SKIP_SET), NULL, NULL);
+  int it = s_items[idx->row];
+  menu_cell_basic_draw(ctx, cell, fmt_str(it == ITEM_SKIP ? S_SKIP_SET : it == ITEM_FINISH ? S_FINISH : S_DISCARD), NULL,
+                       NULL);
 }
 static void menu_select(MenuLayer *m, MenuIndex *idx, void *ctx) {
+  int it = s_items[idx->row];
+  if (it != ITEM_SKIP) {
+    // Finish or the Discard confirm, bound to the workout Set was drawn for (screen.c)
+    if (s_menu_win) window_stack_remove(s_menu_win, false);
+    if (screen_set_bound()) {
+      if (it == ITEM_FINISH) screen_menu_finish();
+      else screen_menu_discard();
+      ui_finish_push(it == ITEM_DISCARD);
+    } else {
+      gone();
+    }
+    return;
+  }
   int r = screen_set_skip();
   if (s_menu_win) window_stack_remove(s_menu_win, true);
   if (r == OB_FULL) msg_show(fmt_str(S_SKIPS_FULL));
@@ -258,7 +275,11 @@ static void menu_unload(Window *w) {
 static void menu_push(void) {
   if (s_menu_win) return;
   const SetView *v = screen_set_last();
-  if (v->kind != SET_ROW && v->kind != SET_PHONE) return;
+  if (v->kind != SET_ROW && v->kind != SET_PHONE && v->kind != SET_ALL_DONE) return;
+  s_n_items = 0;
+  if (v->kind != SET_ALL_DONE) s_items[s_n_items++] = ITEM_SKIP;
+  s_items[s_n_items++] = ITEM_FINISH;
+  s_items[s_n_items++] = ITEM_DISCARD;
   s_menu_win = window_create();
   window_set_window_handlers(s_menu_win, (WindowHandlers){ .load = menu_load, .unload = menu_unload });
   window_stack_push(s_menu_win, true);
@@ -277,6 +298,10 @@ static void on_select(ClickRecognizerRef r, void *ctx) {
   const SetView *v = screen_set_last();
   if (v->kind == SET_ROW && v->has == BOX_S) {
     hold_push();
+    return;
+  }
+  if (v->kind == SET_ALL_DONE) {  // "Select to finish": Finish opens (ui_refresh)
+    after_press(screen_set_select());
     return;
   }
   if (v->kind != SET_ROW && v->kind != SET_PHONE) return;

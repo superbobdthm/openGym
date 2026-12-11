@@ -176,8 +176,20 @@ static void make(SetView *v, Frame *f, uint32_t *sel) {
   if (!find_row(w, ss, ss->sel_row, &ei, &si)) {
     // The selected row is done (its next selection did not save, or the phone did it): the next is
     // found from it, as after logging it (a superset's partner); else from the phone's exercise.
-    int le, ls;
-    uint32_t nk = locate_row(w, ss->sel_row, &le, &ls) ? next_key(le, ls, NULL) : 0;
+    // The last set logged here (kept with its event) comes first when the selection was chosen
+    // before it: the selection saves after it failed (R11).
+    const CoreOutboxHeader *h = &a->h;
+    uint32_t anchor = h->last_wid == wid ? h->last_key : 0;
+    uint32_t from[2] = { ss->sel_row, anchor };
+    if (anchor && ss->sel_seq < h->last_seq) {
+      from[0] = anchor;
+      from[1] = ss->sel_row;
+    }
+    uint32_t nk = 0;
+    for (int k = 0; k < 2 && !(nk && find_row(w, ss, nk, &ei, &si)); k++) {
+      int le, ls;
+      nk = locate_row(w, from[k], &le, &ls) ? next_key(le, ls, NULL) : 0;
+    }
     if (!nk || !find_row(w, ss, nk, &ei, &si)) {
       ei = open_from(w, ss, w->cur);
       si = ei >= 0 ? core_set_index(w, ss, ei, -1) : -1;
@@ -226,10 +238,12 @@ static void make(SetView *v, Frame *f, uint32_t *sel) {
 static bool select_key(uint32_t key) {
   CoreSession *ss = &app_get()->ss;
   if (ss->sel_row == key) return true;
-  uint32_t was = ss->sel_row;
+  uint32_t was = ss->sel_row, was_seq = ss->sel_seq;
   ss->sel_row = key;
+  ss->sel_seq = app_get()->h.seq;  // chosen knowing every set logged so far (R11)
   if (app_save_session()) return true;
   ss->sel_row = was;
+  ss->sel_seq = was_seq;
   return false;
 }
 
@@ -243,7 +257,11 @@ bool screen_set_bound(void) {
   return core_live_running(a->live) && (!s_open || core_fnv(a->plan->workout.id) == s_open);
 }
 
+static void end_reset(void);
+static void finish_due(void);
+
 void screen_reset(void) {
+  end_reset();
   memset(&s_draft, 0, sizeof s_draft);
   memset(&s_view, 0, sizeof s_view);
   memset(&s_drawn, 0, sizeof s_drawn);
@@ -348,6 +366,7 @@ static int log_set(int ei, int si, int side, int32_t wt, int r, int sec) {
     core_rest_set(&a->ss, tick + (uint64_t)rest_s * 1000, (uint32_t)rest_s, tick);
     app_rest_commit(&was, true);
   }
+  if (open_from(w, &a->ss, 0) < 0) finish_due();  // its last open set: Finish, bound before the sync
   app_sync();
   app_changed();
   return OB_OK;
@@ -364,10 +383,12 @@ static int session_step(bool skip, int ei, int si) {
     return OB_FULL;
   }
   a->ss.sel_row = next_key(ei, -1, NULL);  // after a skip or a pass, si = -1 (Task 1 note); no rest
+  a->ss.sel_seq = a->h.seq;
   if (!app_save_session()) {
     a->ss = was;
     return OB_FAIL;
   }
+  if (!skip && open_from(w, &a->ss, 0) < 0) finish_due();  // Select passed the last open one
   app_changed();
   return OB_OK;
 }
@@ -376,6 +397,11 @@ int screen_set_select(void) {
   int ei, si, moved = target(&s_drawn, &ei, &si);
   if (moved) return moved;
   if (s_drawn.kind == SET_PHONE) return session_step(false, ei, si);
+  if (s_drawn.kind == SET_ALL_DONE) {  // Select on "All sets done": Finish
+    finish_due();
+    app_changed();
+    return OB_OK;
+  }
   if (s_drawn.kind != SET_ROW || s_drawn.has == BOX_S) return SCREEN_MOVED;  // a hold is logged by its Stop
   return log_set(ei, si, s_drawn.side, s_view.w, s_view.r, s_view.sec);
 }
@@ -496,3 +522,106 @@ bool screen_open_on_set(bool launch) {
   bool woke = app_rest_take_woke();
   return screen_start_kind() == START_CONTINUE && (woke || (launch && screen_rest_up()));
 }
+
+// --- Finish, Discard, the summary (Task 10)
+
+// What Finish and the Discard confirm show, and act on: a press counts only while it is still so.
+typedef struct {
+  uint32_t wid, pair;
+  int live, done;
+  CoreSummary sum;
+} EndFrame;
+typedef struct {
+  uint32_t wid;   // the workout it opened for (0: none)
+  EndFrame drawn; // as last drawn (wid 0: not drawn)
+  FinishView view;
+} EndScreen;
+static EndScreen s_fin, s_dis;
+static bool s_fin_due;
+
+static void end_frame(EndFrame *f) {
+  App *a = app_get();
+  const CoreWorkout *w = &a->plan->workout;
+  memset(f, 0, sizeof *f);
+  if (!core_live_running(a->live)) return;
+  f->wid = core_fnv(w->id);
+  f->pair = a->h.pair;
+  f->live = a->live;
+  for (int e = 0; e < w->n_entries; e++)
+    for (int k = 0; k < w->entries[e].n_sets; k++) {
+      uint8_t fl = w->entries[e].sets[k].flags;
+      f->done += ((fl & SET_DONE) != 0) + ((fl & SET_L_DONE) != 0) + ((fl & SET_R_DONE) != 0);
+    }
+  f->sum = core_summary(w, 0, &a->ss);
+  f->sum.duration_s = 0;  // the clock is not part of what is drawn
+}
+
+static bool end_same(const EndFrame *x, const EndFrame *y) {
+  return x->wid == y->wid && x->pair == y->pair && x->live == y->live && x->done == y->done &&
+         x->sum.sets == y->sum.sets && x->sum.cut_entries == y->sum.cut_entries && x->sum.cut_sets == y->sum.cut_sets &&
+         strcmp(x->sum.name, y->sum.name) == 0;
+}
+
+static void end_reset(void) {
+  memset(&s_fin, 0, sizeof s_fin);
+  memset(&s_dis, 0, sizeof s_dis);
+  s_fin_due = false;
+}
+
+static void end_open(EndScreen *es) {
+  App *a = app_get();
+  memset(es, 0, sizeof *es);
+  if (core_live_running(a->live)) es->wid = core_fnv(a->plan->workout.id);
+}
+
+static const FinishView *end_draw(EndScreen *es) {
+  EndFrame now;
+  end_frame(&now);
+  memset(&es->view, 0, sizeof es->view);
+  memset(&es->drawn, 0, sizeof es->drawn);
+  if (!es->wid || now.wid != es->wid) return &es->view;  // FIN_GONE
+  es->drawn = now;
+  es->view.kind = FIN_SHOW;
+  es->view.sum = now.sum;
+  return &es->view;
+}
+
+static int end_select(EndScreen *es, int type) {
+  App *a = app_get();
+  EndFrame now;
+  end_frame(&now);
+  if (!es->wid || now.wid != es->wid) return SCREEN_GONE;
+  if (a->ss.prompt || !es->drawn.wid || !end_same(&now, &es->drawn)) return SCREEN_MOVED;
+  int r = app_end(type);
+  if (r == OB_OK) memset(es, 0, sizeof *es);
+  return r;
+}
+
+// The last open set logged: Finish opens for this workout, before the sync can change it (brief 1).
+static void finish_due(void) {
+  end_open(&s_fin);
+  s_fin_due = s_fin.wid != 0;
+}
+
+bool screen_finish_take(void) {
+  bool due = s_fin_due;
+  s_fin_due = false;
+  return due;
+}
+void screen_menu_finish(void) { end_open(&s_fin); }
+void screen_menu_discard(void) { end_open(&s_dis); }
+const FinishView *screen_finish(void) { return end_draw(&s_fin); }
+const FinishView *screen_discard(void) { return end_draw(&s_dis); }
+int screen_finish_select(void) { return end_select(&s_fin, EV_FINISH); }
+int screen_discard_select(void) { return end_select(&s_dis, EV_DISCARD); }
+
+const AppEnded *screen_summary(void) {
+  App *a = app_get();
+  if (!a->shown.on) return NULL;
+  if (a->shown.pair != a->h.pair) {  // another pairing now: never shown under it
+    memset(&a->shown, 0, sizeof a->shown);
+    return NULL;
+  }
+  return &a->shown;
+}
+void screen_summary_close(void) { memset(&app_get()->shown, 0, sizeof app_get()->shown); }

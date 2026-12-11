@@ -237,8 +237,9 @@ Black background, one accent (the openGym lime), large numbers. Layout from the 
 | Set | exercise, "Set 2 of 4" with warm-up / L / R / superset partner, weight and reps boxes (or seconds for a hold), last time | Up/Down change the outlined box (Down repeats on hold; a Pebble button cannot both repeat and take a long press, so Up does not), Select logs the set, long Select switches the box, long Up opens the menu (skip set, finish, discard), Back leaves the app (state is kept) | tap a box to outline it |
 | Hold | seconds counting up, Stop | Select stops and logs the seconds | tap stops |
 | Rest | countdown, draining bar, up next with its numbers | Up +15 s, Down −15 s (a skip at 15 s or less), Select skips, Back leaves the app (the rest runs on, its alarm set); shown over Set only when Set is on top, so it waits for Hold, the menu and the pairing question | none |
-| Finish | "Finish and save?", sets done | Select finishes, Down continues, long Down discards (asks again) | none |
-| Summary | time, sets, volume, heart rate avg / max, PRs, "Ended on your phone" when it was | any button closes | tap closes |
+| Finish | "Finish and save?", sets done, what the watch could not show, the waiting line; opens after the last set is logged, on Select at "All sets done", or from the menu | Select finishes, Down (or Back) goes back to Set | none |
+| Discard | "Discard this workout?" (from the menu only) | Select discards, Back keeps it | none |
+| Summary | time, sets, volume, heart rate avg / max, PRs, the waiting line; "Ended on your phone" when it was (not after a discard, here or on the phone) | any button closes to Start | tap closes |
 
 Navigation after a set uses the Zepp rules (`next` in session.js): per side, then superset turn,
 then the next open exercise; after the last, Finish. A tick resets the outlined box to weight. The
@@ -321,7 +322,13 @@ The app can close at any moment. Every change is written before it shows:
   hashes of their ids) fits one storage value, so it is written whole or not at all. At launch a
   session that belongs to another workout than the live one starts over for it.
 - The outbox header (its three positions, the id sequence and prefix, the pairing number of its
-  unsent events) is one value. Settling writes the header once; a failed write leaves it as it was.
+  unsent events, and the workout, row and id number of the last set logged here) is one value.
+  The last set goes into the header in the same write as its event, so it outlives a failed
+  selection save and the outbox letting go of the event: when the saved selection's row is done
+  and that selection was chosen before the last set (the session keeps the id number it was chosen
+  at), the next set is found from the last set, as after logging it; else from the selection, then
+  the phone's current exercise (Task 10, a superset after failed saves). A header or session stored
+  before these fields loads with them empty. Settling writes the header once; a failed write leaves it as it was.
   A slot is reused only after a header that no longer points at it has been written.
 - The plan's bytes live in two slots with a pointer (slot and length) written last; a new plan goes
   into the other slot, writing only the 256-byte values that differ from what that slot holds, and

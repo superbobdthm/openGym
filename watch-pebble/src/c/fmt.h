@@ -57,10 +57,29 @@ typedef enum {
   S_UP_NEXT,         // "Up next"
   S_REST_PAUSED,     // "Paused on your phone"
   S_NO_ALARM,        // "No alarm outside the app"
+  S_FINISH,          // the menu's "Finish"
+  S_DISCARD,         // the menu's "Discard"
+  S_FINISH_Q,        // "Finish and save?"
+  S_FINISH_KEYS,     // "Select: finish  Down: back"
+  S_DISCARD_Q,       // "Discard this workout?"
+  S_DISCARD_KEYS,    // "Select discards, Back keeps it."
+  S_SETS_DONE,       // "%d sets done"
+  S_ONE_SET_DONE,    // "1 set done"
+  S_NOT_ON_WATCH,    // "Not on the watch: %d exercises, %d sets. Log them on your phone."
+  S_SAVED,           // the summary's title after a Finish here: "Saved"
+  S_ENDED_ON_PHONE,  // "Ended on your phone"
+  S_TIME,
+  S_SETS,
+  S_VOLUME,
+  S_HEART,           // "Heart rate"
+  S_PRS,             // "PRs"
+  S_HR_AVG_MAX,      // "%d / %d"
   S_COUNT
 } StrId;
 
 const char *fmt_str(StrId id);
 void fmt_waiting(char *buf, size_t n);                    // the top line: what waits to sync
 void fmt_clock(char *buf, size_t n, int sec);             // "0:45", "12:05"
+void fmt_duration(char *buf, size_t n, uint32_t sec);     // "45:12", "1:05:00"
+void fmt_volume(char *buf, size_t n, int64_t hundredths, int unit);  // "12,345 kg"
 void fmt_set_line(char *buf, size_t n, const SetView *v); // "Set 2 of 4  L", "Warm-up", ...

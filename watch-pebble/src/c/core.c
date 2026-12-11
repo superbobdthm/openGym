@@ -30,6 +30,10 @@ uint32_t core_row_key(const CoreWorkout *w, int ei, int si) {
   return place_key(e->ex_id, ei, si);
 }
 
+uint32_t core_event_row_key(const CoreEvent *ev) {
+  return ev->sid[0] ? core_fnv(ev->sid) : place_key(ev->ex_id, ev->ei, ev->si);
+}
+
 bool core_is_skipped(const CoreSession *ss, uint32_t key) {
   for (int i = 0; i < ss->n_skips; i++)
     if (ss->skips[i] == key) return true;
@@ -603,7 +607,10 @@ static bool read_event(const CorePersist *p, uint32_t pos, CoreEvent *ev) {
 
 bool core_outbox_load(const CorePersist *p, CoreOutboxHeader *h) {
   CoreOutboxHeader t;
-  if (p->read(KEY_OUTBOX, &t, sizeof t) != (int)sizeof t) return false;
+  memset(&t, 0, sizeof t);
+  // PEBBLE: a read returns the bytes the value has; a header stored before the anchor is shorter
+  int n = p->read(KEY_OUTBOX, &t, sizeof t);
+  if (n != (int)sizeof t && n != (int)CORE_OUTBOX_HEADER_V1) return false;
   if (t.first > t.sent || t.sent > t.end || t.end - t.first > CORE_OUTBOX_MAX) return false;
   t.prefix[sizeof t.prefix - 1] = 0;
   *h = t;
@@ -647,6 +654,11 @@ int core_outbox_append(const CorePersist *p, CoreOutboxHeader *h, CoreEvent *ev)
     h->first = one.first;  // memory follows what is stored
   }
   core_assign_id(&nh, ev);
+  if (ev->type == EV_SET_DONE) {  // the anchor goes with the event, in the header write below (R11)
+    nh.last_wid = core_fnv(ev->wid);
+    nh.last_key = core_event_row_key(ev);
+    nh.last_seq = nh.seq;
+  }
   ev->confirmed = 0;
   if (!p->write(slot_key(nh.end), ev, sizeof *ev)) return OB_FAIL;
   nh.end++;
@@ -801,7 +813,10 @@ bool core_session_save(const CorePersist *p, const CoreSession *ss) {
 
 bool core_session_load(const CorePersist *p, CoreSession *ss) {
   uint8_t buf[1 + sizeof(CoreSession)];
-  if (p->read(KEY_SESSION, buf, sizeof buf) != (int)sizeof buf || buf[0] != SESSION_LAYOUT) return false;
+  memset(buf, 0, sizeof buf);
+  // PEBBLE: a read returns the bytes the value has; a session saved before sel_seq is shorter (R11)
+  int n = p->read(KEY_SESSION, buf, sizeof buf);
+  if ((n != (int)sizeof buf && n != 1 + (int)CORE_SESSION_V1) || buf[0] != SESSION_LAYOUT) return false;
   memcpy(ss, buf + 1, sizeof *ss);
   if (ss->n_skips > CORE_MAX_SKIPS) ss->n_skips = CORE_MAX_SKIPS;
   if (ss->finished_next >= N_FINISHED) ss->finished_next = 0;

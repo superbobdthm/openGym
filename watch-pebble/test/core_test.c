@@ -1412,6 +1412,80 @@ TEST(transition_cases) {
 }
 
 
+// --- Task 10
+
+// the watch keeps the last five workouts it ended; a sixth pushes out the oldest
+TEST(finished_ring_keeps_five) {
+  memset(&S, 0, sizeof S);
+  const char *ids[] = { "w-a", "w-b", "w-c", "w-d", "w-e", "w-f" };
+  for (int i = 0; i < 5; i++) core_mark_finished(&S, ids[i]);
+  for (int i = 0; i < 5; i++) CHECK(core_is_ended(&S, NULL, ids[i]));
+  core_mark_finished(&S, "w-c");  // again: no second place taken
+  core_mark_finished(&S, ids[5]);
+  CHECK(!core_is_ended(&S, NULL, "w-a") && core_is_ended(&S, NULL, "w-b") && core_is_ended(&S, NULL, "w-f"));
+}
+
+// R11: the last set logged here is kept in the outbox header, in the write that appends its event
+TEST(anchor_written_with_the_event) {
+  make(3, 2);
+  snprintf(W.id, sizeof W.id, "w1");
+  snprintf(W.entries[1].sets[1].sid, sizeof W.entries[1].sets[1].sid, "s-9");
+  CoreEvent ev;
+  core_make_set_event(&ev, &W, 2, 1, SIDE_NONE, 0, 5, 0, HAS_R, 100, 0, 0, 0);
+  CHECK(core_event_row_key(&ev) == core_row_key(&W, 2, 1));  // a row without the phone's id
+  core_make_set_event(&ev, &W, 1, 1, SIDE_NONE, 0, 5, 0, HAS_R, 100, 0, 0, 0);
+  CHECK(core_event_row_key(&ev) == core_row_key(&W, 1, 1) && core_event_row_key(&ev) == core_fnv("s-9"));
+  ob_new();
+  CHECK(H.last_wid == 0 && H.last_key == 0);
+  CHECK(core_outbox_append(FP, &H, &ev) == OB_OK);
+  CHECK(H.last_wid == core_fnv("w1") && H.last_key == core_fnv("s-9") && H.last_seq == H.seq);
+  CoreOutboxHeader d;
+  CHECK(core_outbox_load(FP, &d) && d.last_wid == H.last_wid && d.last_key == H.last_key);
+  CHECK(add_ev(EV_FINISH, "w1", NULL, 0, 0, 0, 101) == OB_OK);  // an end, a start: the anchor stays
+  CHECK(add_ev(EV_START, "w2", NULL, 0, 0, 0, 102) == OB_OK);
+  CHECK(H.last_wid == core_fnv("w1") && H.last_key == core_fnv("s-9") && H.last_seq == H.seq - 2);
+  CoreOutboxHeader was = H;  // the header write fails: header and anchor as they were, in memory and stored
+  core_make_set_event(&ev, &W, 2, 1, SIDE_NONE, 0, 5, 0, HAS_R, 103, 0, 0, 0);
+  fake_cut_at = fake_writes + 2;
+  CHECK(core_outbox_append(FP, &H, &ev) == OB_FAIL);
+  fake_cut_at = 0;
+  CHECK(same_header(&H, &was) && H.last_key == was.last_key && H.last_wid == was.last_wid);
+  CHECK(core_outbox_load(FP, &d) && d.last_key == was.last_key);
+}
+
+// a header stored before the anchor existed (32 bytes) still loads, with no anchor
+TEST(outbox_header_old_size_loads) {
+  ob_new();
+  CHECK(add_set(0, 0) == OB_OK && add_set(0, 1) == OB_OK);
+  CHECK(CORE_OUTBOX_HEADER_V1 == 32 && sizeof(CoreOutboxHeader) == 44);
+  CHECK(fake_write(KEY_OUTBOX, &H, CORE_OUTBOX_HEADER_V1));
+  CoreOutboxHeader d;
+  memset(&d, 0xff, sizeof d);
+  CHECK(core_outbox_load(FP, &d) && same_header(&d, &H) && d.last_wid == 0 && d.last_key == 0 && d.last_seq == 0);
+  CHECK(!fake_write(KEY_OUTBOX, &H, 36) || !core_outbox_load(FP, &d));  // any other size is not a header
+}
+
+// a session saved before sel_seq (208 bytes after its layout byte) still loads, with sel_seq 0
+TEST(session_old_size_loads) {
+  fake_reset();
+  CHECK(CORE_SESSION_V1 == 208 && sizeof(CoreSession) == 216);  // 8-aligned (a uint64), as on ARM EABI
+  CoreSession ss;
+  memset(&ss, 0, sizeof ss);
+  ss.sel_row = 77;
+  ss.n_skips = 1;
+  ss.skips[0] = 5;
+  ss.sel_seq = 9;
+  uint8_t buf[1 + sizeof ss];
+  buf[0] = 1;
+  memcpy(buf + 1, &ss, sizeof ss);
+  CHECK(fake_write(KEY_SESSION, buf, 1 + CORE_SESSION_V1));
+  CoreSession d;
+  memset(&d, 0xff, sizeof d);
+  CHECK(core_session_load(FP, &d) && d.sel_row == 77 && d.skips[0] == 5 && d.sel_seq == 0);
+  CHECK(core_session_save(FP, &ss) && core_session_load(FP, &d) && d.sel_seq == 9);
+  CHECK(fake_write(KEY_SESSION, buf, 100) && !core_session_load(FP, &d));
+}
+
 // --- Task 6: the exchange ---------------------------------------------------------------------------
 
 static CoreLink LK;
@@ -2220,6 +2294,10 @@ int main(void) {
   RUN(plan_store_ab_survives_cut);
   RUN(plan_store_writes_only_changed_values);
   RUN(transition_cases);
+  RUN(finished_ring_keeps_five);
+  RUN(anchor_written_with_the_event);
+  RUN(outbox_header_old_size_loads);
+  RUN(session_old_size_loads);
   RUN(link_begin_numbers_and_records);
   RUN(link_begin_refused);
   RUN(link_other_exchange_ignored);

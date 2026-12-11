@@ -15,6 +15,13 @@ uint64_t fake_now_ms, fake_now_step_ms;
 int fake_now_reads;
 bool fake_connected;
 
+// hr.c stands in until Task 11; a workout's end must stop it (counted)
+static int HR_STOPS;
+void hr_workout_start(void) {}
+void hr_workout_stop(void) { HR_STOPS++; }
+void hr_set_begin(void) {}
+bool hr_set_end(int *avg, int *max) { *avg = *max = 0; return false; }
+int hr_now(void) { return 0; }
 #include "../src/c/store.c"
 #include "../src/c/link.c"
 #include "../src/c/app.c"
@@ -2352,6 +2359,237 @@ TEST(set_all_done) {
   CHECK(screen_set()->kind == SET_ALL_DONE);
 }
 
+// --- Task 10: Finish, Discard, the summary, the superset anchor
+
+// Every row of the live workout done but entry `ei`'s next open set (as a phone's sync would tick them).
+static void all_done_but(int ei) {
+  CoreWorkout *w = &app_get()->plan->workout;
+  int keep = core_set_index(w, &app_get()->ss, ei, -1);
+  for (int e = 0; e < w->n_entries; e++)
+    for (int k = 0; k < w->entries[e].n_sets; k++)
+      if (e != ei || k != keep) w->entries[e].sets[k].flags |= SET_DONE;
+}
+static bool outbox_has(int type, const char *wid) {
+  CoreEvent ev;
+  for (uint32_t pos = app_get()->h.first; pos < app_get()->h.end; pos++)
+    if (core_outbox_read(&STORE, &app_get()->h, pos, &ev) && ev.type == type && strcmp(ev.wid, wid) == 0) return true;
+  return false;
+}
+
+// The Select that logs the last open set opens Finish, once: Down back to Set and a redraw do not reopen it.
+TEST(last_set_opens_finish_once) {
+  paired(7, "plan-active");
+  all_done_but(1);
+  CHECK(!screen_finish_take());  // control: nothing logged yet
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(screen_finish_take());
+  CHECK(!screen_finish_take());
+  app_changed();
+  CHECK(!screen_finish_take());
+  CHECK(screen_set()->kind == SET_ALL_DONE);
+  CHECK(screen_set_select() == OB_OK && screen_finish_take());  // Select on "All sets done" opens it again
+  fresh();  // a set that is not the last: no Finish
+  paired(7, "plan-active");
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK && !screen_finish_take());
+}
+
+// Finish: the event written, the workout ended, its summary shown once; then Start.
+TEST(finish_writes_event_and_shows_summary) {
+  paired(7, "plan-active");
+  int before = app_get()->unsent_other;
+  screen_menu_finish();
+  const FinishView *f = screen_finish();
+  CHECK(f->kind == FIN_SHOW && strcmp(f->sum.name, app_get()->plan->workout.name) == 0 && f->sum.sets == 1);
+  CHECK(screen_summary() == NULL);
+  char name[CORE_NAME_LEN];
+  snprintf(name, sizeof name, "%s", f->sum.name);
+  HR_STOPS = 0;
+  fake_now_ms += 1800 * 1000;  // half an hour on
+  uint32_t ran = (uint32_t)(fake_now_ms / 1000) - app_get()->plan->workout.start;
+  CHECK(screen_finish_select() == OB_OK);
+  CHECK(HR_STOPS == 1);
+  CHECK(screen_summary() && screen_summary()->sum.duration_s == ran && ran >= 1800);
+  CHECK(outbox_has(EV_FINISH, "w1") && app_get()->unsent_other == before + 1);
+  CHECK(!core_live_running(app_get()->live) && core_is_ended(SS(), NULL, "w1"));
+  const AppEnded *s = screen_summary();
+  CHECK(s && s->here && s->sum.sets == 1 && strcmp(s->sum.name, name) == 0);
+  CHECK(screen_start_kind() != START_CONTINUE);
+  screen_summary_close();
+  CHECK(screen_summary() == NULL);
+  CHECK(screen_finish_select() == SCREEN_GONE);  // a second press: nothing more
+  CHECK(app_get()->unsent_other == before + 1);
+}
+
+// Finish retires the workout's rest and its alarm, also while the last confirm still needs a retry.
+TEST(finish_retires_rest_and_alarm_while_unconfirmed) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()) && alarms_live() == 1);
+  fake_connected = false;  // no exchange: nothing confirms or settles it meanwhile
+  app_get()->unconfirmed = true;
+  screen_menu_finish();
+  screen_finish();
+  CHECK(screen_finish_select() == OB_OK);
+  CHECK(!core_rest_running(SS()) && alarms_live() == 0 && SS()->wakeup_id == -1);
+  CHECK(s_rest_timer == NULL);
+  relaunch();
+  CHECK(!core_rest_running(SS()) && alarms_live() == 0);
+}
+
+// A Finish that can't be written changes nothing: workout, rest and alarm as they were, no summary.
+TEST(refused_finish_changes_nothing) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && alarms_live() == 1);
+  screen_menu_finish();
+  screen_finish();
+  fake_fail_key = KEY_OUTBOX;
+  CHECK(screen_finish_select() == OB_FAIL);
+  CHECK(core_live_running(app_get()->live) && core_rest_running(SS()) && alarms_live() == 1);
+  CHECK(screen_summary() == NULL && !outbox_has(EV_FINISH, "w1"));
+  CoreOutboxHeader was = app_get()->h;
+  app_get()->h.end = app_get()->h.first + CORE_OUTBOX_MAX;  // the ring full, nothing confirmed
+  CHECK(screen_finish_select() == OB_FULL);
+  app_get()->h = was;
+  CHECK(core_live_running(app_get()->live) && core_rest_running(SS()) && alarms_live() == 1 && !screen_summary());
+  CHECK(screen_finish_select() == OB_OK);  // as drawn, still: it goes now
+}
+
+// The Discard confirm acts only on the workout as drawn: a tick, an end or another workout in between redraws.
+TEST(discard_acts_on_the_drawn_workout) {
+  paired(7, "plan-active");
+  screen_menu_discard();
+  CHECK(screen_discard()->kind == FIN_SHOW);
+  app_get()->plan->workout.entries[1].sets[0].flags |= SET_DONE;  // the phone ticks a set meanwhile
+  int before = app_get()->unsent_other;
+  CHECK(screen_discard_select() == SCREEN_MOVED);
+  CHECK(app_get()->unsent_other == before && core_live_running(app_get()->live));
+  screen_discard();
+  app_get()->plan->workout.entries[7].sets[0].flags |= SET_DONE;  // a warm-up: the work-set count stays
+  CHECK(screen_discard_select() == SCREEN_MOVED && app_get()->unsent_other == before);
+  screen_discard();
+  app_get()->ss.prompt = 1;  // the pairing question is up: refused
+  CHECK(screen_discard_select() == SCREEN_MOVED && app_get()->unsent_other == before);
+  app_get()->ss.prompt = 0;
+  screen_discard();
+  CHECK(screen_discard_select() == OB_OK);
+  CHECK(outbox_has(EV_DISCARD, "w1") && !core_live_running(app_get()->live));
+  CHECK(screen_summary() == NULL);  // a discard shows none
+  fresh();
+  paired(7, "plan-active");
+  screen_menu_discard();
+  screen_discard();
+  app_sync();
+  js_sync("plan-other", 7, -1);  // another workout runs now
+  CHECK(screen_discard_select() == SCREEN_GONE && !outbox_has(EV_DISCARD, "w1"));
+  CHECK(!outbox_has(EV_DISCARD, app_get()->plan->workout.id));
+}
+
+// Ended on the phone: the old workout's summary, once, for that pairing only; its alarm retired.
+TEST(phone_end_shows_summary_once) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && alarms_live() == 1);
+  app_sync();
+  js_sync("plan-asleep", 7, -1);  // the phone finished it
+  CHECK(app_get()->transition == 1);
+  const AppEnded *s = screen_summary();
+  CHECK(s && !s->here && s->sum.sets == 2);
+  CHECK(alarms_live() == 0 && !core_rest_running(SS()));
+  screen_summary_close();
+  CHECK(screen_summary() == NULL);
+  app_sync();
+  js_sync("plan-asleep", 7, -1);
+  CHECK(screen_summary() == NULL);  // once
+  fresh();
+  paired(7, "plan-active");
+  app_sync();
+  js_sync("plan-asleep", 7, -1);
+  CHECK(screen_summary() != NULL);
+  app_get()->h.pair = 9;  // another pairing adopted before it was seen
+  CHECK(screen_summary() == NULL);
+  app_get()->h.pair = 7;
+  CHECK(screen_summary() == NULL);  // cleared, not hidden
+}
+
+// A workout the phone discarded shows no summary.
+TEST(phone_discard_shows_no_summary) {
+  paired(7, "plan-active");
+  app_sync();
+  js_sync("plan-discarded", 7, -1);
+  CHECK(app_get()->transition == 1 && screen_summary() == NULL);
+}
+
+// The phone ends the workout while the confirm can't write: the alarm is retired all the same.
+TEST(phone_end_retires_alarm_while_unconfirmed) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && alarms_live() == 1);
+  CHECK(js_sync("plan-active", 7, -1) == 1);  // the server takes the set; the workout runs on
+  CHECK(core_rest_running(SS()) && alarms_live() == 1);
+  app_sync();
+  fake_fail_key = KEY_EVENTS + app_get()->h.first % CORE_OUTBOX_MAX;  // the set's confirm can't write
+  js_sync("plan-asleep", 7, -1);
+  CHECK(app_get()->unconfirmed);
+  CHECK(alarms_live() == 0 && !core_rest_running(SS()) && screen_summary() != NULL);
+}
+
+// A plan stored but not shown, then shown by reconcile before the next exchange, whose confirm fails:
+// the summary of the workout it replaced is still published.
+TEST(reconcile_publishes_phone_end) {
+  paired(7, "plan-active");
+  fake_connected = false;  // no exchange under way when the sync below is asked for
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);  // an event waiting, for the confirm to fail on
+  size_t len = fixture("plan-asleep", BYTES);
+  rekey(BYTES, len, 7);
+  CHECK(core_plan_store(&STORE, BYTES, len));
+  app_get()->unconfirmed = true;
+  fake_fail_key = KEY_EVENTS + app_get()->h.first % CORE_OUTBOX_MAX;
+  fake_connected = true;
+  app_sync();
+  CHECK(!core_live_running(app_get()->live));
+  const AppEnded *s = screen_summary();
+  CHECK(s && !s->here && s->sum.sets == 2);
+}
+
+// R11: A1 and B1 of a superset logged with every selection save failing, then a relaunch: A2 is next,
+// not the phone's current exercise (the lunge).
+TEST(superset_next_after_failed_selection_saves) {
+  paired(7, "plan-superset");
+  sel_on(3);
+  CHECK(app_save_session());
+  fake_connected = false;
+  fake_fail_key = KEY_SESSION;
+  fake_fail_key_left = 50;
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);  // A1
+  const SetView *v = screen_set();
+  CHECK(v->ei == 4 && v->si == 0);      // B1
+  CHECK(screen_set_select() == OB_OK);
+  fake_fail_key = -1;
+  fake_fail_key = -1;
+  fake_fail_key_left = 0;
+  relaunch();
+  v = screen_set();
+  CHECK(v->kind == SET_ROW && v->ei == 3 && v->si == 1);
+}
+
+// The other way round: the selection saved after the last log (B1), then the phone does B1: the
+// selection is newer than the anchor (A1), so A2 follows B1, not B2 after A1.
+TEST(superset_selection_newer_than_anchor) {
+  paired(7, "plan-superset");
+  fake_connected = false;
+  sel_on(3);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);  // A1; B1 selected and saved
+  CHECK(screen_set()->ei == 4);
+  app_get()->plan->workout.entries[4].sets[0].flags |= SET_DONE;  // the phone logs B1 (a sync's plan)
+  const SetView *v = screen_set();
+  CHECK(v->kind == SET_ROW && v->ei == 3 && v->si == 1);
+}
+
 int main(void) {
   RUN(gate_pair_then_plan);
   RUN(gate_relaunch_shows_plan_before_sync);
@@ -2467,6 +2705,17 @@ int main(void) {
   RUN(late_failure_of_old_sync_not_counted_for_next);
   RUN(version_write_failure_stops_launch);
   RUN(old_layout_not_blessed_until_cleared);
+  RUN(last_set_opens_finish_once);
+  RUN(finish_writes_event_and_shows_summary);
+  RUN(finish_retires_rest_and_alarm_while_unconfirmed);
+  RUN(refused_finish_changes_nothing);
+  RUN(discard_acts_on_the_drawn_workout);
+  RUN(phone_end_shows_summary_once);
+  RUN(phone_discard_shows_no_summary);
+  RUN(phone_end_retires_alarm_while_unconfirmed);
+  RUN(reconcile_publishes_phone_end);
+  RUN(superset_next_after_failed_selection_saves);
+  RUN(superset_selection_newer_than_anchor);
   printf("%d failed\n", failures);
   return failures != 0;
 }

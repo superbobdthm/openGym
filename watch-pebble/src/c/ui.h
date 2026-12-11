@@ -30,6 +30,16 @@ void ui_rest_remove(void);
 void ui_rest_reload(void);
 bool ui_rest_shown(void);
 
+void ui_finish_push(bool discard);  // Finish, or the menu's Discard confirm, over Set
+void ui_finish_remove(void);         // both
+void ui_finish_reload(void);
+bool ui_finish_shown(void);
+
+void ui_summary_push(void);
+void ui_summary_remove(void);
+void ui_summary_reload(void);
+bool ui_summary_shown(void);
+
 void ui_prompt_push(void);
 void ui_prompt_remove(void);
 void ui_prompt_reload(void);

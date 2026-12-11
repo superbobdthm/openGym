@@ -90,3 +90,21 @@ bool screen_open_on_set(bool launch);
 const RestView *screen_rest(void);
 int screen_rest_add(int delta_s);  // Up +15, Down -15 (a skip at 15 s or less): OB_OK, OB_FAIL, SCREEN_MOVED
 int screen_rest_skip(void);         // Select
+
+// --- Finish, Discard, the summary (Task 10). Finish and the Discard confirm are bound to the workout
+// they opened for, and their Select acts only on the state last drawn (else SCREEN_MOVED: redraw;
+// SCREEN_GONE: that workout no longer runs). Refused while the pairing question is open.
+enum { FIN_GONE = 0, FIN_SHOW };
+typedef struct {
+  int kind;         // FIN_*
+  CoreSummary sum;  // name, sets done, what the watch could not show
+} FinishView;
+bool screen_finish_take(void);   // Finish should open now (the last set logged, Select on All sets done): once
+void screen_menu_finish(void);   // the menu's Finish: Finish opens for the workout now
+void screen_menu_discard(void);  // the menu's Discard: its confirm opens for the workout now
+const FinishView *screen_finish(void);   // draw-only
+const FinishView *screen_discard(void);  // draw-only
+int screen_finish_select(void);  // OB_OK (the summary is up), OB_FULL, OB_FAIL, SCREEN_MOVED, SCREEN_GONE
+int screen_discard_select(void); // the same, Start after OB_OK
+const AppEnded *screen_summary(void);  // the summary to show now, or NULL
+void screen_summary_close(void);

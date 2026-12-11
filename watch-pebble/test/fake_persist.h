@@ -22,6 +22,7 @@ static int fake_writes;      // writes tried since fake_reset
 static int fake_cut_at;      // 0: never; else the write number that dies, with all after it
 static int fake_fail_once;   // 0: never; else the one write number that fails
 static int fake_fail_key = -1; // -1: never; else the next write (or removal) of this key fails, once
+static int fake_fail_key_left;  // more than 1: that many writes (or removals) of the key fail in a row
 static int fake_read_fail_key = -1; // -1: never; else a read of this key fails, once (a busy bus)
 static int fake_read_fail_skip;      // reads of that key that still work before the one that fails
 
@@ -29,16 +30,21 @@ static void fake_reset(void) {
   memset(FAKE, 0, sizeof FAKE);
   fake_writes = fake_cut_at = fake_fail_once = 0;
   fake_fail_key = -1;
+  fake_fail_key_left = 0;
   fake_read_fail_key = -1;
   fake_read_fail_skip = 0;
 }
 
+static bool fake_key_fails(uint32_t key) {
+  if (fake_fail_key < 0 || key != (uint32_t)fake_fail_key) return false;
+  if (fake_fail_key_left > 1) fake_fail_key_left--;
+  else fake_fail_key = -1, fake_fail_key_left = 0;
+  return true;
+}
+
 static bool fake_write(uint32_t key, const void *data, size_t len) {
   fake_writes++;
-  if (fake_fail_key >= 0 && key == (uint32_t)fake_fail_key) {
-    fake_fail_key = -1;
-    return false;
-  }
+  if (fake_key_fails(key)) return false;
   if (fake_cut_at && fake_writes >= fake_cut_at) return false;
   if (fake_fail_once && fake_writes == fake_fail_once) return false;
   if (key >= FAKE_KEYS || len > 256) return false;
@@ -62,10 +68,7 @@ static int fake_read(uint32_t key, void *buf, size_t len) {
 
 static bool fake_remove(uint32_t key) {
   fake_writes++;
-  if (fake_fail_key >= 0 && key == (uint32_t)fake_fail_key) {
-    fake_fail_key = -1;
-    return false;
-  }
+  if (fake_key_fails(key)) return false;
   if (fake_cut_at && fake_writes >= fake_cut_at) return false;
   if (fake_fail_once && fake_writes == fake_fail_once) return false;
   if (key < FAKE_KEYS) FAKE[key].used = false;
