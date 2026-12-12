@@ -243,9 +243,8 @@ static void menu_select(MenuLayer *m, MenuIndex *idx, void *ctx) {
     // Finish or the Discard confirm, bound to the workout Set was drawn for (screen.c)
     if (s_menu_win) window_stack_remove(s_menu_win, false);
     if (screen_set_bound()) {
-      if (it == ITEM_FINISH) screen_menu_finish();
-      else screen_menu_discard();
-      ui_finish_push(it == ITEM_DISCARD);
+      // refused (the pairing question is up): nothing is pushed, the question shows
+      if (it == ITEM_FINISH ? screen_menu_finish() : screen_menu_discard()) ui_finish_push(it == ITEM_DISCARD);
     } else {
       gone();
     }

@@ -745,18 +745,21 @@ static bool session_stored(const CorePersist *p, const CoreSession *ss) {
 }
 
 // The anchor (R11) moves to the phone's set id with the selection (core_adopt_keys), or a relaunch
-// could not find the last set logged once the rows have ids. Not saved: the next confirm moves it.
-static void adopt_anchor(const CorePersist *p, CoreOutboxHeader *h, const CoreWorkout *w) {
-  if (!h->last_key || h->last_wid != core_fnv(w->id)) return;
+// could not find the last set logged once the rows have ids. False when its write failed: nothing may
+// be let go of then (the events are what the anchor stands in for), and the next confirm moves it.
+static bool adopt_anchor(const CorePersist *p, CoreOutboxHeader *h, const CoreWorkout *w) {
+  if (!h->last_key || h->last_wid != core_fnv(w->id)) return true;
   for (int ei = 0; ei < w->n_entries; ei++)
     for (int si = 0; si < w->entries[ei].n_sets; si++) {
       const CoreSet *s = &w->entries[ei].sets[si];
       if (!s->sid[0] || place_key(w->entries[ei].ex_id, ei, si) != h->last_key) continue;
       CoreOutboxHeader nh = *h;
       nh.last_key = core_fnv(s->sid);
-      if (core_outbox_save(p, &nh)) *h = nh;
-      return;
+      if (!core_outbox_save(p, &nh)) return false;
+      *h = nh;
+      return true;
     }
+  return true;
 }
 
 int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePlan *plan, CoreSession *ss) {
@@ -780,7 +783,7 @@ int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePla
     *ss = before;
     return -1;
   }
-  if (adopt) adopt_anchor(p, h, &plan->workout);
+  if (adopt && !adopt_anchor(p, h, &plan->workout)) return -1;
 
   int marked = 0;
   bool ok = true;
@@ -1328,8 +1331,16 @@ bool core_pick_take(const CorePersist *p, const CoreOutboxHeader *h, const CoreS
 bool core_reconcile(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, CorePlan *plan, int *live,
                     uint8_t *buf, size_t cap, CoreOwnTemplate own_template, void *ctx, bool stored) {
   bool ok;
-  size_t n = core_plan_load(p, buf, cap);
-  if (stored && !n) return false;  // there but not read (a busy bus): nothing changes, read again later
+  // A pointer that reads but names no valid plan is no plan; one that does not read, or a plan whose
+  // values do not read, is there but unread (a busy bus): nothing changes, read again later (T10 r2 R4).
+  size_t n = 0;
+  PlanPtr ptr;
+  int r = p->read(KEY_PLAN_PTR, &ptr, sizeof ptr);
+  if (r < 0 && stored) return false;
+  if (r == (int)sizeof ptr && ptr.slot <= 1 && fits_slot(ptr.len) && ptr.len <= cap) {
+    if (!read_values(p, plan_slot(ptr.slot), buf, ptr.len)) return false;
+    n = ptr.len;
+  }
   if (n && core_plan_decode(buf, n, plan)) {
     ok = core_outbox_confirm(p, h, plan, ss) >= 0;  // the ends noted and stored first
   } else {

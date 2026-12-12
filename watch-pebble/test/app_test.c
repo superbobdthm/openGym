@@ -220,13 +220,21 @@ static int alarm_one(time_t *at, int32_t *cookie) {
 }
 
 static int REFRESHES;  // screens redrawn: each pick outcome must reach the screen
+static bool FIN_DUE_SEEN;  // a redraw with Finish due while its workout still runs (T10 r2 R1)
 static bool WOKE_AT_REFRESH, BUZZ_REFRESH_SEEN;  // the woke flag at the first redraw after the end's buzz
+static bool fin_due_over_its_workout(void);
 void ui_refresh(void) {
   REFRESHES++;
+  if (fin_due_over_its_workout()) FIN_DUE_SEEN = true;
   if (DOUBLE_PULSES > 0 && !BUZZ_REFRESH_SEEN) {
     BUZZ_REFRESH_SEEN = true;
     WOKE_AT_REFRESH = s_woke;
   }
+}
+
+static bool fin_due_over_its_workout(void) {
+  App *a = app_get();
+  return a->plan && s_fin_due && core_live_running(a->live) && s_fin.wid == core_fnv(a->plan->workout.id);
 }
 
 // --- Reading what was sent
@@ -2722,12 +2730,27 @@ TEST(no_end_screen_opens_under_the_question) {
   CHECK(screen_set()->kind == SET_ALL_DONE);
   app_get()->ss.prompt = 1;
   CHECK(screen_set_select() == SCREEN_MOVED && !screen_finish_take());
-  screen_menu_finish();
+  CHECK(!screen_menu_finish());  // refused: the menu pushes nothing (T10 r2 R2)
   CHECK(screen_finish()->kind == FIN_GONE);
-  screen_menu_discard();
+  CHECK(!screen_menu_discard());
   CHECK(screen_discard()->kind == FIN_GONE);
   app_get()->ss.prompt = 0;
   CHECK(screen_set_select() == OB_OK && screen_finish_take());
+}
+
+// "All sets done" draws the waiting line: its Select after that changed only redraws (T10 r2 R2).
+TEST(all_done_select_after_the_waiting_line_changed_redraws) {
+  paired(7, "plan-active");
+  all_done_but(1);
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK && screen_finish_take());
+  CHECK(screen_set()->kind == SET_ALL_DONE);
+  app_get()->unsent_sets += 1;
+  CHECK(screen_set_select() == SCREEN_MOVED && !screen_finish_take());
+  CHECK(screen_set()->kind == SET_ALL_DONE);
+  CHECK(screen_set_select() == OB_OK && screen_finish_take());
+  CHECK(screen_menu_finish());
 }
 
 // A rest's end under the summary does not open Set when the summary closes: it closes to Start, and
@@ -2756,7 +2779,9 @@ TEST(last_set_finish_gone_when_its_sync_swaps_the_workout) {
   app_get()->unconfirmed = true;
   sel_on(1);
   screen_set();
+  FIN_DUE_SEEN = false;
   CHECK(screen_set_select() == OB_OK);
+  CHECK(FIN_DUE_SEEN);  // Finish was put up before the sync (brief 1), then taken away with Set
   CHECK(core_live_running(app_get()->live) && strcmp(app_get()->plan->workout.id, "w1") != 0);
   CHECK(screen_finish_take() && !screen_set_bound());
   CHECK(screen_finish()->kind == FIN_GONE && screen_finish_select() == SCREEN_GONE);
@@ -2764,8 +2789,8 @@ TEST(last_set_finish_gone_when_its_sync_swaps_the_workout) {
 }
 
 // R11's anchor counts only when it is newer than the selection; when a newer selection's row is gone,
-// the set after the last one logged is still the best guess (kept: T10 R5 split).
-TEST(superset_vanished_selection_falls_back_to_the_anchor) {
+// the phone's current exercise follows, as the spec says (T10 r2 R5: Claude conceded).
+TEST(superset_vanished_selection_falls_back_to_the_phone) {
   paired(7, "plan-superset");
   fake_connected = false;
   sel_on(3);
@@ -2774,7 +2799,8 @@ TEST(superset_vanished_selection_falls_back_to_the_anchor) {
   CHECK(screen_set()->ei == 4);
   strcpy(app_get()->plan->workout.entries[4].sets[0].sid, "b1-new");  // the phone's B1 now another row
   const SetView *v = screen_set();
-  CHECK(v->kind == SET_ROW && v->ei == 4 && v->si == 0);
+  const CoreWorkout *w = &app_get()->plan->workout;
+  CHECK(v->kind == SET_ROW && v->ei == open_from(w, SS(), w->cur) && v->ei != 4);
 }
 
 int main(void) {
@@ -2913,7 +2939,8 @@ int main(void) {
   RUN(no_end_screen_opens_under_the_question);
   RUN(summary_close_goes_to_start);
   RUN(last_set_finish_gone_when_its_sync_swaps_the_workout);
-  RUN(superset_vanished_selection_falls_back_to_the_anchor);
+  RUN(superset_vanished_selection_falls_back_to_the_phone);
+  RUN(all_done_select_after_the_waiting_line_changed_redraws);
   printf("%d failed\n", failures);
   return failures != 0;
 }

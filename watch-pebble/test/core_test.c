@@ -1466,11 +1466,41 @@ TEST(anchor_moves_to_the_phones_set_id) {
   CHECK(H.last_wid == core_fnv("watch-pb-1") && H.last_key == core_row_key(&P.workout, 1, 0));
   strcpy(P.workout.entries[0].sets[0].sid, "p0-0"); strcpy(P.workout.entries[0].sets[1].sid, "p0-1");
   strcpy(P.workout.entries[1].sets[0].sid, "p1-0"); strcpy(P.workout.entries[1].sets[1].sid, "p1-1");
+  uint32_t place = H.last_key;
+  fake_fail_key = KEY_OUTBOX;  // the anchor's move can't write: nothing is let go of (T10 r2 R5)
+  CHECK(core_outbox_confirm(FP, &H, &P, &S) == -1);
+  CHECK(H.last_key == place && H.first == 0);
   core_outbox_confirm(FP, &H, &P, &S);
   CHECK(S.adopted == core_fnv("watch-pb-1"));
   CHECK(H.last_key == core_fnv("p1-0") && H.last_wid == core_fnv("watch-pb-1"));
   CoreOutboxHeader d;
   CHECK(core_outbox_load(FP, &d) && d.last_key == core_fnv("p1-0"));
+}
+
+// A plan pointer that reads but holds no valid plan is no plan (else every reconcile fails and no sync
+// can bring a new one); a pointer that does not read changes nothing (T10 r2 R4).
+static bool no_own(const char *wid, CoreWorkout *out, void *ctx) { (void)wid; (void)out; (void)ctx; return false; }
+TEST(malformed_plan_pointer_is_no_plan) {
+  static uint8_t B2[CORE_PLAN_MAX];
+  ob_new();
+  memset(&S, 0, sizeof S);
+  int live;
+  uint32_t bad[2] = { 5, 100 };  // no such slot
+  CHECK(FP->write(KEY_PLAN_PTR, bad, sizeof bad));
+  plan_with("w1", 1, 1);
+  CHECK(core_reconcile(FP, &H, &S, &P, &live, B2, sizeof B2, no_own, NULL, true));
+  CHECK(P.pair == 0 && !core_live_running(live));
+  plan_with("w1", 1, 1);
+  fake_read_fail_key = KEY_PLAN_PTR;  // there, not read: nothing changes
+  CHECK(!core_reconcile(FP, &H, &S, &P, &live, B2, sizeof B2, no_own, NULL, true));
+  CHECK(P.pair == 7 && strcmp(P.workout.id, "w1") == 0);
+  size_t n = load("plan-asleep.bin");  // a good pointer whose plan values do not read: the same
+  CHECK(core_plan_store(FP, BUF, n));
+  uint32_t ptr[2];
+  CHECK(FP->read(KEY_PLAN_PTR, ptr, sizeof ptr) == (int)sizeof ptr);
+  fake_read_fail_key = ptr[0] ? KEY_SLOT_B : KEY_SLOT_A;
+  CHECK(!core_reconcile(FP, &H, &S, &P, &live, B2, sizeof B2, no_own, NULL, true));
+  CHECK(P.pair == 7 && strcmp(P.workout.id, "w1") == 0);
 }
 
 // Another pairing: the old one's anchor goes, on both paths (review T10 R5).
@@ -2341,6 +2371,7 @@ int main(void) {
   RUN(outbox_header_old_size_loads);
   RUN(anchor_moves_to_the_phones_set_id);
   RUN(new_pairing_drops_the_anchor);
+  RUN(malformed_plan_pointer_is_no_plan);
   RUN(session_old_size_loads);
   RUN(link_begin_numbers_and_records);
   RUN(link_begin_refused);

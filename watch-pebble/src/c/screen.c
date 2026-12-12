@@ -91,6 +91,7 @@ static struct {
 typedef struct {
   uint32_t wid, key;
   int side, kind, has, unit;
+  int wait[3];  // "All sets done": its waiting line (unsent sets, other, accepted)
 } Frame;
 
 static SetView s_view;     // the view last drawn, values as shown
@@ -180,7 +181,7 @@ static void make(SetView *v, Frame *f, uint32_t *sel) {
     // before it: the selection saves after it failed (R11).
     const CoreOutboxHeader *h = &a->h;
     uint32_t anchor = h->last_wid == wid ? h->last_key : 0;
-    uint32_t from[2] = { ss->sel_row, anchor };
+    uint32_t from[2] = { ss->sel_row, 0 };  // a newer selection gone: the phone's exercise (spec)
     if (anchor && ss->sel_seq < h->last_seq) {
       from[0] = anchor;
       from[1] = ss->sel_row;
@@ -198,6 +199,9 @@ static void make(SetView *v, Frame *f, uint32_t *sel) {
   }
   if (ei < 0 || si < 0) {
     v->kind = f->kind = SET_ALL_DONE;
+    f->wait[0] = a->unsent_sets;
+    f->wait[1] = a->unsent_other;
+    f->wait[2] = a->accepted;
     return;
   }
   const CoreEntry *e = &w->entries[ei];
@@ -298,7 +302,7 @@ static int target(const Frame *want, int *ei, int *si) {
   make(&v, &f, &sel);
   if (!f.wid) return SCREEN_GONE;
   if (f.key != want->key || f.side != want->side || f.kind != want->kind || f.has != want->has ||
-      f.unit != want->unit)
+      f.unit != want->unit || memcmp(f.wait, want->wait, sizeof f.wait) != 0)
     return SCREEN_MOVED;
   *ei = v.ei;
   *si = v.si;
@@ -366,7 +370,10 @@ static int log_set(int ei, int si, int side, int32_t wt, int r, int sec) {
     core_rest_set(&a->ss, tick + (uint64_t)rest_s * 1000, (uint32_t)rest_s, tick);
     app_rest_commit(&was, true);
   }
-  if (open_from(w, &a->ss, 0) < 0) finish_due();  // its last open set: Finish, bound before the sync
+  if (open_from(w, &a->ss, 0) < 0) {  // its last open set: Finish, bound and put up before the sync (brief 1)
+    finish_due();
+    app_changed();
+  }
   app_sync();
   app_changed();
   return OB_OK;
@@ -615,8 +622,8 @@ bool screen_finish_take(void) {
   s_fin_due = false;
   return due;
 }
-void screen_menu_finish(void) { end_open(&s_fin); }
-void screen_menu_discard(void) { end_open(&s_dis); }
+bool screen_menu_finish(void) { end_open(&s_fin); return s_fin.wid != 0; }
+bool screen_menu_discard(void) { end_open(&s_dis); return s_dis.wid != 0; }
 const FinishView *screen_finish(void) { return end_draw(&s_fin); }
 const FinishView *screen_discard(void) { return end_draw(&s_dis); }
 int screen_finish_select(void) { return end_select(&s_fin, EV_FINISH); }

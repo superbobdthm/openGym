@@ -100,8 +100,8 @@ typedef struct {
   CoreSummary sum;  // name, sets done, what the watch could not show
 } FinishView;
 bool screen_finish_take(void);   // Finish should open now (the last set logged, Select on All sets done): once
-void screen_menu_finish(void);   // the menu's Finish: Finish opens for the workout now
-void screen_menu_discard(void);  // the menu's Discard: its confirm opens for the workout now
+bool screen_menu_finish(void);   // the menu's Finish: Finish opens for the workout now (false: refused)
+bool screen_menu_discard(void);  // the menu's Discard: its confirm opens for the workout now (false: refused)
 const FinishView *screen_finish(void);   // draw-only
 const FinishView *screen_discard(void);  // draw-only
 int screen_finish_select(void);  // OB_OK (the summary is up), OB_FULL, OB_FAIL, SCREEN_MOVED, SCREEN_GONE
