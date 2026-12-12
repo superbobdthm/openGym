@@ -23,6 +23,8 @@ static uint32_t place_key(const char *ex_id, int ei, int si) {
   return core_fnv(buf);
 }
 
+uint32_t core_place_key(const char *ex_id, int ei, int si) { return place_key(ex_id, ei, si); }
+
 uint32_t core_row_key(const CoreWorkout *w, int ei, int si) {
   const CoreEntry *e = &w->entries[ei];
   const CoreSet *s = &e->sets[si];
@@ -912,12 +914,14 @@ static bool write_values(const CorePersist *p, uint32_t key, const uint8_t *byte
   return true;
 }
 
-static bool read_values(const CorePersist *p, uint32_t key, uint8_t *buf, size_t len) {
+// 1 when every value read whole; 0 when one read short (a damaged record); -1 when one did not read.
+static int read_values(const CorePersist *p, uint32_t key, uint8_t *buf, size_t len) {
   for (size_t off = 0; off < len; off += 256, key++) {
     size_t n = len - off < 256 ? len - off : 256;
-    if (p->read(key, buf + off, n) != (int)n) return false;
+    int r = p->read(key, buf + off, n);
+    if (r != (int)n) return r < 0 ? -1 : 0;
   }
-  return true;
+  return 1;
 }
 
 static bool read_plan_ptr(const CorePersist *p, PlanPtr *ptr) {
@@ -1019,7 +1023,7 @@ bool core_plan_store(const CorePersist *p, const uint8_t *bytes, size_t len) {
 size_t core_plan_load(const CorePersist *p, uint8_t *buf, size_t max) {
   PlanPtr ptr;
   if (!read_plan_ptr(p, &ptr) || ptr.len > max) return 0;
-  return read_values(p, plan_slot(ptr.slot), buf, ptr.len) ? ptr.len : 0;
+  return read_values(p, plan_slot(ptr.slot), buf, ptr.len) > 0 ? ptr.len : 0;
 }
 
 bool core_own_store(const CorePersist *p, const uint8_t *bytes, size_t len, const char *wid) {
@@ -1051,7 +1055,7 @@ bool core_own_claim(const CorePersist *p, const char *wid) {
 size_t core_own_load(const CorePersist *p, const char *wid, uint8_t *buf, size_t max) {
   OwnPtr op;
   if (!read_own_ptr(p, &op) || strcmp(op.wid, wid) != 0 || op.len > max) return 0;
-  return read_values(p, KEY_OWN, buf, op.len) ? op.len : 0;
+  return read_values(p, KEY_OWN, buf, op.len) > 0 ? op.len : 0;
 }
 
 // --- The live workout
@@ -1331,15 +1335,17 @@ bool core_pick_take(const CorePersist *p, const CoreOutboxHeader *h, const CoreS
 bool core_reconcile(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, CorePlan *plan, int *live,
                     uint8_t *buf, size_t cap, CoreOwnTemplate own_template, void *ctx, bool stored) {
   bool ok;
-  // A pointer that reads but names no valid plan is no plan; one that does not read, or a plan whose
-  // values do not read, is there but unread (a busy bus): nothing changes, read again later (T10 r2 R4).
+  // A pointer that reads but names no valid plan is no plan, as is one whose values read short (T10 r3
+  // R4); one that does not read, or a plan whose values do not read, is there but unread (a busy bus):
+  // nothing changes, read again later (T10 r2 R4).
   size_t n = 0;
   PlanPtr ptr;
   int r = p->read(KEY_PLAN_PTR, &ptr, sizeof ptr);
   if (r < 0 && stored) return false;
   if (r == (int)sizeof ptr && ptr.slot <= 1 && fits_slot(ptr.len) && ptr.len <= cap) {
-    if (!read_values(p, plan_slot(ptr.slot), buf, ptr.len)) return false;
-    n = ptr.len;
+    int got = read_values(p, plan_slot(ptr.slot), buf, ptr.len);
+    if (got < 0) return false;
+    if (got > 0) n = ptr.len;
   }
   if (n && core_plan_decode(buf, n, plan)) {
     ok = core_outbox_confirm(p, h, plan, ss) >= 0;  // the ends noted and stored first

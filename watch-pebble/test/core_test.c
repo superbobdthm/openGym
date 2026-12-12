@@ -1501,6 +1501,10 @@ TEST(malformed_plan_pointer_is_no_plan) {
   fake_read_fail_key = ptr[0] ? KEY_SLOT_B : KEY_SLOT_A;
   CHECK(!core_reconcile(FP, &H, &S, &P, &live, B2, sizeof B2, no_own, NULL, true));
   CHECK(P.pair == 7 && strcmp(P.workout.id, "w1") == 0);
+  ptr[1] += 1;  // a pointer one byte longer than its plan: the last value reads short, a damaged
+  CHECK(FP->write(KEY_PLAN_PTR, ptr, sizeof ptr));  // record, not a busy bus: no plan (T10 r3 R4)
+  CHECK(core_reconcile(FP, &H, &S, &P, &live, B2, sizeof B2, no_own, NULL, true));
+  CHECK(P.pair == 0 && !core_live_running(live));
 }
 
 // Another pairing: the old one's anchor goes, on both paths (review T10 R5).

@@ -92,6 +92,7 @@ typedef struct {
   uint32_t wid, key;
   int side, kind, has, unit;
   int wait[3];  // "All sets done": its waiting line (unsent sets, other, accepted)
+  uint32_t name;  // and the workout's name it shows (review T10 r3 R2)
 } Frame;
 
 static SetView s_view;     // the view last drawn, values as shown
@@ -118,12 +119,13 @@ static bool find_row(const CoreWorkout *w, const CoreSession *ss, uint32_t key, 
   return false;
 }
 
-// Where row key `key` is now, open or not.
+// Where row key `key` is now, open or not. A key from before the phone gave the rows ids is found by
+// its place: the anchor keeps it when its move did not write (review T10 r3 R5).
 static bool locate_row(const CoreWorkout *w, uint32_t key, int *ei, int *si) {
   if (!key) return false;
   for (int e = 0; e < w->n_entries; e++)
     for (int s = 0; s < w->entries[e].n_sets; s++)
-      if (core_row_key(w, e, s) == key) {
+      if (core_row_key(w, e, s) == key || core_place_key(w->entries[e].ex_id, e, s) == key) {
         *ei = e;
         *si = s;
         return true;
@@ -202,6 +204,7 @@ static void make(SetView *v, Frame *f, uint32_t *sel) {
     f->wait[0] = a->unsent_sets;
     f->wait[1] = a->unsent_other;
     f->wait[2] = a->accepted;
+    f->name = core_fnv(w->name);
     return;
   }
   const CoreEntry *e = &w->entries[ei];
@@ -302,7 +305,8 @@ static int target(const Frame *want, int *ei, int *si) {
   make(&v, &f, &sel);
   if (!f.wid) return SCREEN_GONE;
   if (f.key != want->key || f.side != want->side || f.kind != want->kind || f.has != want->has ||
-      f.unit != want->unit || memcmp(f.wait, want->wait, sizeof f.wait) != 0)
+      f.unit != want->unit || memcmp(f.wait, want->wait, sizeof f.wait) != 0 ||
+      f.name != want->name)
     return SCREEN_MOVED;
   *ei = v.ei;
   *si = v.si;

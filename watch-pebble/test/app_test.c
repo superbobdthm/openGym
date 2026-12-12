@@ -2676,6 +2676,25 @@ TEST(superset_selection_newer_than_anchor) {
   CHECK(v->kind == SET_ROW && v->ei == 3 && v->si == 1);
 }
 
+// The anchor's move to the phone's set id did not write (the confirm returned -1 with the rows' ids
+// live): it still names B1 by its place. B1 is found by it all the same, so A2 follows, not B2 after the
+// older selection (A1) (review T10 r3 R5).
+TEST(superset_anchor_found_by_its_place) {
+  paired(7, "plan-superset");
+  fake_connected = false;
+  CoreWorkout *w = &app_get()->plan->workout;
+  CoreOutboxHeader *h = &app_get()->h;
+  w->entries[3].sets[0].flags |= SET_DONE;  // A1
+  w->entries[4].sets[0].flags |= SET_DONE;  // B1
+  app_get()->ss.sel_row = core_row_key(w, 3, 0);
+  app_get()->ss.sel_seq = 1;
+  h->last_wid = core_fnv(w->id);
+  h->last_key = core_place_key(w->entries[4].ex_id, 4, 0);
+  h->last_seq = 2;
+  const SetView *v = screen_set();
+  CHECK(v->kind == SET_ROW && v->ei == 3 && v->si == 1);
+}
+
 // A stored plan that can't be read (a busy bus) is not the phone ending the workout: nothing changes,
 // no summary, the alarm and heart rate kept; it is read again before the next exchange (review T10 R4).
 TEST(unreadable_plan_is_not_an_end) {
@@ -2751,6 +2770,11 @@ TEST(all_done_select_after_the_waiting_line_changed_redraws) {
   CHECK(screen_set()->kind == SET_ALL_DONE);
   CHECK(screen_set_select() == OB_OK && screen_finish_take());
   CHECK(screen_menu_finish());
+  CHECK(screen_set()->kind == SET_ALL_DONE);
+  strcpy(app_get()->plan->workout.name, "Renamed");  // the phone renames it: the screen showed the old
+  CHECK(screen_set_select() == SCREEN_MOVED && !screen_finish_take());  // name (review T10 r3 R2)
+  CHECK(screen_set()->kind == SET_ALL_DONE);
+  CHECK(screen_set_select() == OB_OK && screen_finish_take());
 }
 
 // A rest's end under the summary does not open Set when the summary closes: it closes to Start, and
@@ -2932,6 +2956,7 @@ int main(void) {
   RUN(failed_reconcile_still_redraws);
   RUN(superset_next_after_failed_selection_saves);
   RUN(superset_selection_newer_than_anchor);
+  RUN(superset_anchor_found_by_its_place);
   RUN(superset_next_after_confirm);
   RUN(unreadable_plan_is_not_an_end);
   RUN(relaunch_retires_an_ended_workouts_alarm_while_unconfirmed);

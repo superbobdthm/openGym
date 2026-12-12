@@ -183,6 +183,7 @@ typedef struct {
 uint32_t core_fnv(const char *s);  // FNV-1a; never 0, which means "none"
 // A row's identity: its sid when the phone gave one, else "<ex_id>#<ei>#<si>".
 uint32_t core_row_key(const CoreWorkout *w, int ei, int si);
+uint32_t core_place_key(const char *ex_id, int ei, int si);  // a row's key before the phone gave it an id
 bool core_skip(CoreSession *ss, uint32_t key);  // false when CORE_MAX_SKIPS are used
 bool core_is_skipped(const CoreSession *ss, uint32_t key);
 // A cardio or phone-only exercise passed over, once for the exercise. Kept by its id and which time
