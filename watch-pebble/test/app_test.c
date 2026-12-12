@@ -2589,6 +2589,22 @@ TEST(reconcile_publishes_phone_end) {
   CHECK(s && !s->here && s->sum.sets == 2);
 }
 
+// The same with the confirm failing (an accepted set's mark can't write): the sync does not start, and
+// the summary still reaches the screen (review T10 R4).
+TEST(failed_reconcile_still_redraws) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK);
+  CHECK(js_sync("plan-active", 7, -1) == 1);  // the server takes the set; the workout runs on
+  size_t len = fixture("plan-asleep", BYTES);
+  rekey(BYTES, len, 7);
+  CHECK(core_plan_store(&STORE, BYTES, len));
+  app_get()->unconfirmed = true;
+  fake_fail_key = KEY_EVENTS + app_get()->h.first % CORE_OUTBOX_MAX;
+  int before = REFRESHES;
+  app_sync();
+  CHECK(app_get()->unconfirmed && screen_summary() != NULL && REFRESHES > before);
+}
+
 // R11: A1 and B1 of a superset logged with every selection save failing, then a relaunch: A2 is next,
 // not the phone's current exercise (the lunge).
 TEST(superset_next_after_failed_selection_saves) {
@@ -2650,6 +2666,115 @@ TEST(superset_selection_newer_than_anchor) {
   app_get()->plan->workout.entries[4].sets[0].flags |= SET_DONE;  // the phone logs B1 (a sync's plan)
   const SetView *v = screen_set();
   CHECK(v->kind == SET_ROW && v->ei == 3 && v->si == 1);
+}
+
+// A stored plan that can't be read (a busy bus) is not the phone ending the workout: nothing changes,
+// no summary, the alarm and heart rate kept; it is read again before the next exchange (review T10 R4).
+TEST(unreadable_plan_is_not_an_end) {
+  rest_ready();
+  fake_connected = false;  // no exchange under way when the sync below is asked for
+  CHECK(log_bench() == OB_OK && alarms_live() == 1);
+  fake_connected = true;
+  app_get()->unconfirmed = true;
+  HR_STOPS = 0;
+  fake_read_fail_key = KEY_PLAN_PTR;
+  app_sync();
+  CHECK(screen_summary() == NULL && HR_STOPS == 0 && alarms_live() == 1);
+  CHECK(app_get()->unconfirmed && core_live_running(app_get()->live) && core_rest_running(SS()));
+  app_sync();  // read now: the workout runs on
+  CHECK(!app_get()->unconfirmed && core_live_running(app_get()->live) && alarms_live() == 1);
+  CHECK(screen_summary() == NULL);
+}
+
+// The phone ended the workout and the app was closed: at the relaunch the confirm can't write, and no
+// workout is in memory yet. The ended workout's alarm is retired all the same (review T10 R3).
+TEST(relaunch_retires_an_ended_workouts_alarm_while_unconfirmed) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && alarms_live() == 1);
+  CHECK(js_sync("plan-active", 7, -1) == 1);  // the server takes the set; the workout runs on
+  size_t len = fixture("plan-asleep", BYTES);
+  rekey(BYTES, len, 7);
+  CHECK(core_plan_store(&STORE, BYTES, len));  // the phone ended it: stored, not shown yet
+  fake_fail_key = KEY_EVENTS + app_get()->h.first % CORE_OUTBOX_MAX;
+  relaunch();
+  CHECK(app_get()->unconfirmed && !core_live_running(app_get()->live));
+  CHECK(alarms_live() == 0 && SS()->wakeup_id == -1);
+}
+
+// Finish and Discard draw the waiting line: a press after it changed only redraws (review T10 R2).
+TEST(end_press_after_the_waiting_line_changed_redraws) {
+  paired(7, "plan-active");
+  screen_menu_finish();
+  screen_finish();
+  app_get()->unsent_sets += 1;  // an ACK or a log since it was drawn
+  CHECK(screen_finish_select() == SCREEN_MOVED);
+  screen_finish();
+  CHECK(screen_finish_select() == OB_OK);
+}
+
+// Under the pairing question nothing opens Finish or Discard (review T10 R2).
+TEST(no_end_screen_opens_under_the_question) {
+  paired(7, "plan-active");
+  all_done_but(1);
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK && screen_finish_take());
+  CHECK(screen_set()->kind == SET_ALL_DONE);
+  app_get()->ss.prompt = 1;
+  CHECK(screen_set_select() == SCREEN_MOVED && !screen_finish_take());
+  screen_menu_finish();
+  CHECK(screen_finish()->kind == FIN_GONE);
+  screen_menu_discard();
+  CHECK(screen_discard()->kind == FIN_GONE);
+  app_get()->ss.prompt = 0;
+  CHECK(screen_set_select() == OB_OK && screen_finish_take());
+}
+
+// A rest's end under the summary does not open Set when the summary closes: it closes to Start, and
+// the flag does not linger (review T10).
+TEST(summary_close_goes_to_start) {
+  paired(7, "plan-active");
+  app_sync();
+  js_sync("plan-other", 7, -1);  // A's summary up, B runs
+  CHECK(screen_summary() && screen_start_kind() == START_CONTINUE);
+  s_woke = true;  // B's rest ended under the summary
+  s_woke_wid = SS()->wid_hash;
+  CHECK(!screen_open_on_set(false) && !s_woke);
+  screen_summary_close();
+  CHECK(!screen_open_on_set(false));
+}
+
+// The last set's sync swaps the workout (a stored plan reconciled first): Finish, bound to the old one
+// before the sync, is gone, and Set with it; no press reaches the new workout (review T10 R1).
+TEST(last_set_finish_gone_when_its_sync_swaps_the_workout) {
+  paired(7, "plan-active");
+  screen_set_open();
+  all_done_but(1);
+  size_t len = fixture("plan-other", BYTES);
+  rekey(BYTES, len, 7);
+  CHECK(core_plan_store(&STORE, BYTES, len));
+  app_get()->unconfirmed = true;
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(core_live_running(app_get()->live) && strcmp(app_get()->plan->workout.id, "w1") != 0);
+  CHECK(screen_finish_take() && !screen_set_bound());
+  CHECK(screen_finish()->kind == FIN_GONE && screen_finish_select() == SCREEN_GONE);
+  CHECK(!outbox_has(EV_FINISH, app_get()->plan->workout.id));
+}
+
+// R11's anchor counts only when it is newer than the selection; when a newer selection's row is gone,
+// the set after the last one logged is still the best guess (kept: T10 R5 split).
+TEST(superset_vanished_selection_falls_back_to_the_anchor) {
+  paired(7, "plan-superset");
+  fake_connected = false;
+  sel_on(3);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);  // A1 logged; B1 selected and saved after it
+  CHECK(screen_set()->ei == 4);
+  strcpy(app_get()->plan->workout.entries[4].sets[0].sid, "b1-new");  // the phone's B1 now another row
+  const SetView *v = screen_set();
+  CHECK(v->kind == SET_ROW && v->ei == 4 && v->si == 0);
 }
 
 int main(void) {
@@ -2778,9 +2903,17 @@ int main(void) {
   RUN(phone_switch_shows_old_summary);
   RUN(phone_end_retires_alarm_while_unconfirmed);
   RUN(reconcile_publishes_phone_end);
+  RUN(failed_reconcile_still_redraws);
   RUN(superset_next_after_failed_selection_saves);
   RUN(superset_selection_newer_than_anchor);
   RUN(superset_next_after_confirm);
+  RUN(unreadable_plan_is_not_an_end);
+  RUN(relaunch_retires_an_ended_workouts_alarm_while_unconfirmed);
+  RUN(end_press_after_the_waiting_line_changed_redraws);
+  RUN(no_end_screen_opens_under_the_question);
+  RUN(summary_close_goes_to_start);
+  RUN(last_set_finish_gone_when_its_sync_swaps_the_workout);
+  RUN(superset_vanished_selection_falls_back_to_the_anchor);
   printf("%d failed\n", failures);
   return failures != 0;
 }

@@ -401,8 +401,10 @@ int core_plan_show(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, C
 // What a launch does with the header and session loaded: the outbox's ends into the session, the
 // stored plan decoded into *plan (through buf, `cap` bytes), the outbox confirmed against it, the
 // overlay, the session moved to the live workout. False when a write failed: try again later.
+// `stored`: a plan is in storage (the SDK's read cannot tell absent from unreadable): if it does not
+// read, nothing changes and it is false; an unreadable plan is not the phone ending the workout (T10 R4).
 bool core_reconcile(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, CorePlan *plan, int *live,
-                    uint8_t *buf, size_t cap, CoreOwnTemplate own_template, void *ctx);
+                    uint8_t *buf, size_t cap, CoreOwnTemplate own_template, void *ctx, bool stored);
 // A pick's plan: its template stored as the own template (no Start yet) and shown as plan->template_;
 // nothing else of it is taken. False while the watch's own workout runs (its template is still in
 // use), or when the bytes hold no template, or the store fails.

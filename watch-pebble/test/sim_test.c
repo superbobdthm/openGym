@@ -52,7 +52,7 @@ static void launch(void) {
     M.h.pair = 7;
   }
   if (!core_session_load(FP, &M.ss)) memset(&M.ss, 0, sizeof M.ss);
-  M.unconfirmed = !core_reconcile(FP, &M.h, &M.ss, &M.plan, &M.live, BYTES, sizeof BYTES, own_tmpl, NULL);
+  M.unconfirmed = !core_reconcile(FP, &M.h, &M.ss, &M.plan, &M.live, BYTES, sizeof BYTES, own_tmpl, NULL, false);
 }
 
 // A plan from JS, the way the app takes it: stored and decoded, then confirmed, overlaid and the
@@ -505,7 +505,7 @@ static int SETTLED;
 // Before an exchange: the stored plan's evidence used, if its confirm failed, before a new plan can
 // replace it (the exchange's buffer, free until then, holds it).
 static bool confirm_first(void) {
-  if (M.unconfirmed && !core_reconcile(FP, &M.h, &M.ss, &M.plan, &M.live, ASSEMBLY, sizeof ASSEMBLY, own_tmpl, NULL))
+  if (M.unconfirmed && !core_reconcile(FP, &M.h, &M.ss, &M.plan, &M.live, ASSEMBLY, sizeof ASSEMBLY, own_tmpl, NULL, false))
     return false;
   M.unconfirmed = false;
   return true;

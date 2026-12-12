@@ -136,7 +136,7 @@ void app_changed(void) {
 // an exchange while the last confirm could not write.
 // Short of memory, or a Start's template unreadable: nothing is changed, and it is done again before
 // the next exchange (review R5). A pick stays picked meanwhile, so it is put back then.
-static void after_replace(const char *old, const CoreSummary *sum, int transition);
+static void after_replace(const char *old, const CoreSummary *sum, int transition, uint32_t was);
 static bool reconcile(void) {
   uint8_t *buf = malloc(CORE_PLAN_MAX);
   if (!buf || !own_read()) {
@@ -152,9 +152,11 @@ static bool reconcile(void) {
     snprintf(old, sizeof old, "%s", s_app.plan->workout.id);
     sum = core_summary(&s_app.plan->workout, now_s(NULL), &s_app.ss);
   }
-  bool ok = core_reconcile(&STORE, &s_app.h, &s_app.ss, s_app.plan, &s_app.live, buf, CORE_PLAN_MAX, own_tmpl, buf);
+  uint32_t was = s_app.ss.wid_hash;
+  bool ok = core_reconcile(&STORE, &s_app.h, &s_app.ss, s_app.plan, &s_app.live, buf, CORE_PLAN_MAX, own_tmpl, buf,
+                           persist_exists(KEY_PLAN_PTR));
   s_app.unconfirmed = !ok;
-  after_replace(old, &sum, core_plan_transition(old, s_app.plan, s_app.live, &s_app.ss));
+  after_replace(old, &sum, core_plan_transition(old, s_app.plan, s_app.live, &s_app.ss), was);
   // the stored plan's template is today's: a pick waiting for Start goes back over it (review R2)
   if (s_app.picked) s_app.picked = !core_live_running(s_app.live) && restore_picked(buf);
   own_drop();
@@ -361,9 +363,15 @@ static void rest_settle(void) { rest_settle_at(false); }
 // A workout ended (here, or by a plan): its rest and alarm let go now, also while the last confirm
 // still needs a retry, since the workout is known (Task 10 brief 4). A rest of another workout stays
 // for rest_settle.
+static void alarm_retire(void);
 static void rest_retire(const char *wid) {
   CoreSession *ss = &s_app.ss;
   if (ss->wid_hash && ss->wid_hash == core_fnv(wid)) core_rest_clear(ss, 0);
+  alarm_retire();
+}
+// No rest left: no alarm, and none to arm.
+static void alarm_retire(void) {
+  CoreSession *ss = &s_app.ss;
   if (core_rest_running(ss) || core_rest_paused(ss)) return;
   wakeup_cancel_all();
   ss->wakeup_id = -1;
@@ -381,8 +389,10 @@ static bool discarded_on_phone(const CorePlan *p, const char *wid) {
 
 // A plan replaced the live workout `old` (its summary `sum`, taken before): ended on the phone
 // (transition 1) shows that summary once, for this pairing; a discard there shows none. Either way
-// an ended workout's rest, alarm and heart rate stop.
-static void after_replace(const char *old, const CoreSummary *sum, int transition) {
+// an ended workout's rest, alarm and heart rate stop. `was`: the session's workout before the plan; when
+// the session has moved off it, its alarm goes too, also with no workout in memory (a relaunch: T10 R3).
+static void after_replace(const char *old, const CoreSummary *sum, int transition, uint32_t was) {
+  if (was && s_app.ss.wid_hash != was) alarm_retire();
   if (!old[0] || transition == 0) return;
   rest_retire(old);
   hr_workout_stop();
@@ -645,6 +655,7 @@ static bool begin(bool pick) {
   if (s_app.unconfirmed) {  // the stored plan's evidence first (Task 6 review)
     if (!reconcile()) {
       note("Couldn't save. Try again.");
+      app_changed();  // what it did show (a summary, another workout) reaches the screen (T10 R4)
       return false;
     }
     app_rest_follow();  // whose workout is live is known now: its rest and alarm (brief 24)
@@ -834,7 +845,9 @@ void app_on_plan(void) {
       bool confirmed;
       s_app.transition = core_plan_show(&STORE, &s_app.h, &s_app.ss, p, &s_app.live, old, own_tmpl, NULL, &confirmed);
       s_app.unconfirmed = !confirmed;
-      after_replace(old, &ended, s_app.transition);
+      // 0: a plan comes only after the stored one is reconciled (begin), so the session's workout is the
+      // one in memory, retired by name (`old`) when it ended
+      after_replace(old, &ended, s_app.transition, 0);
       if (s_app.picked) s_app.picked = restore_picked(NULL);
       own_drop();
       l->plan_ok = true;

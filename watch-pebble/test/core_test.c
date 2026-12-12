@@ -1453,6 +1453,48 @@ TEST(anchor_written_with_the_event) {
   CHECK(core_outbox_load(FP, &d) && d.last_key == was.last_key);
 }
 
+// R11 after the phone takes a watch-started workout: the anchor moves to the phone's set id, as the
+// selection does, so a relaunch still finds the last set logged (review T10 R5).
+TEST(anchor_moves_to_the_phones_set_id) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  S.wid_hash = core_fnv("watch-pb-1");
+  add_ev(EV_START, "watch-pb-1", NULL, 0, 0, 0, 1);
+  add_ev(EV_SET_DONE, "watch-pb-1", NULL, 1, 0, SIDE_NONE, 2);  // B1, before the phone had ids
+  core_outbox_settle(FP, &H, 2);
+  plan_with("watch-pb-1", 2, 2);
+  CHECK(H.last_wid == core_fnv("watch-pb-1") && H.last_key == core_row_key(&P.workout, 1, 0));
+  strcpy(P.workout.entries[0].sets[0].sid, "p0-0"); strcpy(P.workout.entries[0].sets[1].sid, "p0-1");
+  strcpy(P.workout.entries[1].sets[0].sid, "p1-0"); strcpy(P.workout.entries[1].sets[1].sid, "p1-1");
+  core_outbox_confirm(FP, &H, &P, &S);
+  CHECK(S.adopted == core_fnv("watch-pb-1"));
+  CHECK(H.last_key == core_fnv("p1-0") && H.last_wid == core_fnv("watch-pb-1"));
+  CoreOutboxHeader d;
+  CHECK(core_outbox_load(FP, &d) && d.last_key == core_fnv("p1-0"));
+}
+
+// Another pairing: the old one's anchor goes, on both paths (review T10 R5).
+TEST(new_pairing_drops_the_anchor) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  add_set(0, 0);
+  core_outbox_settle(FP, &H, 1);
+  CHECK(H.last_key != 0);
+  CHECK(core_pair_heard(FP, &H, &S, 9) == PAIR_ADOPTED);
+  CoreOutboxHeader d;
+  CHECK(H.last_wid == 0 && H.last_key == 0 && H.last_seq == 0);
+  CHECK(core_outbox_load(FP, &d) && d.last_wid == 0 && d.last_key == 0 && d.last_seq == 0);
+  ob_new();
+  memset(&S, 0, sizeof S);
+  add_set(0, 0);
+  add_set(0, 1);
+  core_outbox_settle(FP, &H, 1);
+  CHECK(core_pair_heard(FP, &H, &S, 9) == PAIR_PROMPT);
+  CHECK(core_pair_resolve(FP, &H, &S, 9, true));
+  CHECK(H.last_wid == 0 && H.last_key == 0 && H.last_seq == 0);
+  CHECK(core_outbox_load(FP, &d) && d.last_wid == 0 && d.last_key == 0 && d.last_seq == 0);
+}
+
 // a header stored before the anchor existed (32 bytes) still loads, with no anchor
 TEST(outbox_header_old_size_loads) {
   ob_new();
@@ -2297,6 +2339,8 @@ int main(void) {
   RUN(finished_ring_keeps_five);
   RUN(anchor_written_with_the_event);
   RUN(outbox_header_old_size_loads);
+  RUN(anchor_moves_to_the_phones_set_id);
+  RUN(new_pairing_drops_the_anchor);
   RUN(session_old_size_loads);
   RUN(link_begin_numbers_and_records);
   RUN(link_begin_refused);

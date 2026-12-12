@@ -744,6 +744,21 @@ static bool session_stored(const CorePersist *p, const CoreSession *ss) {
   return core_session_save(p, ss);
 }
 
+// The anchor (R11) moves to the phone's set id with the selection (core_adopt_keys), or a relaunch
+// could not find the last set logged once the rows have ids. Not saved: the next confirm moves it.
+static void adopt_anchor(const CorePersist *p, CoreOutboxHeader *h, const CoreWorkout *w) {
+  if (!h->last_key || h->last_wid != core_fnv(w->id)) return;
+  for (int ei = 0; ei < w->n_entries; ei++)
+    for (int si = 0; si < w->entries[ei].n_sets; si++) {
+      const CoreSet *s = &w->entries[ei].sets[si];
+      if (!s->sid[0] || place_key(w->entries[ei].ex_id, ei, si) != h->last_key) continue;
+      CoreOutboxHeader nh = *h;
+      nh.last_key = core_fnv(s->sid);
+      if (core_outbox_save(p, &nh)) *h = nh;
+      return;
+    }
+}
+
 int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePlan *plan, CoreSession *ss) {
   if (!plan || plan->pair != h->pair) return 0;  // another account's plan says nothing about these
   // What must outlive the events: the workouts they ended, a Start the phone discarded (ended for good,
@@ -759,12 +774,13 @@ int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePla
     if (core_is_ended(NULL, plan, e.wid)) core_mark_finished(ss, e.wid);
     else if (plan_shows(plan, e.wid)) ss->adopted = core_fnv(e.wid);
   }
-  if ((plan->flags & PLAN_HAS_WORKOUT) && ss->adopted == core_fnv(plan->workout.id) && ss->wid_hash == ss->adopted)
-    core_adopt_keys(ss, &plan->workout);
+  bool adopt = (plan->flags & PLAN_HAS_WORKOUT) && ss->adopted == core_fnv(plan->workout.id) && ss->wid_hash == ss->adopted;
+  if (adopt) core_adopt_keys(ss, &plan->workout);
   if (!session_stored(p, ss)) {
     *ss = before;
     return -1;
   }
+  if (adopt) adopt_anchor(p, h, &plan->workout);
 
   int marked = 0;
   bool ok = true;
@@ -1117,6 +1133,9 @@ static void drop_unclaimed_pick(const CorePersist *p, const CoreOutboxHeader *ol
   p->remove(KEY_OWN_PTR);
 }
 
+// The last set logged (R11) is the old pairing's: under another it says nothing (review T10 R5).
+static void drop_anchor(CoreOutboxHeader *h) { h->last_wid = h->last_key = h->last_seq = 0; }
+
 int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair) {
   if (pair == h->pair) {
     ss->prompt = 0;
@@ -1129,6 +1148,7 @@ int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, 
   CoreOutboxHeader nh = *h;
   nh.first = nh.sent;  // what the old pairing's server took is not this one's to confirm
   nh.pair = pair;
+  drop_anchor(&nh);
   if (!core_outbox_save(p, &nh)) return PAIR_FAIL;
   drop_unclaimed_pick(p, h);
   *h = nh;
@@ -1139,6 +1159,7 @@ int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, 
 bool core_pair_resolve(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair, bool send) {
   CoreOutboxHeader nh = *h;
   nh.pair = pair;
+  drop_anchor(&nh);
   // what the old pairing's server took is not this one's to confirm; Delete drops the rest too
   if (!send) nh.sent = nh.end;
   nh.first = nh.sent;
@@ -1305,9 +1326,10 @@ bool core_pick_take(const CorePersist *p, const CoreOutboxHeader *h, const CoreS
 }
 
 bool core_reconcile(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, CorePlan *plan, int *live,
-                    uint8_t *buf, size_t cap, CoreOwnTemplate own_template, void *ctx) {
+                    uint8_t *buf, size_t cap, CoreOwnTemplate own_template, void *ctx, bool stored) {
   bool ok;
   size_t n = core_plan_load(p, buf, cap);
+  if (stored && !n) return false;  // there but not read (a busy bus): nothing changes, read again later
   if (n && core_plan_decode(buf, n, plan)) {
     ok = core_outbox_confirm(p, h, plan, ss) >= 0;  // the ends noted and stored first
   } else {

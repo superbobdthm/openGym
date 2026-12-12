@@ -398,6 +398,7 @@ int screen_set_select(void) {
   if (moved) return moved;
   if (s_drawn.kind == SET_PHONE) return session_step(false, ei, si);
   if (s_drawn.kind == SET_ALL_DONE) {  // Select on "All sets done": Finish
+    if (app_get()->ss.prompt) return SCREEN_MOVED;  // not under the pairing question
     finish_due();
     app_changed();
     return OB_OK;
@@ -520,6 +521,7 @@ bool screen_open_on_set(bool launch) {
   App *a = app_get();
   if (!a->plan || a->ss.prompt) return false;  // the question first; a wakeup's Set waits for it
   bool woke = app_rest_take_woke();
+  if (screen_summary()) return false;  // it closes to Start: a rest's end under it is let go (T10)
   return screen_start_kind() == START_CONTINUE && (woke || (launch && screen_rest_up()));
 }
 
@@ -529,6 +531,7 @@ bool screen_open_on_set(bool launch) {
 typedef struct {
   uint32_t wid, pair;
   int live, done;
+  int unsent_sets, unsent_other, accepted;  // the waiting line (fmt_waiting)
   CoreSummary sum;
 } EndFrame;
 typedef struct {
@@ -552,12 +555,16 @@ static void end_frame(EndFrame *f) {
       uint8_t fl = w->entries[e].sets[k].flags;
       f->done += ((fl & SET_DONE) != 0) + ((fl & SET_L_DONE) != 0) + ((fl & SET_R_DONE) != 0);
     }
+  f->unsent_sets = a->unsent_sets;
+  f->unsent_other = a->unsent_other;
+  f->accepted = a->accepted;
   f->sum = core_summary(w, 0, &a->ss);
   f->sum.duration_s = 0;  // the clock is not part of what is drawn
 }
 
 static bool end_same(const EndFrame *x, const EndFrame *y) {
   return x->wid == y->wid && x->pair == y->pair && x->live == y->live && x->done == y->done &&
+         x->unsent_sets == y->unsent_sets && x->unsent_other == y->unsent_other && x->accepted == y->accepted &&
          x->sum.sets == y->sum.sets && x->sum.cut_entries == y->sum.cut_entries && x->sum.cut_sets == y->sum.cut_sets &&
          strcmp(x->sum.name, y->sum.name) == 0;
 }
@@ -571,7 +578,7 @@ static void end_reset(void) {
 static void end_open(EndScreen *es) {
   App *a = app_get();
   memset(es, 0, sizeof *es);
-  if (core_live_running(a->live)) es->wid = core_fnv(a->plan->workout.id);
+  if (core_live_running(a->live) && !a->ss.prompt) es->wid = core_fnv(a->plan->workout.id);  // not under the question
 }
 
 static const FinishView *end_draw(EndScreen *es) {
