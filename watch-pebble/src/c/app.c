@@ -103,7 +103,11 @@ static bool own_read(void) {
   if (r < 0) return !persist_exists(KEY_OWN_PTR);  // PEBBLE: an existing key that reads as absent failed
   if (r == 0 || len == 0) return true;
   uint8_t *b = malloc(len);
-  if (!b) return false;
+  if (!b) {
+    APP_LOG(APP_LOG_LEVEL_WARNING, "no memory for the own template, %d asked, %d free", (int)len,
+            (int)heap_bytes_free());
+    return false;
+  }
   if (core_own_load(&STORE, wid, b, len) != len || !core_plan_decode_template(b, len, NULL)) {
     free(b);
     return false;
@@ -148,12 +152,20 @@ static void after_replace(const char *old, const CoreSummary *sum, int transitio
 static bool reconcile(void) {
   bool stored = persist_exists(KEY_PLAN_PTR);
   uint32_t len = 0;
-  bool has_len = core_plan_len(&STORE, stored, &len) == 1;  // -1 (unread) and 0 (none): no buffer;
-  // core_reconcile then defers (unread, or a pointer longer than no buffer) or reads no plan
-  uint8_t *buf = NULL;
-  if (!own_read() || (has_len && !(buf = malloc(len)))) {
-    if (has_len && !buf)
-      APP_LOG(APP_LOG_LEVEL_WARNING, "reconcile: no memory, %d asked, %d free", (int)len, (int)heap_bytes_free());
+  int pl = core_plan_len(&STORE, stored, &len);
+  if (pl < 0) {  // there, not read: nothing changes, read again later (not a second read that may differ)
+    s_app.unconfirmed = true;
+    return false;
+  }
+  uint8_t *buf = NULL;  // no plan (0): no buffer, and core_reconcile reads no plan
+  if (!own_read()) {
+    own_drop();
+    s_app.unconfirmed = true;
+    return false;
+  }
+  if (pl > 0 && !(buf = malloc(len))) {
+    APP_LOG(APP_LOG_LEVEL_WARNING, "reconcile: no memory for the plan, %d asked, %d free", (int)len,
+            (int)heap_bytes_free());
     own_drop();
     s_app.unconfirmed = true;
     return false;

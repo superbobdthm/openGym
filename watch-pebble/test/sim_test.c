@@ -52,7 +52,7 @@ static void launch(void) {
     M.h.pair = 7;
   }
   if (!core_session_load(FP, &M.ss)) memset(&M.ss, 0, sizeof M.ss);
-  M.unconfirmed = !core_reconcile(FP, &M.h, &M.ss, &M.plan, &M.live, BYTES, sizeof BYTES, own_tmpl, NULL, false);
+  M.unconfirmed = !core_reconcile(FP, &M.h, &M.ss, &M.plan, &M.live, BYTES, sizeof BYTES, own_tmpl, NULL, fake_there(KEY_PLAN_PTR));
 }
 
 // A plan from JS, the way the app takes it: stored and decoded, then confirmed, overlaid and the
@@ -504,8 +504,16 @@ static int SETTLED;
 
 // Before an exchange: the stored plan's evidence used, if its confirm failed, before a new plan can
 // replace it (the exchange's buffer, free until then, holds it).
+// NO_MEMORY > 0: the app's buffer for the stored plan could not be had that many times (Task 10a):
+// core_reconcile gets no room (cap 0), which defers, as the app's reconcile() does short of memory.
+static int NO_MEMORY;
 static bool confirm_first(void) {
-  if (M.unconfirmed && !core_reconcile(FP, &M.h, &M.ss, &M.plan, &M.live, ASSEMBLY, sizeof ASSEMBLY, own_tmpl, NULL, false))
+  size_t cap = sizeof ASSEMBLY;
+  if (M.unconfirmed && NO_MEMORY > 0) {
+    NO_MEMORY--;
+    cap = 0;
+  }
+  if (M.unconfirmed && !core_reconcile(FP, &M.h, &M.ss, &M.plan, &M.live, ASSEMBLY, cap, own_tmpl, NULL, fake_there(KEY_PLAN_PTR)))
     return false;
   M.unconfirmed = false;
   return true;
@@ -839,6 +847,77 @@ TEST(failed_confirm_retried_before_next_exchange) {
   CHECK(!is_done(0, 1));
 }
 
+// Task 10a (Codex brief R1): the same, with the stored plan's reconcile short of memory for three
+// syncs first. No exchange starts and the stored plan (the evidence) stays until it can be read.
+static void short_of_memory_three_syncs(uint32_t now) {
+  uint32_t ptr[2], after[2];
+  CHECK(FP->read(KEY_PLAN_PTR, ptr, sizeof ptr) == (int)sizeof ptr);
+  NO_MEMORY = 3;
+  for (int k = 0; k < 3; k++) CHECK(!sync_begin(now + (uint32_t)k));
+  CHECK(M.unconfirmed && NO_MEMORY == 0);
+  CHECK(FP->read(KEY_PLAN_PTR, after, sizeof after) == (int)sizeof after && memcmp(ptr, after, sizeof ptr) == 0);
+}
+
+TEST(untick_evidence_kept_through_a_memory_shortage) {
+  on_active();
+  CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);  // pb-3
+  fake_fail_key = (int)(KEY_EVENTS + (M.h.end - 1) % CORE_OUTBOX_MAX);
+  CHECK(install("plan-untick") == 0);
+  CHECK(M.unconfirmed);
+  short_of_memory_three_syncs(T0 + 50);
+  CHECK(sync_begin(T0 + 60));
+  CHECK(!is_done(0, 1));
+  size_t n = fixture("plan-untick-later", BYTES);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY);
+  CHECK(js_ack(L.batch, "pb-3") == LK_ACK && SETTLED == 1);
+  CHECK(!is_done(0, 1));
+  launch();
+  CHECK(!is_done(0, 1));
+}
+
+TEST(adoption_evidence_kept_through_a_memory_shortage) {
+  fake_reset();
+  launch();
+  CHECK(install("plan-asleep") == 0);
+  CHECK(start(T0) == OB_OK);
+  CHECK(tick(0, 1, SIDE_NONE, 4000, 10, T0 + 60) == OB_OK);
+  CHECK(core_outbox_settle(FP, &M.h, 2));
+  fake_fail_key = KEY_SESSION;
+  install("plan-started");
+  CHECK(M.unconfirmed);
+  short_of_memory_three_syncs(T0 + 100);
+  CHECK(sync_begin(T0 + 120));
+  size_t n = fixture("plan-other", BYTES);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY);
+  CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w2") == 0);
+  launch();
+  CHECK(M.live == LIVE_PHONE && strcmp(M.plan.workout.id, "w2") == 0);
+}
+
+// The phone discarded the watch's Start (plan-gone lists it); the write of the ended ring failed, and
+// the stored plan is the only evidence. Short of memory meanwhile; once it reads, the discard is kept
+// even though the next plan no longer lists it.
+TEST(discard_evidence_kept_through_a_memory_shortage) {
+  fake_reset();
+  launch();
+  CHECK(install("plan-asleep") == 0);
+  CHECK(start(T0) == OB_OK);  // watch-pb-1
+  fake_fail_key = KEY_SESSION;
+  install("plan-gone");
+  CHECK(M.unconfirmed);
+  short_of_memory_three_syncs(T0 + 100);
+  CHECK(sync_begin(T0 + 120));
+  CHECK(!core_live_running(M.live));
+  size_t n = fixture("plan-asleep", BYTES);
+  CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
+  CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY);
+  CHECK(!core_live_running(M.live));
+  launch();
+  CHECK(!core_live_running(M.live));
+}
+
 // The phone took the watch's Start, but saving that failed; the next snapshot shows another workout.
 // The Start is not rebuilt.
 TEST(failed_adoption_save_retried_before_next_exchange) {
@@ -966,6 +1045,9 @@ int main(void) {
   RUN(failed_confirm_retried_before_next_exchange);
   RUN(failed_adoption_save_retried_before_next_exchange);
   RUN(discarded_start_stays_ended);
+  RUN(untick_evidence_kept_through_a_memory_shortage);
+  RUN(adoption_evidence_kept_through_a_memory_shortage);
+  RUN(discard_evidence_kept_through_a_memory_shortage);
   RUN(finish_ring_saved_before_confirm_lets_go);
   RUN(relaunch_then_late_answer_ignored);
   RUN(failed_settle_write_resends_same_ids);

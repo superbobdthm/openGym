@@ -409,6 +409,11 @@ static void relaunch(void) {
 }
 // A new watch: nothing stored.
 static void fresh(void) {
+  // what the last test left borrowed is given back first, so the heap count starts at nothing
+  free_buf();
+  free(s_app.plan);
+  own_drop();
+  CHECK(fake_heap_live == 0);  // no test leaves anything borrowed (a leak shows here)
   fake_reset();
   fake_malloc_fail_from = 0;
   fake_malloc_fail_size = 0;
@@ -950,12 +955,15 @@ TEST(budget_reconcile_and_sync_fit_a_small_plan) {
   fake_read_fail_key = KEY_PLAN_PTR;  // the launch's reconcile does not complete (one busy read)
   relaunch();
   CHECK(app_get()->unconfirmed);  // control
+  size_t base = fake_heap_live;  // the CorePlan
   fake_heap_budget(37532);  // the watch with its windows up
   int before = NSENT;
   app_sync();  // reconciles first, then the exchange
   CHECK(!app_get()->unconfirmed && NSENT == before + 1);
+  CHECK(fake_heap_live == base);  // the reconcile gave back what it borrowed
   js_sync("plan-asleep", 7, -1);
   CHECK(!app_get()->unconfirmed && app_has_plan() && app_get()->live == LIVE_OWN);
+  CHECK(fake_heap_live == base);  // and so did the plan's assembly and install
   fake_heap_cap = 0;
 }
 
@@ -1009,6 +1017,20 @@ TEST(memory_shortage_still_blocks_the_exchange_until_reconciled) {
   CHECK(NSENT == before + 1 && !app_get()->unconfirmed);
 }
 
+// A pointer that exists but does not read defers at once (brief point 1, Codex code R1): a second read
+// that works and finds a malformed pointer must not clear the plan in the same reconcile.
+TEST(unreadable_plan_pointer_defers_at_once) {
+  own_workout_stored();
+  uint32_t bad[2] = { 5, 100 };  // malformed: no such slot
+  CHECK(fake_write(KEY_PLAN_PTR, bad, sizeof bad));
+  fake_read_fail_key = KEY_PLAN_PTR;  // the first read fails, the next ones work
+  relaunch();
+  CHECK(app_get()->unconfirmed);  // deferred, as before 10a: nothing read, nothing cleared
+  int before = NSENT;
+  app_sync();  // the pointer reads now: malformed is no plan, and the own workout is rebuilt
+  CHECK(!app_get()->unconfirmed && NSENT == before + 1 && app_get()->live == LIVE_OWN);
+}
+
 // An own-template pointer that exists but does not read defers the reconcile (it is not "no own
 // template"); the next sync reconciles and goes out.
 TEST(unreadable_own_pointer_defers_then_reconciles) {
@@ -1039,6 +1061,30 @@ TEST(plan_not_stored_over_an_unreadable_pointer) {
   CHECK(strcmp(app_get()->note, "Couldn't save the plan") == 0);
   CHECK(fake_read(KEY_PLAN_PTR, after, sizeof after) == (int)sizeof after && memcmp(ptr, after, sizeof ptr) == 0);
   CHECK(fake_writes == writes);
+}
+
+// A plan that keeps what is stored (no snapshot yet) and the debug plan (checked, logged, never
+// installed) take no memory beyond their assembly, within the watch's budget (brief N2).
+TEST(keep_and_debug_plans_fit_the_budget) {
+  own_workout_stored();
+  fake_heap_arm(sizeof(CorePlan), 40964);
+  relaunch();
+  size_t base = fake_heap_live;
+  fake_heap_budget(37532);
+  app_sync();
+  js_sync("plan-null", 7, -1);  // USE_KEEP
+  CHECK(!app_get()->unconfirmed && app_has_plan() && app_get()->live == LIVE_OWN && fake_heap_live == base);
+  app_sync();
+  phone_takes_all();
+  uint32_t b = last_exchange();
+  js_status(b, LINK_OK, 7);
+  size_t len = fixture("plan-active", BYTES);
+  BYTES[1] |= PLAN_DEBUG;  // USE_DEBUG
+  rekey(BYTES, len, 7);
+  js_plan(b, BYTES, len);
+  js_ack(b, "");
+  CHECK(!app_get()->unconfirmed && app_get()->live == LIVE_OWN && fake_heap_live == base);  // not installed
+  fake_heap_cap = 0;
 }
 
 // Passes before the change too: restore_picked runs while the own template is in memory (s_own on),
@@ -2388,6 +2434,21 @@ TEST(woke_flag_set_before_refresh_and_bound_to_its_workout) {
   CHECK(!screen_open_on_set(false));
 }
 
+// A launch that defers the reconcile while a rest runs keeps its alarm untouched; when the stored plan
+// is read and the phone then runs another workout, the old workout's rest and alarm go (brief N2).
+TEST(deferred_launch_then_another_workout_retires_the_alarm) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && alarms_live() == 1);
+  int id = alarm_one(NULL, NULL);
+  fail_reconcile_buffer(1);
+  close_open(60000, APP_LAUNCH_USER, 0);  // mid-rest
+  CHECK(app_get()->unconfirmed && alarms_live() == 1 && alarm_one(NULL, NULL) == id);
+  app_sync();
+  CHECK(!app_get()->unconfirmed && core_rest_running(SS()) && alarms_live() == 1);
+  js_sync("plan-other", 7, -1);  // the phone runs another workout now
+  CHECK(!core_rest_running(SS()) && alarms_live() == 0 && !screen_open_on_set(false));
+}
+
 // O: a held wakeup for the rest is not replaced by a stale one arriving after it
 TEST(held_wakeup_not_replaced_by_a_stale_one) {
   rest_ready();
@@ -3077,8 +3138,11 @@ int main(void) {
   RUN(own_template_rebuilt_without_40k);
   RUN(pick_kept_after_a_sync_short_of_40k);
   RUN(memory_shortage_still_blocks_the_exchange_until_reconciled);
+  RUN(unreadable_plan_pointer_defers_at_once);
   RUN(unreadable_own_pointer_defers_then_reconciles);
   RUN(plan_not_stored_over_an_unreadable_pointer);
+  RUN(keep_and_debug_plans_fit_the_budget);
+  RUN(deferred_launch_then_another_workout_retires_the_alarm);
   RUN(launch_short_of_memory_reconciles_before_next_exchange);
   RUN(own_workout_kept_when_plan_comes_short_of_memory);
   RUN(start_short_of_memory_still_starts);
