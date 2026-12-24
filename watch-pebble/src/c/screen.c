@@ -409,7 +409,6 @@ int screen_set_select(void) {
   if (moved) return moved;
   if (s_drawn.kind == SET_PHONE) return session_step(false, ei, si);
   if (s_drawn.kind == SET_ALL_DONE) {  // Select on "All sets done": Finish
-    if (app_get()->ss.prompt) return SCREEN_MOVED;  // not under the pairing question
     finish_due();
     app_changed();
     return OB_OK;
@@ -530,7 +529,7 @@ int screen_rest_skip(void) {
 
 bool screen_open_on_set(bool launch) {
   App *a = app_get();
-  if (!a->plan || a->ss.prompt) return false;  // the question first; a wakeup's Set waits for it
+  if (!a->plan) return false;
   bool woke = app_rest_take_woke();
   if (screen_summary()) return false;  // it closes to Start: a rest's end under it is let go (T10)
   return screen_start_kind() == START_CONTINUE && (woke || (launch && screen_rest_up()));
@@ -589,7 +588,7 @@ static void end_reset(void) {
 static void end_open(EndScreen *es) {
   App *a = app_get();
   memset(es, 0, sizeof *es);
-  if (core_live_running(a->live) && !a->ss.prompt) es->wid = core_fnv(a->plan->workout.id);  // not under the question
+  if (core_live_running(a->live)) es->wid = core_fnv(a->plan->workout.id);
 }
 
 static const FinishView *end_draw(EndScreen *es) {
@@ -605,11 +604,10 @@ static const FinishView *end_draw(EndScreen *es) {
 }
 
 static int end_select(EndScreen *es, int type) {
-  App *a = app_get();
   EndFrame now;
   end_frame(&now);
   if (!es->wid || now.wid != es->wid) return SCREEN_GONE;
-  if (a->ss.prompt || !es->drawn.wid || !end_same(&now, &es->drawn)) return SCREEN_MOVED;
+  if (!es->drawn.wid || !end_same(&now, &es->drawn)) return SCREEN_MOVED;
   int r = app_end(type);
   if (r == OB_OK) memset(es, 0, sizeof *es);
   return r;

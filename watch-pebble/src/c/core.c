@@ -841,6 +841,7 @@ bool core_session_load(const CorePersist *p, CoreSession *ss) {
   memcpy(ss, buf + 1, sizeof *ss);
   if (ss->n_skips > CORE_MAX_SKIPS) ss->n_skips = CORE_MAX_SKIPS;
   if (ss->finished_next >= N_FINISHED) ss->finished_next = 0;
+  ss->prompt = 0;  // the pairing question is gone (Task 10b): a session an older build saved with it open
   return true;
 }
 
@@ -853,7 +854,6 @@ void core_session_for(CoreSession *ss, const char *live_wid) {
   ss->adopted = keep.adopted;
   ss->batch = keep.batch;
   ss->pair = keep.pair;
-  ss->prompt = keep.prompt;
   ss->rest_gen = keep.rest_gen;
   ss->wakeup_id = keep.wakeup_id;  // the app cancels the old rest's wakeup with it
   memcpy(ss->finished, keep.finished, sizeof ss->finished);
@@ -1160,45 +1160,37 @@ static void drop_unclaimed_pick(const CorePersist *p, const CoreOutboxHeader *ol
 // The last set logged (R11) is the old pairing's: under another it says nothing (review T10 R5).
 static void drop_anchor(CoreOutboxHeader *h) { h->last_wid = h->last_key = h->last_seq = 0; }
 
+// Another pairing: what the watch had not sent goes, and nothing the old pairing's server took is this
+// one's to confirm (Doug 2026-12-24: "Always drop them"; the pairing question is gone). Before the
+// header lets the events go, every Finish and Discard among them goes into the session's ended ring and
+// the rest (the old pairing's) is cleared, and that session is saved: an end whose ring entry never got
+// saved is not lost with its event (Task 10b brief R1, R2). An event that does not read refuses the
+// re-pair, since it could be such an end. PAIR_FAIL: the header and events are as they were; the session
+// may already hold the ends and the cleared rest, which are true either way.
 int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair) {
   if (pair == h->pair) {
     ss->prompt = 0;
     return PAIR_SAME;
   }
-  if (h->sent != h->end) {
-    ss->prompt = 1;
-    return PAIR_PROMPT;
+  CoreSession ns = *ss;
+  CoreEvent e;
+  for (uint32_t pos = h->first; pos < h->end; pos++) {
+    if (!read_event(p, pos, &e)) return PAIR_FAIL;
+    if (ends(e.type) && !core_is_ended(&ns, NULL, e.wid)) core_mark_finished(&ns, e.wid);
   }
+  core_rest_clear(&ns, 0);
+  ns.prompt = 0;
+  if (!core_session_save(p, &ns)) return PAIR_FAIL;
+  *ss = ns;
   CoreOutboxHeader nh = *h;
-  nh.first = nh.sent;  // what the old pairing's server took is not this one's to confirm
+  nh.sent = nh.end;
+  nh.first = nh.sent;
   nh.pair = pair;
   drop_anchor(&nh);
   if (!core_outbox_save(p, &nh)) return PAIR_FAIL;
   drop_unclaimed_pick(p, h);
   *h = nh;
-  ss->prompt = 0;
   return PAIR_ADOPTED;
-}
-
-bool core_pair_resolve(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair, bool send) {
-  CoreOutboxHeader nh = *h;
-  nh.pair = pair;
-  drop_anchor(&nh);
-  // what the old pairing's server took is not this one's to confirm; Delete drops the rest too
-  if (!send) nh.sent = nh.end;
-  nh.first = nh.sent;
-  // The answer is saved before the pairing it adopts: if the header then fails, the question is
-  // gone from storage but the old pairing's events still wait, so the new pairing's next status asks
-  // again (core_pair_heard); never the question again under the pairing it already adopted (Task 7
-  // fixes review R4). The phone half sends nothing of another pairing's (sync.js).
-  CoreSession ns = *ss;
-  ns.prompt = 0;
-  if (!core_session_save(p, &ns)) return false;
-  if (!core_outbox_save(p, &nh)) return false;
-  drop_unclaimed_pick(p, h);
-  *h = nh;
-  ss->prompt = 0;
-  return true;
 }
 
 
@@ -1207,7 +1199,6 @@ bool core_pair_resolve(const CorePersist *p, CoreOutboxHeader *h, CoreSession *s
 // The next exchange number, stored before anything is sent: after a relaunch an answer to an earlier
 // exchange still carries an older number, and is never taken for the new one's.
 static bool next_batch(CoreSession *ss, const CorePersist *p) {
-  if (ss->prompt) return false;  // the pairing question comes first
   uint32_t was = ss->batch;
   ss->batch = was + 1 ? was + 1 : 1;  // 0 is JS's "unasked"
   if (core_session_save(p, ss)) return true;
@@ -1291,8 +1282,8 @@ int core_link_on_message(CoreLink *l, const CoreMsg *m) {
   return 0;
 }
 
-int core_link_plan_use(const CoreLink *l, const CoreOutboxHeader *h, const CoreSession *ss) {
-  if (h->pair != l->pair || ss->prompt) return USE_BAD;  // the watch heard another pairing meanwhile
+int core_link_plan_use(const CoreLink *l, const CoreOutboxHeader *h) {
+  if (h->pair != l->pair) return USE_BAD;  // the watch heard another pairing meanwhile
   if (!l->buf || l->parts == 0 || l->next != l->parts || !core_plan_decode(l->buf, l->len, NULL)) return USE_BAD;
   const uint8_t *b = l->buf;
   uint32_t pair = (uint32_t)b[2] | (uint32_t)b[3] << 8 | (uint32_t)b[4] << 16 | (uint32_t)b[5] << 24;
@@ -1305,9 +1296,8 @@ int core_link_plan_use(const CoreLink *l, const CoreOutboxHeader *h, const CoreS
   return USE_INSTALL;
 }
 
-int core_link_settle(CoreLink *l, const CoreOutboxHeader *h, const CoreSession *ss, const char *csv) {
-  bool ok = l->active && l->kind == XCH_SYNC && l->plan_ok && csv && l->pair == h->pair && !ss->prompt &&
-            l->sent_from == h->sent;
+int core_link_settle(CoreLink *l, const CoreOutboxHeader *h, const char *csv) {
+  bool ok = l->active && l->kind == XCH_SYNC && l->plan_ok && csv && l->pair == h->pair && l->sent_from == h->sent;
   l->active = false;
   if (!ok) return 0;
   int n = 0;

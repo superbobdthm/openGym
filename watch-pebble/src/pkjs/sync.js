@@ -154,7 +154,7 @@ function createSync (o) {
     if (!x.pick && (x.bad || x.list.length !== x.count)) return answer([{ BATCH: x.batch, LINK: LINK_AWAY }])
     if (!pair) return answer([{ BATCH: x.batch, LINK: LINK_UNPAIRED, PAIR: 0 }])
     // The watch's events belong to another pairing than this phone's: nothing is sent to this
-    // account; the watch asks its owner first.
+    // account; the watch hears the new pairing and drops them (Task 10b).
     if (x.pair !== pair) return answer([{ BATCH: x.batch, LINK: LINK_OK, PAIR: pair }])
     const debug = !x.pick && get('og_debug') === 'bigplan'
     return relay.box(request, get('og_server'), get('og_token'), x.pick ? [] : x.list).then(function (res) {

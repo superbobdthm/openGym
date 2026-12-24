@@ -1186,18 +1186,76 @@ TEST(full_ring_frees_one_slot_first) {
   CHECK(H.first >= 50 && H.end == 601);
 }
 
-TEST(resolve_send_drops_accepted) {
+// --- Task 10b (Doug 2026-12-24: "Always drop them"): a re-pair drops what the watch had not sent.
+
+TEST(repair_drops_unsent_events) {
   ob_new();
   memset(&S, 0, sizeof S);
   add_set(0, 0);
   add_set(0, 1);
-  core_outbox_settle(FP, &H, 1);
-  CHECK(core_pair_heard(FP, &H, &S, 9) == PAIR_PROMPT);
-  fake_fail_once = fake_writes + 1;
-  CHECK(!core_pair_resolve(FP, &H, &S, 9, true));
-  CHECK(S.prompt == 1 && H.pair == 7);
-  CHECK(core_pair_resolve(FP, &H, &S, 9, true));
-  CHECK(S.prompt == 0 && H.pair == 9 && H.first == 1 && H.sent == 1 && H.end == 2);
+  add_set(0, 2);
+  core_outbox_settle(FP, &H, 1);  // one accepted, two unsent
+  CHECK(core_pair_heard(FP, &H, &S, 7) == PAIR_SAME);  // the same pairing changes nothing
+  CHECK(H.pair == 7 && H.sent == 1 && H.end == 3);
+  CHECK(core_pair_heard(FP, &H, &S, 9) == PAIR_ADOPTED);
+  CHECK(H.pair == 9 && H.first == 3 && H.sent == 3 && H.end == 3);
+  int us, uo, acc;
+  core_outbox_counts(FP, &H, &us, &uo, &acc);
+  CHECK(us == 0 && uo == 0 && acc == 0);
+  CoreOutboxHeader d;
+  CHECK(core_outbox_load(FP, &d) && d.pair == 9 && d.first == 3 && d.sent == 3 && d.end == 3);
+  CHECK(add_set(1, 0) == OB_OK);  // logging goes on under the new pairing, the numbering too
+  CHECK(H.end == 4 && strcmp(ev_at(3)->id, "pb-4") == 0);
+  core_outbox_counts(FP, &H, &us, &uo, &acc);
+  CHECK(us == 1);
+}
+
+// An unsent Finish whose ring entry never got saved, and a rest running: the ring and the cleared rest
+// are saved before the header lets the events go (Codex brief R1, R2), at every write cut.
+TEST(repair_saves_the_ended_ring_first) {
+  for (int cut = 1; cut <= 4; cut++) {
+    ob_new();
+    memset(&S, 0, sizeof S);
+    add_set(0, 0);
+    add_ev(EV_FINISH, "w1", NULL, 0, 0, 0, 2);
+    S.rest_end = 5000;
+    S.rest_total = 90;
+    S.wakeup_id = 3;
+    CHECK(core_session_save(FP, &S));
+    fake_cut_at = fake_writes + cut;
+    int r = core_pair_heard(FP, &H, &S, 9);
+    fake_cut_at = 0;
+    CoreOutboxHeader d;
+    CoreSession ls;
+    CHECK(core_outbox_load(FP, &d) && core_session_load(FP, &ls));
+    if (d.pair == 9) {  // adopted: the events are gone, so the ring and the cleared rest were stored first
+      CHECK(r == PAIR_ADOPTED && core_is_ended(&ls, NULL, "w1") && ls.rest_end == 0 && ls.wakeup_id == -1);
+    } else {  // not adopted: the events are all still there
+      CHECK(r == PAIR_FAIL && d.pair == 7 && d.sent == 0 && d.end == 2);
+    }
+  }
+}
+
+TEST(repair_refuses_an_unreadable_event) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  add_set(0, 0);
+  add_ev(EV_FINISH, "w1", NULL, 0, 0, 0, 2);
+  int writes = fake_writes;
+  fake_read_fail_key = (int)(KEY_EVENTS + 1 % CORE_OUTBOX_MAX);  // the Finish does not read
+  CHECK(core_pair_heard(FP, &H, &S, 9) == PAIR_FAIL);
+  CHECK(fake_writes == writes && H.pair == 7 && H.sent == 0 && H.end == 2);
+  CHECK(core_pair_heard(FP, &H, &S, 9) == PAIR_ADOPTED);  // read again later: it goes
+}
+
+// A session saved by an older build with the pairing question open loads without it.
+TEST(session_prompt_byte_ignored_on_load) {
+  ob_new();
+  memset(&S, 0, sizeof S);
+  S.prompt = 1;
+  CHECK(core_session_save(FP, &S));
+  CoreSession ls;
+  CHECK(core_session_load(FP, &ls) && ls.prompt == 0);
 }
 
 static CoreWorkout OWN_T;
@@ -1595,8 +1653,7 @@ TEST(new_pairing_drops_the_anchor) {
   add_set(0, 0);
   add_set(0, 1);
   core_outbox_settle(FP, &H, 1);
-  CHECK(core_pair_heard(FP, &H, &S, 9) == PAIR_PROMPT);
-  CHECK(core_pair_resolve(FP, &H, &S, 9, true));
+  CHECK(core_pair_heard(FP, &H, &S, 9) == PAIR_ADOPTED);  // with events unsent too (Task 10b)
   CHECK(H.last_wid == 0 && H.last_key == 0 && H.last_seq == 0);
   CHECK(core_outbox_load(FP, &d) && d.last_wid == 0 && d.last_key == 0 && d.last_seq == 0);
 }
@@ -1711,10 +1768,6 @@ TEST(link_begin_refused) {
   fake_fail_once = fake_writes + 1;  // the session with the new number
   CHECK(!core_link_begin(&LK, &S, FP, &H, 100));
   CHECK(S.batch == 0 && !LK.active);
-  S.prompt = 1;  // the pairing question comes first
-  CHECK(!core_link_begin(&LK, &S, FP, &H, 100));
-  CHECK(!core_link_begin_pick(&LK, &S, FP, &H, 100));
-  CHECK(S.batch == 0 && !LK.active);
 }
 
 TEST(link_other_exchange_ignored) {
@@ -1751,7 +1804,7 @@ TEST(link_parts_assemble) {
   CHECK(m_part(b, 0, 2, BUF, 700) == 0 && LK.next == 1 && LK.len == 700);  // again: ignored
   CHECK(m_part(b, 1, 2, BUF + 700, n - 700) == LK_PLAN_READY);
   CHECK(LK.len == n && memcmp(ASM, BUF, n) == 0 && LK.active);
-  CHECK(core_link_plan_use(&LK, &H, &S) == USE_INSTALL);
+  CHECK(core_link_plan_use(&LK, &H) == USE_INSTALL);
 }
 
 TEST(link_parts_refused) {
@@ -1796,33 +1849,33 @@ TEST(link_parts_refused) {
 TEST(link_plan_use_cases) {
   size_t n = load("plan-active.bin");
   link_new();
-  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H, &S) == USE_INSTALL);
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H) == USE_INSTALL);
   BUF[1] |= PLAN_DEBUG;
   reseal(n);
   link_new();
-  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H, &S) == USE_DEBUG);
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H) == USE_DEBUG);
   n = load("plan-active.bin");
   BUF[2] = 9;  // another pairing
   reseal(n);
   link_new();
-  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H, &S) == USE_BAD);
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H) == USE_BAD);
   n = load("plan-active.bin");
   BUF[20] ^= 1;  // the checksum no longer holds
   link_new();
-  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H, &S) == USE_BAD);
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H) == USE_BAD);
   n = load("plan-null.bin");
   link_new();
-  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H, &S) == USE_KEEP);
+  CHECK(assembled(n, false) == LK_PLAN_READY && core_link_plan_use(&LK, &H) == USE_KEEP);
   link_new();
-  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE) && core_link_plan_use(&LK, &H, &S) == USE_BAD);  // a pick needs a template
+  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE) && core_link_plan_use(&LK, &H) == USE_BAD);  // a pick needs a template
   n = load("plan-asleep.bin");
   link_new();
-  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE) && core_link_plan_use(&LK, &H, &S) == USE_TEMPLATE);
+  CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE) && core_link_plan_use(&LK, &H) == USE_TEMPLATE);
   link_new();
   CHECK(core_link_begin(&LK, &S, FP, &H, 100));
   m_link(LK.batch, LINK_OK, 7);
   CHECK(m_part(LK.batch, 0, 2, BUF, 300) == 0);
-  CHECK(core_link_plan_use(&LK, &H, &S) == USE_BAD);  // not all there
+  CHECK(core_link_plan_use(&LK, &H) == USE_BAD);  // not all there
 }
 
 TEST(link_settle_prefix) {
@@ -1835,9 +1888,9 @@ TEST(link_settle_prefix) {
     for (int k = 0; k < 3; k++) add_set(0, 0);
     CHECK(assembled(n, false) == LK_PLAN_READY);
     LK.plan_ok = true;
-    CHECK(core_link_settle(&LK, &H, &S, cases[i].csv) == cases[i].n);
+    CHECK(core_link_settle(&LK, &H, cases[i].csv) == cases[i].n);
     CHECK(!LK.active);
-    CHECK(core_link_settle(&LK, &H, &S, "pb-1") == 0);  // over
+    CHECK(core_link_settle(&LK, &H, "pb-1") == 0);  // over
   }
   for (int i = 0; i < 3; i++) {  // the plan not taken; the pairing moved on; what was sent dealt with
     link_new();
@@ -1847,7 +1900,7 @@ TEST(link_settle_prefix) {
     CoreOutboxHeader h = H;
     if (i == 1) h.pair = 9;
     if (i == 2) h.sent = h.end;
-    CHECK(core_link_settle(&LK, &h, &S, "pb-1") == 0);
+    CHECK(core_link_settle(&LK, &h, "pb-1") == 0);
   }
 }
 
@@ -1939,7 +1992,7 @@ TEST(link_last_part_again_after_buffer_freed) {
   CHECK(m_part(LK.batch, 1, 2, BUF + 700, n - 700) == 0 && LK.active);  // sent again: ignored
   CHECK(m_part(LK.batch, 0, 2, BUF, 700) == 0 && LK.active);
   CHECK(m_ack(LK.batch, "pb-1") == LK_ACK);
-  CHECK(core_link_settle(&LK, &H, &S, "pb-1") == 1);
+  CHECK(core_link_settle(&LK, &H, "pb-1") == 1);
 }
 
 TEST(link_part_past_the_count_fails) {
@@ -1954,22 +2007,21 @@ TEST(link_part_past_the_count_fails) {
 
 TEST(link_use_and_settle_follow_pairing) {
   size_t n = load("plan-active.bin");
-  for (int how = 0; how < 2; how++) {
+  {
     link_new();
     for (int k = 0; k < 2; k++) add_set(0, 0);
     CHECK(assembled(n, false) == LK_PLAN_READY);
-    CHECK(core_link_plan_use(&LK, &H, &S) == USE_INSTALL);
-    if (how == 0) H.pair = 9;  // the watch took another pairing meanwhile
-    else S.prompt = 1;         // or is asking its owner about it
-    CHECK(core_link_plan_use(&LK, &H, &S) == USE_BAD);
+    CHECK(core_link_plan_use(&LK, &H) == USE_INSTALL);
+    H.pair = 9;  // the watch took another pairing meanwhile
+    CHECK(core_link_plan_use(&LK, &H) == USE_BAD);
     LK.plan_ok = true;
-    CHECK(core_link_settle(&LK, &H, &S, "pb-1,pb-2") == 0);
+    CHECK(core_link_settle(&LK, &H, "pb-1,pb-2") == 0);
   }
   n = load("plan-asleep.bin");
   link_new();
   CHECK(assembled(n, true) == (LK_PLAN_READY | LK_DONE));
   H.pair = 9;
-  CHECK(core_link_plan_use(&LK, &H, &S) == USE_BAD);
+  CHECK(core_link_plan_use(&LK, &H) == USE_BAD);
 }
 
 TEST(events_ms_in_range) {
@@ -2432,7 +2484,10 @@ int main(void) {
   RUN(own_store_needs_the_pointer_gone);
   RUN(own_running_names_open_start);
   RUN(full_ring_frees_one_slot_first);
-  RUN(resolve_send_drops_accepted);
+  RUN(repair_drops_unsent_events);
+  RUN(repair_saves_the_ended_ring_first);
+  RUN(repair_refuses_an_unreadable_event);
+  RUN(session_prompt_byte_ignored_on_load);
   RUN(end_event_ends_only_its_workout);
   RUN(ended_workout_not_revived);
   RUN(session_one_value_roundtrip);

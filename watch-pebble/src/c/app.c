@@ -17,8 +17,8 @@ static App s_app;
 static uint8_t *s_buf;            // where the plan's parts are put together, while an exchange needs it
 static AppTimer *s_every, *s_expiry, *s_next;
 static AppTimer *s_pick_timer;  // a pick gives up 30 s after it was chosen (the plan, Task 8)
-// The rest (Task 9): its timer is the app's, not the Rest screen's, so a rest under Hold, the menu or
-// the pairing question still warns and ends (brief 20).
+// The rest (Task 9): its timer is the app's, not the Rest screen's, so a rest under Hold or the menu
+// still warns and ends (brief 20).
 static AppTimer *s_rest_timer;
 static bool s_warned;           // the 10 s pulse was given for rest number s_warned_gen
 static uint32_t s_warned_gen;
@@ -61,9 +61,8 @@ static void free_buf(void) {
   s_app.link.buf = NULL;
 }
 
-// The template a watch Start was built from, as saved at that Start: from memory when it is there,
-// else read from storage into a buffer of its own length, borrowed for the moment (Task 10a: never
-// CORE_PLAN_MAX, which the watch's heap cannot spare). `ctx` is unused.
+// The template a watch Start was built from: the Start's own while it is being recorded, else the
+// saved one that own_read() put in memory for a replay (reconcile, a plan's install). `ctx` is unused.
 static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
   (void)ctx;
   // the Start being recorded: its template is in memory already, no 40 KB needed (review R5)
@@ -72,19 +71,7 @@ static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
     return true;
   }
   if (s_own.on) return s_own.bytes && strcmp(wid, s_own.wid) == 0 && core_plan_decode_template(s_own.bytes, s_own.len, out);
-  char stored_wid[CORE_WID_LEN];
-  uint32_t len = 0;
-  if (core_own_info(&STORE, stored_wid, &len) != 1 || len == 0 || len > CORE_PLAN_MAX) return false;
-  uint8_t *buf = malloc(len);
-  if (!buf) {
-    APP_LOG(APP_LOG_LEVEL_ERROR, "no memory for the own template: %d asked, %d free", (int)len,
-            (int)heap_bytes_free());
-    return false;
-  }
-  size_t n = core_own_load(&STORE, wid, buf, len);
-  bool ok = n > 0 && core_plan_decode_template(buf, n, out);
-  free(buf);
-  return ok;
+  return false;  // every reconstruction runs with one of the two in memory (Task 10b, Codex N)
 }
 
 static void own_drop(void) {
@@ -568,7 +555,7 @@ int app_record_quiet(CoreEvent *ev) {
 
 int app_end(int type) {
   const CoreWorkout *w = &s_app.plan->workout;
-  if (!core_live_running(s_app.live) || s_app.ss.prompt || (type != EV_FINISH && type != EV_DISCARD)) return OB_FAIL;
+  if (!core_live_running(s_app.live) || (type != EV_FINISH && type != EV_DISCARD)) return OB_FAIL;
   char wid[CORE_WID_LEN];
   snprintf(wid, sizeof wid, "%s", w->id);
   uint16_t ms;
@@ -596,7 +583,7 @@ int app_end(int type) {
 bool app_start(void) {
   CorePlan *p = s_app.plan;
   char own[CORE_WID_LEN];
-  if (!(p->flags & PLAN_HAS_TEMPLATE) || !p->template_.rids[0] || core_live_running(s_app.live) || s_app.ss.prompt)
+  if (!(p->flags & PLAN_HAS_TEMPLATE) || !p->template_.rids[0] || core_live_running(s_app.live))
     return false;
   if (core_own_running(&STORE, &s_app.h, p, &s_app.ss, own)) return false;  // its template is still in use
   CoreOutboxHeader t = s_app.h;
@@ -691,7 +678,7 @@ static bool begin(bool pick) {
   bool ok = pick ? core_link_begin_pick(&s_app.link, &s_app.ss, &STORE, &s_app.h, now)
                  : core_link_begin(&s_app.link, &s_app.ss, &STORE, &s_app.h, now);
   if (!ok) {
-    if (!s_app.ss.prompt) note("Couldn't save. Try again.");
+    note("Couldn't save. Try again.");
     return false;
   }
   if (s_expiry) app_timer_cancel(s_expiry);
@@ -700,7 +687,6 @@ static bool begin(bool pick) {
 }
 
 void app_sync(void) {
-  if (s_app.ss.prompt) return;  // the pairing question comes first
   // a pick waiting for the link goes before any sync, the 15 s one too; the sync comes after it
   if (s_app.pick == PICK_WAITING && !s_app.link.active) {
     s_app.again = true;
@@ -787,55 +773,39 @@ static void on_status(int link, uint32_t pair) {
 }
 
 void app_on_pair(uint32_t pair) {
+  if (pair != s_app.h.pair) {
+    // Another pairing: nothing under way may be used for it (Task 6 review R5), even when the re-pair's
+    // writes then fail (Task 10b R3). Its rest is the old pairing's: the alarm and the timer go first,
+    // before anything is written (Doug 2026-12-24, option A: a re-pair that then fails has silenced the
+    // current rest too).
+    pick_drop();  // r2 R6
+    if (s_app.link.active) {
+      core_link_cancel(&s_app.link);
+      link_over();
+    }
+    wakeup_cancel_all();
+    if (s_rest_timer) app_timer_cancel(s_rest_timer);
+    s_rest_timer = NULL;
+  }
+  // Another pairing drops what the watch had not sent (Doug 2026-12-24: "Always drop them"; no question).
   int r = core_pair_heard(&STORE, &s_app.h, &s_app.ss, pair);
-  if (r != PAIR_SAME) pick_drop();  // another pairing heard, adopted or not (r2 R6)
-  if (r == PAIR_SAME || r == PAIR_FAIL) return;
-  // Another pairing: nothing under way may be used for it (Task 6 review R5).
-  if (s_app.link.active) {
-    core_link_cancel(&s_app.link);
-    link_over();
-  }
-  if (r == PAIR_ADOPTED) {
-    // The old account's plan, own workout and accepted events are not this one's: the overlay of a
-    // plan of another pairing keeps nothing of it. The new account's plan comes with the next sync.
-    s_app.live = core_overlay(s_app.plan, &STORE, &s_app.h, &s_app.ss, own_tmpl, NULL);
-    core_session_for(&s_app.ss, core_live_running(s_app.live) ? s_app.plan->workout.id : "");
-    s_app.picked = false;
-    session_save();
-    rest_settle();
-    note("Paired. Syncing...");
-    app_sync();
-  } else {  // PAIR_PROMPT: unsent sets of the earlier pairing wait for the owner
-    session_save();
-  }
-}
-
-uint32_t app_prompt_dest(void) { return s_app.ss.prompt ? s_app.js_pair : 0; }
-
-void app_resolve_prompt(bool send) { app_resolve_prompt_for(app_prompt_dest(), send); }
-
-bool app_resolve_prompt_for(uint32_t dest, bool send) {
-  // the answer was given for `dest`: another pairing since, or none, and it counts for nothing
-  if (!s_app.ss.prompt || !dest || dest != s_app.js_pair) return false;
-  if (!core_pair_resolve(&STORE, &s_app.h, &s_app.ss, dest, send)) {
-    note("Couldn't save. Try again.");
-    return false;
-  }
-  s_app.picked = false;  // the pick was the earlier pairing's (core_pair_resolve dropped it)
-  pick_drop();
+  if (r == PAIR_FAIL) app_changed();  // the next status tries again
+  if (r != PAIR_ADOPTED) return;
+  // The old account's plan, own workout and events are not this one's: the overlay of a plan of another
+  // pairing keeps nothing of it. The new account's plan comes with the next sync.
   s_app.live = core_overlay(s_app.plan, &STORE, &s_app.h, &s_app.ss, own_tmpl, NULL);
   core_session_for(&s_app.ss, core_live_running(s_app.live) ? s_app.plan->workout.id : "");
+  s_app.picked = false;
   session_save();
   rest_settle();
+  note("Paired. Syncing...");
   app_sync();
-  app_changed();
-  return true;
 }
 
 void app_on_plan(void) {
   CoreLink *l = &s_app.link;
   heap_log("plan assembled");
-  switch (core_link_plan_use(l, &s_app.h, &s_app.ss)) {
+  switch (core_link_plan_use(l, &s_app.h)) {
     case USE_INSTALL: {
       CorePlan *p = s_app.plan;
       char old[CORE_WID_LEN] = "";
@@ -935,7 +905,7 @@ void app_on_plan(void) {
 
 void app_on_ack(const char *csv) {
   bool taken = s_app.link.plan_ok;
-  int n = core_link_settle(&s_app.link, &s_app.h, &s_app.ss, csv);
+  int n = core_link_settle(&s_app.link, &s_app.h, csv);
   if (n > 0 && !core_outbox_settle(&STORE, &s_app.h, n)) {
     note("Couldn't save. Try again.");
     return;

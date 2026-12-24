@@ -114,7 +114,7 @@ typedef struct {
 typedef struct {
   uint32_t wid_hash, adopted;  // the workout it belongs to; its start adopted by the phone
   uint32_t batch, pair, sel_row;
-  uint8_t n_skips, edit_reps, prompt, rest_paused;
+  uint8_t n_skips, edit_reps, prompt, rest_paused;  // prompt: reserved, always 0 (the pairing question, gone in 10b)
   uint32_t skips[CORE_MAX_SKIPS];  // row keys skipped, and exercises passed over
   uint32_t rest_end, rest_total;
   uint64_t rest_changed_ms;
@@ -252,7 +252,7 @@ bool core_plan_decode_template(const uint8_t *buf, size_t len, CoreWorkout *out)
 
 enum { OB_OK = 0, OB_FULL = 1, OB_FAIL = 2 };
 enum { LIVE_NONE = 0, LIVE_PHONE = 1, LIVE_OWN = 2, LIVE_OVER = 3 };
-enum { PAIR_SAME = 0, PAIR_ADOPTED = 1, PAIR_PROMPT = 2, PAIR_FAIL = 3 };  // FAIL: a write failed, nothing changed
+enum { PAIR_SAME = 0, PAIR_ADOPTED = 1, PAIR_FAIL = 3 };  // FAIL: an event did not read or a write failed: no drop
 enum {
   KEY_VERSION = 1, KEY_PLAN_PTR = 2, KEY_OWN_PTR = 3, KEY_SESSION = 10, KEY_OUTBOX = 20,
   KEY_SLOT_A = 100, KEY_SLOT_B = 300, KEY_OWN = 500, KEY_EVENTS = 1000,
@@ -331,9 +331,8 @@ int core_apply_event(CorePlan *plan, int live, const CoreEvent *ev, const CoreSe
 // What became of the workout that was live (old_wid): 0 the same, 1 ended on the phone, 2 ended here.
 int core_plan_transition(const char *old_wid, const CorePlan *plan, int live, const CoreSession *ss);
 
-// Pairing: the pairing number JS reports. Unsent events of another pairing wait for the owner.
+// Pairing: the pairing number JS reports. Another pairing drops what the watch had not sent (Task 10b).
 int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair);
-bool core_pair_resolve(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair, bool send);
 
 // --- The exchange with the phone half (Task 6) ------------------------------------------------------
 // One numbered exchange at a time. A sync sends up to CORE_BATCH_MAX unsent events; JS answers with
@@ -373,8 +372,7 @@ typedef struct {
   size_t len;
 } CoreLink;
 
-// A sync: the next exchange number saved first (false if that fails, or while the pairing prompt is
-// up), the outbox's pairing and the first unsent position recorded, with up to CORE_BATCH_MAX unsent
+// A sync: the next exchange number saved first (false if that fails), the outbox's pairing and the first unsent position recorded, with up to CORE_BATCH_MAX unsent
 // event ids from there: the events the app then sends, in order.
 bool core_link_begin(CoreLink *l, CoreSession *ss, const CorePersist *p, const CoreOutboxHeader *h, uint32_t now);
 bool core_link_begin_pick(CoreLink *l, CoreSession *ss, const CorePersist *p, const CoreOutboxHeader *h, uint32_t now);
@@ -382,13 +380,12 @@ void core_link_cancel(CoreLink *l);  // Back on "Asking your phone…": anything
 // LK_* bits. A message of another exchange returns 0 and changes nothing; a part again is ignored; a
 // part out of order, of more than CORE_PART_MAX bytes, or more than CORE_PARTS_MAX parts fails it.
 int core_link_on_message(CoreLink *l, const CoreMsg *m);
-// USE_*, for the assembled plan; USE_BAD as well once the outbox's pairing is no longer the exchange's,
-// or while the pairing question is up.
-int core_link_plan_use(const CoreLink *l, const CoreOutboxHeader *h, const CoreSession *ss);
+// USE_*, for the assembled plan; USE_BAD as well once the outbox's pairing is no longer the exchange's.
+int core_link_plan_use(const CoreLink *l, const CoreOutboxHeader *h);
 // How many of the events sent match the start of `csv`, in order: only once the plan was taken
-// (plan_ok) and while the outbox's pairing and first unsent position are still those of the start,
-// with no pairing question up. The exchange is over after it, so an ACK again settles nothing.
-int core_link_settle(CoreLink *l, const CoreOutboxHeader *h, const CoreSession *ss, const char *csv);
+// (plan_ok) and while the outbox's pairing and first unsent position are still those of the start.
+// The exchange is over after it, so an ACK again settles nothing.
+int core_link_settle(CoreLink *l, const CoreOutboxHeader *h, const char *csv);
 bool core_link_expired(const CoreLink *l, uint32_t now);
 
 // A sync's plan, taken in the app's order. core_plan_install: checked, stored, decoded into *plan

@@ -40,7 +40,3 @@ void ui_summary_remove(void);
 void ui_summary_reload(void);
 bool ui_summary_shown(void);
 
-void ui_prompt_push(void);
-void ui_prompt_remove(void);
-void ui_prompt_reload(void);
-bool ui_prompt_shown(void);

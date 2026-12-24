@@ -17,7 +17,7 @@ void ui_heap(const char *where) {
 }
 
 // The screens that fit the state: "Pair me" alone, or Start at the bottom with Set over it when the
-// owner opened it, and the pairing question over everything while it is open. A new screen goes on
+// owner opened it. A new screen goes on
 // before the old one comes off, so the stack is never empty (that would close the app).
 void ui_refresh(void) {
   App *a = app_get();
@@ -25,7 +25,6 @@ void ui_refresh(void) {
   if (app_needs_pairing()) {
     // "Pair me" alone: nothing under it to go Back to, and nothing that could start a workout
     if (!ui_pair_shown()) ui_pair_push();
-    ui_prompt_remove();
     ui_summary_remove();
     ui_finish_remove();
     ui_set_remove();
@@ -34,16 +33,13 @@ void ui_refresh(void) {
   }
   if (!ui_start_shown()) ui_start_push();
   ui_pair_remove();
-  // A workout's summary, once (Finish here, or ended on the phone): Set and all over it go first,
-  // and it goes under the pairing question, which is put back over it below (Task 10 brief 6).
+  // A workout's summary, once (Finish here, or ended on the phone): Set and all over it go first
+  // (Task 10 brief 6).
   if (screen_summary()) {
     ui_finish_remove();
     ui_rest_remove();
     ui_set_remove();
-    if (!ui_summary_shown()) {
-      ui_prompt_remove();
-      ui_summary_push();
-    }
+    if (!ui_summary_shown()) ui_summary_push();
   } else {
     ui_summary_remove();
   }
@@ -54,15 +50,9 @@ void ui_refresh(void) {
   // the last set logged (or Select on "All sets done"): Finish over Set, once (brief 1)
   if (screen_finish_take() && ui_set_shown() && !ui_finish_shown()) ui_finish_push(false);
   // Rest over Set while a rest runs or is paused; it comes up only when Set is on top, so it waits
-  // for Hold, the menu and the pairing question to go (Task 9 brief 13, 20).
+  // for Hold and the menu to go (Task 9 brief 13, 20).
   if (ui_rest_shown() && (!screen_rest_up() || !ui_set_shown())) ui_rest_remove();
   if (!ui_rest_shown() && screen_rest_up() && ui_set_on_top()) ui_rest_push();
-  if (a->ss.prompt) {
-    if (!ui_prompt_shown()) ui_prompt_push();
-    else ui_prompt_reload();
-  } else {
-    ui_prompt_remove();
-  }
   ui_start_reload();
   ui_set_reload();
   ui_rest_reload();
@@ -100,8 +90,7 @@ static void init(void) {
   // Select on it (Start's routines). The Set and Hold screens take taps themselves (touch_service).
   app_touch_navigation_enable(true);
   ui_refresh();
-  // A rest still running, or its wakeup that just ended it: the app opens on Set (and Rest over it),
-  // but not over the pairing question (review T9 R5).
+  // A rest still running, or its wakeup that just ended it: the app opens on Set (and Rest over it).
   if (!ui_set_shown() && screen_open_on_set(true)) {
     ui_set_push();
     ui_refresh();

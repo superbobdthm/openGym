@@ -19,7 +19,8 @@ wanted to build a Pebble app, so it is built in small steps that can be followed
 - Never loses a logged set: Bluetooth dropping, the watch app being closed, or the server being down
   only delays it. The watch keeps each set until the server has accepted it, and shows it done
   until the phone has it; from then on the server mailbox's and the phone's own rules apply
-  (Accepted limitations).
+  (Accepted limitations). The one exception is a re-pair, which drops what the watch had not sent
+  (Pairing; the owner's ruling, 2026-12-24).
 - Heart rate per set from the watch's sensor, as the other watches send it.
 - Easy to learn from: `PEBBLE:` comments at the Pebble-specific ideas, and a user and developer
   guide `docs/PEBBLE.md` at the end.
@@ -41,7 +42,8 @@ wanted to build a Pebble app, so it is built in small steps that can be followed
 
 ## Anti-goals (a failure even if it works)
 
-- A set logged on the watch shows up twice, or never, in openGym.
+- A set logged on the watch shows up twice, or never, in openGym (a re-pair aside, which drops what
+  the watch had not sent: Pairing).
 - The watch nags or buzzes for things that do not need attention.
 - The app needs the openGym phone app, a second Android app, or any server other than the user's own.
 - Touching or slowing the existing watch protocol for the other watches.
@@ -124,7 +126,7 @@ watch-pebble/
   after its time (the page's own newer-edit rule, `Workout.jsx` setDone), or its workout is neither
   the phone's nor the watch's own running one. That confirmation is written into the event, so it
   holds after the id leaves the 80-id `acked` list; confirmed events are reclaimed from the front.
-  Unsent events never go except by the owner's choice (Pairing), and the Start of the watch's own
+  Unsent events never go except at a re-pair (Pairing), and the Start of the watch's own
   running workout stays until the phone has adopted it.
 - **The live workout** = the plan's workout with every outbox event re-applied in order (the
   overlay), the Zepp rules: a set shows the watch's values until the phone shows it done at that
@@ -177,8 +179,8 @@ tick, start, finish or discard; a request while one runs sets an "again after" f
    ("That routine changed on your phone"). The watch takes only the template from it and keeps it
    in the own-template slot until Start. The watch waits the exchange's 30 s, Back cancels.
 
-JS keeps only the server, the token and the pairing number; losing them costs a re-pair, nothing
-else.
+JS keeps only the server, the token and the pairing number; losing them costs a re-pair, and with it
+whatever the watch had not sent yet (Pairing).
 
 ### Watch → JS: compact events
 
@@ -236,7 +238,7 @@ Black background, one accent (the openGym lime), large numbers. Layout from the 
 | Start | week streak, today's routine and its size, Start; "Continue workout" when one runs on the phone; other routines | Select starts today's, Up/Down move through routines, Back leaves | tap a row |
 | Set | exercise, "Set 2 of 4" with warm-up / L / R / superset partner, weight and reps boxes (or seconds for a hold), last time | Up/Down change the outlined box (Down repeats on hold; a Pebble button cannot both repeat and take a long press, so Up does not), Select logs the set, long Select switches the box, long Up opens the menu (skip set, finish, discard), Back leaves the app (state is kept) | tap a box to outline it |
 | Hold | seconds counting up, Stop | Select stops and logs the seconds | tap stops |
-| Rest | countdown, draining bar, up next with its numbers | Up +15 s, Down −15 s (a skip at 15 s or less), Select skips, Back leaves the app (the rest runs on, its alarm set); shown over Set only when Set is on top, so it waits for Hold, the menu and the pairing question | none |
+| Rest | countdown, draining bar, up next with its numbers | Up +15 s, Down −15 s (a skip at 15 s or less), Select skips, Back leaves the app (the rest runs on, its alarm set); shown over Set only when Set is on top, so it waits for Hold and the menu | none |
 | Finish | "Finish and save?", sets done, what the watch could not show, the waiting line; opens after the last set is logged, on Select at "All sets done", or from the menu | Select finishes, Down (or Back) goes back to Set | none |
 | Discard | "Discard this workout?" (from the menu only) | Select discards, Back keeps it | none |
 | Summary | time, sets, volume, heart rate avg / max, PRs, the waiting line; "Ended on your phone" when it was (not after a discard, here or on the phone) | any button closes to Start | tap closes |
@@ -245,9 +247,6 @@ Navigation after a set uses the Zepp rules (`next` in session.js): per side, the
 then the next open exercise; after the last, Finish. A tick resets the outlined box to weight. The
 selected row and skipped sets are kept by row identity (`sid`, else exercise id and position), so a
 reorder on the phone does not move them.
-
-Pairing prompt (modal): "3 sets were logged under an earlier pairing. Send them to this account?"
-Select sends, long Down deletes them (asks again).
 
 Haptics: a short pulse for Done, a short pulse 10 s before the rest ends, a double pulse at the end
 (both only when the phone's rest haptics are on). Nothing else buzzes.
@@ -286,7 +285,7 @@ timer ran), it ends with the buzz, as the timer would have. A rest not yet saved
 it is. While the replay is put off (short of memory), no alarm is touched, the rest's timer does
 nothing, Rest is not shown, a set's rest gets its alarm only after, and a wakeup (at launch or while
 open) is held until the replay is done (a later one for an older rest does not replace it); the
-launch's check waits with it. The 10 s warning, once due, is given even when the timer comes late. The app opens on Set after a wakeup only with no pairing question open. The
+launch's check waits with it. The 10 s warning, once due, is given even when the timer comes late. The
 app timer looks again at most hourly (its delay is 32-bit ms). A press on Rest reads the clock once,
 for its check and its change.
 If scheduling fails, the rest still runs with the app open, and the rest screen says "No alarm
@@ -364,12 +363,16 @@ JS redeems the code (`name`: "Pebble Time 2" or the watch model) and keeps the t
 `localStorage`. The token never goes to the watch.
 
 Each pairing gets a random number in JS (`PAIR`, sent with every `LINK`). The outbox header records
-the pairing its unsent events were logged under. When the watch hears a different number while it
-has unsent events, it stops sending and shows the pairing prompt: the owner sends them to this
-account (re-pairing the same account after the Pebble app was cleared: they land) or deletes them.
-Sets of a workout the new account does not have are dropped by its phone. With nothing unsent it
-takes the new number silently; accepted events, the plan and any own workout of the old pairing are
-dropped (that account has them) and the watch waits for the new account's plan. The watch tells JS
+the pairing its unsent events were logged under. When the watch hears a different number it takes
+it at once and drops what it had not sent (the owner's ruling, 2026-12-24: "Always drop them"; there
+is no question). Re-pairing the same account after the Pebble app was cleared therefore loses a
+workout logged offline and not yet synced. Before the header lets the events go, every Finish and
+Discard among them goes into the session's ended ring and the old pairing's rest is cleared, in one
+session save; an event that does not read refuses the re-pair until it does. The watch cancels its
+alarm and rest timer and any exchange in flight as soon as it hears the new number, so a re-pair whose
+writes then fail has silenced the current rest too (accepted, 2026-12-24). Accepted events, the plan
+and any own workout of the old pairing are dropped (that account has them) and the watch says
+"Paired. Syncing..." and waits for the new account's plan. The watch tells JS
 the pairing of every batch, and JS posts nothing for another pairing. JS drops the answer of an
 exchange begun under another pairing, so a late 401 or plan from the old account changes nothing.
 

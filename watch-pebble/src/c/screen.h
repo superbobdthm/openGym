@@ -85,7 +85,7 @@ typedef struct {
 } RestView;
 bool screen_rest_up(void);  // a rest to show now: running and not over, or paused on the phone
 // Set should open over Start: a continuing workout with a rest up at launch (`launch`), or a rest
-// its wakeup just ended (once); never while the pairing question is open (review T9 R3, R5).
+// its wakeup just ended (once) (review T9 R3).
 bool screen_open_on_set(bool launch);
 const RestView *screen_rest(void);
 int screen_rest_add(int delta_s);  // Up +15, Down -15 (a skip at 15 s or less): OB_OK, OB_FAIL, SCREEN_MOVED
@@ -93,7 +93,7 @@ int screen_rest_skip(void);         // Select
 
 // --- Finish, Discard, the summary (Task 10). Finish and the Discard confirm are bound to the workout
 // they opened for, and their Select acts only on the state last drawn (else SCREEN_MOVED: redraw;
-// SCREEN_GONE: that workout no longer runs). Refused while the pairing question is open.
+// SCREEN_GONE: that workout no longer runs).
 enum { FIN_GONE = 0, FIN_SHOW };
 typedef struct {
   int kind;         // FIN_*

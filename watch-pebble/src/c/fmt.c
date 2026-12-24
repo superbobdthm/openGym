@@ -44,10 +44,6 @@ static const char *const STR[S_COUNT] = {
   [S_WAITING] = "Waiting to sync",
   [S_SENT] = "Sent, waiting for your phone",
   [S_ALL_SYNCED] = "All synced",
-  [S_PROMPT_SETS] = "%d sets were logged under an earlier pairing. Send them to this account?",
-  [S_PROMPT_ONE] = "1 set was logged under an earlier pairing. Send it to this account?",
-  [S_PROMPT_OTHER] = "A workout was logged under an earlier pairing. Send it to this account?",
-  [S_PROMPT_KEYS] = "Select: send\nHold Down: delete",
   [S_REST] = "Rest",
   [S_UP_NEXT] = "Up next",
   [S_REST_PAUSED] = "Paused on your phone",
@@ -69,7 +65,6 @@ static const char *const STR[S_COUNT] = {
   [S_HEART] = "Heart rate",
   [S_PRS] = "PRs",
   [S_HR_AVG_MAX] = "%d / %d",
-  [S_PROMPT_SURE] = "Delete them for good? Hold Down again. Select keeps them.",
 };
 
 const char *fmt_str(StrId id) { return id < S_COUNT && STR[id] ? STR[id] : ""; }

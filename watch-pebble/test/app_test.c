@@ -517,7 +517,7 @@ static void picked_on_7(void) {
 TEST(pick_dropped_when_repaired) {
   picked_on_7();
   js_status(0, LINK_OK, 9);  // paired again, to another account, with nothing waiting
-  CHECK(app_get()->h.pair == 9 && !app_get()->ss.prompt);
+  CHECK(app_get()->h.pair == 9);
   CHECK(!own_pick_stored());
   js_sync("plan-asleep", 9, -1);
   relaunch();
@@ -525,25 +525,11 @@ TEST(pick_dropped_when_repaired) {
   CHECK(strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
 }
 
-// review T8 R8: the answer goes to the pairing the question was shown for, or nowhere
-TEST(prompt_answer_bound_to_its_pairing) {
+// Task 10b (Doug 2026-12-24: "Always drop them"): a re-pair drops what the watch had not sent; no
+// question. A workout started and discarded with the phone away (two events), a pick on top.
+TEST(pick_dropped_when_repair_drops_unsent) {
   paired(7, "plan-asleep");
   fake_connected = false;
-  CHECK(app_start());
-  fake_connected = true;
-  js_status(0, LINK_OK, 9);
-  CHECK(app_get()->ss.prompt && app_prompt_dest() == 9);
-  uint32_t shown = app_prompt_dest();
-  js_status(0, LINK_OK, 10);  // the phone re-paired again before the owner answered
-  CHECK(app_prompt_dest() != shown);
-  CHECK(!app_resolve_prompt_for(shown, true));
-  CHECK(app_get()->ss.prompt && app_get()->h.pair != 9);
-  CHECK(app_resolve_prompt_for(app_prompt_dest(), true) && !app_get()->ss.prompt);
-}
-
-TEST(pick_dropped_when_repair_question_answered) {
-  paired(7, "plan-asleep");
-  fake_connected = false;  // a workout started and discarded with the phone away: two events wait
   CHECK(app_start());
   CoreEvent ev;
   core_make_end_event(&ev, EV_DISCARD, app_get()->plan->workout.id, 1800000100, 0);
@@ -551,16 +537,32 @@ TEST(pick_dropped_when_repair_question_answered) {
   fake_connected = true;
   app_pick(PICK_RIDS);
   js_pick("plan-asleep", 7);
-  CHECK(app_get()->picked);
+  CHECK(app_get()->picked && app_get()->unsent_other == 2);
   js_status(0, LINK_OK, 9);
-  CHECK(app_get()->ss.prompt);  // Send or Delete the earlier sets first
-  app_resolve_prompt(false);
-  CHECK(app_get()->h.pair == 9 && !app_get()->ss.prompt);
+  CHECK(app_get()->h.pair == 9 && app_get()->unsent_other == 0 && app_get()->unsent_sets == 0);
   CHECK(!app_get()->picked && !own_pick_stored());
+  CHECK(strcmp(app_get()->note, "Paired. Syncing...") == 0);
   js_sync("plan-asleep", 9, -1);
   relaunch();
   CHECK(!app_get()->picked);
   CHECK(strcmp(app_get()->plan->template_.name, template_name("plan-asleep")) == 0);
+}
+
+// A set logged offline under 7 on the watch's own workout, then the phone re-paired to 9: nothing of 7
+// goes out under 9, the old workout is not shown, its rest and alarm are gone.
+TEST(repair_with_sets_waiting_drops_them) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(app_start());
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(app_get()->unsent_sets == 1 && app_get()->live == LIVE_OWN);
+  fake_connected = true;
+  js_status(0, LINK_OK, 9);
+  CHECK(app_get()->h.pair == 9 && app_get()->unsent_sets == 0 && app_get()->unsent_other == 0);
+  CHECK(!core_live_running(app_get()->live) && !core_rest_running(&app_get()->ss) && alarms_live() == 0);
+  CHECK(js_sync("plan-asleep", 9, -1) == 0);  // the sync under 9 carries no events of 7
+  CHECK(!core_live_running(app_get()->live));
 }
 
 // A cut anywhere in adopting the new pairing: never the old pick under the new one. (The pick may stay
@@ -878,10 +880,9 @@ TEST(failed_last_session_save_same_after_relaunch) {
   }
 }
 
-// The answer to the pairing question is saved, but the session after it is not: a relaunch never
-// asks again under the account already adopted (Task 7 fixes review R4).
-TEST(answered_pairing_question_not_asked_again) {
-  for (int send = 0; send < 2; send++)
+// A re-pair with two events waiting, cut at every write: after a relaunch either the new pairing with
+// nothing of the old, or the old one with both events still there; the next status then adopts.
+TEST(repair_with_unsent_cut_at_every_write) {
   for (int k = 1; k <= 4; k++) {
     fresh();
     paired(7, "plan-asleep");
@@ -891,22 +892,19 @@ TEST(answered_pairing_question_not_asked_again) {
     core_make_end_event(&ev, EV_DISCARD, app_get()->plan->workout.id, 1800000100, 0);
     CHECK(app_record(&ev) == OB_OK);
     fake_connected = true;
-    js_status(0, LINK_OK, 9);
-    CHECK(app_get()->ss.prompt);
     fake_writes = 0;
     fake_cut_at = k;
-    app_resolve_prompt(send);
+    js_status(0, LINK_OK, 9);
     fake_cut_at = 0;
     fake_connected = false;
     relaunch();
-    CHECK(!(app_get()->ss.prompt && app_get()->h.pair == 9));
-    CHECK(app_get()->h.pair == (k <= 2 ? 7u : 9u));  // the answer, then the header: writes 1 and 2
-    if (app_get()->h.pair == 9) CHECK(app_get()->unsent_other == (send ? 2 : 0));  // as answered
-    else CHECK(app_get()->unsent_other == 2);  // nothing of the answer taken
-    if (app_get()->h.pair == 7) {  // the answer didn't stick: the question comes again
+    if (app_get()->h.pair == 9) {
+      CHECK(app_get()->unsent_other == 0);
+    } else {
+      CHECK(app_get()->h.pair == 7 && app_get()->unsent_other == 2);
       fake_connected = true;
       js_status(0, LINK_OK, 9);
-      CHECK(app_get()->ss.prompt);
+      CHECK(app_get()->h.pair == 9 && app_get()->unsent_other == 0);
     }
   }
 }
@@ -976,25 +974,6 @@ TEST(reconcile_asks_only_the_stored_length) {
   int before = NSENT;
   app_sync();
   CHECK(NSENT == before + 1);
-  fail_40k_off();
-}
-
-// Send at the pairing question replays the earlier pairing's events over the new one's plan
-// (app.c, app_resolve_prompt_for): the own workout's template is read from storage then.
-TEST(own_template_rebuilt_without_40k) {
-  paired(7, "plan-asleep");
-  fake_connected = false;
-  CHECK(app_start());
-  screen_set();
-  CHECK(screen_set_select() == OB_OK);  // a set waiting: the question will come up
-  relaunch();  // the Start's template is no longer in memory
-  CHECK(app_get()->live == LIVE_OWN);
-  fake_connected = true;
-  js_status(0, LINK_OK, 9);
-  CHECK(app_get()->ss.prompt);
-  fail_40k();
-  CHECK(app_resolve_prompt_for(app_prompt_dest(), true) && !app_get()->ss.prompt);
-  CHECK(app_get()->live == LIVE_OWN);
   fail_40k_off();
 }
 
@@ -2280,15 +2259,6 @@ TEST(unsaved_rest_then_change_schedules_once) {
   CHECK(alarms_live() == 1 && NEXT_ALARM_ID == before + 1);
 }
 
-// R5: a pairing question saved from before: the launch does not put Set (and Rest) over it
-TEST(launch_with_a_question_does_not_open_set) {
-  rest_ready();
-  CHECK(log_bench() == OB_OK);
-  CHECK(screen_open_on_set(true));  // control
-  SS()->prompt = 1;
-  CHECK(!screen_open_on_set(true));
-}
-
 // R6: the clock passes the end between the press's check and its change: nothing changes
 TEST(rest_press_at_the_end_uses_one_time) {
   rest_ready();
@@ -2450,6 +2420,85 @@ TEST(deferred_launch_then_another_workout_retires_the_alarm) {
   CHECK(!app_get()->unconfirmed && core_rest_running(SS()) && alarms_live() == 1);
   js_sync("plan-other", 7, -1);  // the phone runs another workout now
   CHECK(!core_rest_running(SS()) && alarms_live() == 0 && !screen_open_on_set(false));
+}
+
+// Task 10b R2: a re-pair while the stored plan is unconfirmed (rest_settle does nothing then) still
+// takes the old pairing's rest and alarm. And when its header write fails (as a power cut there would
+// leave it), the relaunch, with its reconcile failing too, arms nothing (option A, Doug 2026-12-24).
+TEST(repair_while_unconfirmed_retires_the_alarm) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && alarms_live() == 1 && core_rest_running(SS()));
+  app_get()->unconfirmed = true;
+  js_status(0, LINK_OK, 9);
+  CHECK(app_get()->h.pair == 9 && alarms_live() == 0 && !core_rest_running(SS()));
+  fresh();
+  rest_ready();
+  CHECK(log_bench() == OB_OK && alarms_live() == 1);
+  fake_fail_key = KEY_OUTBOX;  // the header write fails, after the session (rest cleared) was saved
+  js_status(0, LINK_OK, 9);
+  CHECK(app_get()->h.pair == 7 && alarms_live() == 0 && !core_rest_running(SS()));
+  fail_reconcile_buffer(1);
+  relaunch();
+  CHECK(app_get()->unconfirmed && alarms_live() == 0 && !core_rest_running(SS()));
+  fail_40k_off();
+}
+
+// Task 10b round 3: the in-app timer goes with the rest: its 10 s warning (which buzzes without looking
+// for a rest) never comes for the old pairing's rest after a re-pair.
+TEST(repair_retires_the_rest_timer) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()));
+  js_status(0, LINK_OK, 9);
+  int sp = SHORT_PULSES, dp = DOUBLE_PULSES;
+  fake_advance(130000);  // past the warning and the end
+  CHECK(SHORT_PULSES == sp && DOUBLE_PULSES == dp);
+  fresh();  // and when the re-pair's header write fails (the rest already cleared, option A)
+  rest_ready();
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()));
+  fake_fail_key = KEY_OUTBOX;
+  js_status(0, LINK_OK, 9);
+  CHECK(app_get()->h.pair == 7 && !core_rest_running(SS()));
+  sp = SHORT_PULSES;
+  dp = DOUBLE_PULSES;
+  fake_advance(130000);
+  CHECK(SHORT_PULSES == sp && DOUBLE_PULSES == dp);
+}
+
+// Task 10b R3: a status with another pairing number (BATCH 0) cancels the exchange in flight even when
+// the re-pair's header write fails; the old exchange's late answers then change nothing.
+TEST(failed_repair_cancels_the_exchange) {
+  paired(7, "plan-active");
+  app_sync();
+  phone_takes_all();
+  uint32_t b = last_exchange();
+  CHECK(app_get()->link.active);
+  fake_fail_key = KEY_OUTBOX;
+  js_status(0, LINK_OK, 9);
+  CHECK(app_get()->h.pair == 7 && !app_get()->link.active);
+  js_status(b, LINK_OK, 7);
+  size_t len = fixture("plan-other", BYTES);
+  rekey(BYTES, len, 7);
+  js_plan(b, BYTES, len);
+  js_ack(b, "");
+  CHECK(strcmp(app_get()->plan->workout.id, "w1") == 0);  // the late plan was not installed
+}
+
+// A watch upgraded from a build that had the pairing question open (session byte set, a set waiting
+// under 7): the byte is ignored, and the phone's new pairing adopts, drops and syncs.
+TEST(upgrade_with_the_question_open_syncs) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(app_start());
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  SS()->prompt = 1;  // as an older build saved it
+  CHECK(app_save_session());
+  relaunch();
+  CHECK(SS()->prompt == 0);
+  fake_connected = true;
+  int before = NSENT;
+  js_status(0, LINK_OK, 9);
+  CHECK(app_get()->h.pair == 9 && app_get()->unsent_sets == 0 && NSENT == before + 1);
 }
 
 // O: a held wakeup for the rest is not replaced by a stale one arriving after it
@@ -2679,10 +2728,6 @@ TEST(discard_acts_on_the_drawn_workout) {
   app_get()->plan->workout.entries[7].sets[0].flags |= SET_DONE;  // a warm-up: the work-set count stays
   CHECK(screen_discard_select() == SCREEN_MOVED && app_get()->unsent_other == before);
   screen_discard();
-  app_get()->ss.prompt = 1;  // the pairing question is up: refused
-  CHECK(screen_discard_select() == SCREEN_MOVED && app_get()->unsent_other == before);
-  app_get()->ss.prompt = 0;
-  screen_discard();
   CHECK(screen_discard_select() == OB_OK);
   CHECK(outbox_has(EV_DISCARD, "w1") && !core_live_running(app_get()->live));
   CHECK(screen_summary() == NULL);  // a discard shows none
@@ -2731,7 +2776,7 @@ TEST(no_phone_end_summary_across_a_repair) {
   js_sync("plan-asleep", 9, -1);
   CHECK(app_get()->h.pair == 9);
   CHECK(screen_summary() == NULL);
-  fresh();  // with a set waiting: the pairing question comes up first
+  fresh();  // with a set waiting: dropped by the re-pair (Task 10b), and still no summary
   paired(7, "plan-active");
   fake_connected = false;
   sel_on(1);
@@ -2739,11 +2784,8 @@ TEST(no_phone_end_summary_across_a_repair) {
   CHECK(screen_set_select() == OB_OK);
   fake_connected = true;
   js_status(0, LINK_OK, 9);
-  js_sync("plan-asleep", 9, -1);
+  CHECK(app_get()->h.pair == 9 && app_get()->unsent_sets == 0);
   CHECK(screen_summary() == NULL);
-  app_resolve_prompt(true);
-  CHECK(screen_summary() == NULL);
-  app_sync();
   js_sync("plan-asleep", 9, -1);  // the new account's plan, now shown
   CHECK(screen_summary() == NULL);
 }
@@ -2940,24 +2982,6 @@ TEST(end_press_after_the_waiting_line_changed_redraws) {
   CHECK(screen_finish_select() == OB_OK);
 }
 
-// Under the pairing question nothing opens Finish or Discard (review T10 R2).
-TEST(no_end_screen_opens_under_the_question) {
-  paired(7, "plan-active");
-  all_done_but(1);
-  sel_on(1);
-  screen_set();
-  CHECK(screen_set_select() == OB_OK && screen_finish_take());
-  CHECK(screen_set()->kind == SET_ALL_DONE);
-  app_get()->ss.prompt = 1;
-  CHECK(screen_set_select() == SCREEN_MOVED && !screen_finish_take());
-  CHECK(!screen_menu_finish());  // refused: the menu pushes nothing (T10 r2 R2)
-  CHECK(screen_finish()->kind == FIN_GONE);
-  CHECK(!screen_menu_discard());
-  CHECK(screen_discard()->kind == FIN_GONE);
-  app_get()->ss.prompt = 0;
-  CHECK(screen_set_select() == OB_OK && screen_finish_take());
-}
-
 // "All sets done" draws the waiting line: its Select after that changed only redraws (T10 r2 R2).
 TEST(all_done_select_after_the_waiting_line_changed_redraws) {
   paired(7, "plan-active");
@@ -3034,7 +3058,8 @@ int main(void) {
   RUN(gate_offline_start_and_sets_delivered);
   RUN(gate_sync_every_15_seconds);
   RUN(pick_dropped_when_repaired);
-  RUN(pick_dropped_when_repair_question_answered);
+  RUN(pick_dropped_when_repair_drops_unsent);
+  RUN(repair_with_sets_waiting_drops_them);
   RUN(pick_dropped_before_repair_saved);
   RUN(pick_kept_through_failed_confirm_and_reload);
   RUN(start_reload_in_the_middle_keeps_the_pick);
@@ -3048,7 +3073,7 @@ int main(void) {
   RUN(pick_for_another_pairing_not_taken);
   RUN(pick_survives_failed_unclaim);
   RUN(failed_pick_short_of_memory_offers_no_start);
-  RUN(answered_pairing_question_not_asked_again);
+  RUN(repair_with_unsent_cut_at_every_write);
   RUN(start_while_plan_not_shown_keeps_shown_routine);
   RUN(pick_claim_survives_a_phone_workout);
   RUN(own_workout_kept_when_its_template_read_fails);
@@ -3106,7 +3131,6 @@ int main(void) {
   RUN(deferred_replay_stops_the_rest_timer_acting);
   RUN(deferred_wakeup_launch_buzzes_once_replayed);
   RUN(unsaved_rest_then_change_schedules_once);
-  RUN(launch_with_a_question_does_not_open_set);
   RUN(rest_press_at_the_end_uses_one_time);
   RUN(timer_set_before_a_deferred_replay_waits);
   RUN(overdue_rest_at_exit_ends_silently);
@@ -3118,6 +3142,10 @@ int main(void) {
   RUN(rest_press_while_deferred_changes_nothing);
   RUN(woke_flag_set_before_refresh_and_bound_to_its_workout);
   RUN(held_wakeup_not_replaced_by_a_stale_one);
+  RUN(repair_while_unconfirmed_retires_the_alarm);
+  RUN(repair_retires_the_rest_timer);
+  RUN(failed_repair_cancels_the_exchange);
+  RUN(upgrade_with_the_question_open_syncs);
   RUN(set_logged_while_deferred_touches_no_alarm);
   RUN(unsaved_rest_then_follow_schedules_once);
   RUN(launch_just_before_the_end_crossing_it_buzzes);
@@ -3127,7 +3155,6 @@ int main(void) {
   RUN(dropped_pick_answer_refused_while_open);
   RUN(pick_waits_through_a_stale_handoff);
   RUN(start_signature_follows_the_list);
-  RUN(prompt_answer_bound_to_its_pairing);
   RUN(pick_dropped_on_pairing_change);
   RUN(queued_pick_goes_first_and_ends);
   RUN(set_reordered_logs_the_drawn_set);
@@ -3138,7 +3165,6 @@ int main(void) {
   RUN(failed_last_session_save_same_after_relaunch);
   RUN(budget_reconcile_and_sync_fit_a_small_plan);
   RUN(reconcile_asks_only_the_stored_length);
-  RUN(own_template_rebuilt_without_40k);
   RUN(pick_kept_after_a_sync_short_of_40k);
   RUN(memory_shortage_still_blocks_the_exchange_until_reconciled);
   RUN(unreadable_plan_pointer_defers_at_once);
@@ -3172,7 +3198,6 @@ int main(void) {
   RUN(unreadable_plan_is_not_an_end);
   RUN(relaunch_retires_an_ended_workouts_alarm_while_unconfirmed);
   RUN(end_press_after_the_waiting_line_changed_redraws);
-  RUN(no_end_screen_opens_under_the_question);
   RUN(summary_close_goes_to_start);
   RUN(last_set_finish_gone_when_its_sync_swaps_the_workout);
   RUN(superset_vanished_selection_falls_back_to_the_phone);

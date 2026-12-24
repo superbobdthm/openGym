@@ -243,7 +243,7 @@ static void menu_select(MenuLayer *m, MenuIndex *idx, void *ctx) {
     // Finish or the Discard confirm, bound to the workout Set was drawn for (screen.c)
     if (s_menu_win) window_stack_remove(s_menu_win, false);
     if (screen_set_bound()) {
-      // refused (the pairing question is up): nothing is pushed, the question shows
+      // refused: nothing is pushed
       if (it == ITEM_FINISH ? screen_menu_finish() : screen_menu_discard()) ui_finish_push(it == ITEM_DISCARD);
     } else {
       gone();
@@ -342,7 +342,7 @@ static void load(Window *w) {
   layer_set_update_proc(s_canvas, draw);
   layer_add_child(root, s_canvas);
 }
-// Set on top again (Hold, the menu or the pairing question gone): the screens are worked out again
+// Set on top again (Hold or the menu gone): the screens are worked out again
 // after this callback, so a rest that started or paused meanwhile comes up (brief 20).
 static AppTimer *s_refresh;
 static void refresh_later(void *data) {

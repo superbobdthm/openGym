@@ -48,11 +48,6 @@ typedef enum {
   S_WAITING,         // "Waiting to sync"
   S_SENT,            // "Sent, waiting for your phone"
   S_ALL_SYNCED,
-  S_PROMPT_SETS,     // "%d sets were logged under an earlier pairing. Send them to this account?"
-  S_PROMPT_ONE,
-  S_PROMPT_OTHER,    // a workout started, no sets
-  S_PROMPT_KEYS,     // "Select: send\nHold Down: delete"
-  S_PROMPT_SURE,     // "Delete them for good? Hold Down again."
   S_REST,            // "Rest"
   S_UP_NEXT,         // "Up next"
   S_REST_PAUSED,     // "Paused on your phone"

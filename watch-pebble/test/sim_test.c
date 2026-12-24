@@ -321,39 +321,29 @@ TEST(phone_ends_workout_detected) {
   CHECK(M.h.end - M.h.sent == 1);  // the tick still goes to the server
 }
 
-TEST(pairing_change_prompts_then_sends) {
+// Task 10b (Doug 2026-12-24): another pairing drops what the watch had not sent; nothing is asked.
+TEST(pairing_change_drops_unsent) {
   fake_reset();
   launch();
   CHECK(install("plan-asleep") == 0);
   CHECK(core_pair_heard(FP, &M.h, &M.ss, 7) == PAIR_SAME);
   CHECK(core_pair_heard(FP, &M.h, &M.ss, 9) == PAIR_ADOPTED);  // nothing unsent: the new pairing
-  CHECK(M.h.pair == 9 && M.ss.prompt == 0);
   CoreOutboxHeader d;
   CHECK(core_outbox_load(FP, &d) && d.pair == 9);
 
-  for (int run = 0; run < 2; run++) {
-    fake_reset();
-    launch();
-    CHECK(install("plan-asleep") == 0);
-    CHECK(start(T0) == OB_OK);
-    CHECK(tick(0, 1, SIDE_NONE, 4000, 10, T0 + 60) == OB_OK);
-    CHECK(core_pair_heard(FP, &M.h, &M.ss, 9) == PAIR_PROMPT);
-    CHECK(M.ss.prompt == 1 && M.h.pair == 7);
-    bool send = run == 0;
-    CHECK(core_pair_resolve(FP, &M.h, &M.ss, 9, send));
-    CHECK(M.ss.prompt == 0 && M.h.pair == 9);
-    CHECK(core_outbox_load(FP, &d) && d.pair == 9);
-    int us, uo, ac;
-    core_outbox_counts(FP, &M.h, &us, &uo, &ac);
-    if (send) {
-      CHECK(us == 1 && uo == 1);
-      CHECK(M.live == LIVE_OWN);
-    } else {
-      CHECK(us == 0 && uo == 0 && M.h.end == M.h.sent);
-      launch();
-      CHECK(!core_live_running(M.live));
-    }
-  }
+  fake_reset();
+  launch();
+  CHECK(install("plan-asleep") == 0);
+  CHECK(start(T0) == OB_OK);
+  CHECK(tick(0, 1, SIDE_NONE, 4000, 10, T0 + 60) == OB_OK);
+  CHECK(M.live == LIVE_OWN);
+  CHECK(core_pair_heard(FP, &M.h, &M.ss, 9) == PAIR_ADOPTED);  // the Start and the tick go
+  CHECK(core_outbox_load(FP, &d) && d.pair == 9);
+  int us, uo, ac;
+  core_outbox_counts(FP, &M.h, &us, &uo, &ac);
+  CHECK(us == 0 && uo == 0 && ac == 0 && M.h.end == M.h.sent && M.h.first == M.h.sent);
+  launch();
+  CHECK(!core_live_running(M.live));  // the old pairing's own workout is not shown under the new one
 }
 
 // The Start the phone takes, cut at every write of that install; the next install settles it whole.
@@ -461,19 +451,20 @@ TEST(repair_with_active_old_plan) {
     if (whole) { last = k; break; }
   }
   CHECK(last >= 1);
-  for (int send = 0; send < 2; send++) {
+  last = 0;  // a tick unsent now, cut at every write of the re-pair (Task 10b)
+  for (int k = 1; k < 10; k++) {
     on_active();
     CHECK(tick(0, 1, SIDE_NONE, 6000, 8, T0) == OB_OK);
-    CHECK(core_pair_heard(FP, &M.h, &M.ss, 9) == PAIR_PROMPT);
-    fake_fail_once = fake_writes + 1;
-    CHECK(!core_pair_resolve(FP, &M.h, &M.ss, 9, send));
-    CHECK(M.ss.prompt == 1 && M.h.pair == 7);
-    CHECK(core_pair_resolve(FP, &M.h, &M.ss, 9, send));
+    fake_cut_at = fake_writes + k;
+    int r = core_pair_heard(FP, &M.h, &M.ss, 9);
+    bool whole = fake_writes < fake_cut_at;
+    fake_cut_at = 0;
     launch();
-    CHECK(M.h.pair == 9 && !core_live_running(M.live));
-    CHECK((int)(M.h.end - M.h.sent) == send);  // Send keeps the tick to send; Delete drops it
-    CHECK(M.h.first == M.h.sent);
+    if (M.h.pair == 9) CHECK(r == PAIR_ADOPTED && !core_live_running(M.live) && M.h.end == M.h.sent && M.h.first == M.h.sent);
+    else CHECK(r == PAIR_FAIL && M.h.pair == 7 && M.h.end - M.h.sent == 1 && M.live == LIVE_PHONE);
+    if (whole) { last = k; break; }
   }
+  CHECK(last >= 1);
 }
 
 // A known v1 limit (design, Accepted limitations): the page caught up on a backlog, its 80 applied
@@ -528,7 +519,7 @@ static bool pick_begin(uint32_t now) {
 }
 
 static void take_plan(void) {
-  switch (core_link_plan_use(&L, &M.h, &M.ss)) {
+  switch (core_link_plan_use(&L, &M.h)) {
   case USE_INSTALL: {
     char old[CORE_WID_LEN];
     strcpy(old, live_wid());
@@ -555,7 +546,7 @@ static int deliver(CoreMsg *m) {
   int r = core_link_on_message(&L, m);
   if (r & LK_PLAN_READY) take_plan();
   if (r & LK_ACK) {
-    SETTLED = core_link_settle(&L, &M.h, &M.ss, m->ack);
+    SETTLED = core_link_settle(&L, &M.h, m->ack);
     if (SETTLED) core_outbox_settle(FP, &M.h, SETTLED);
   }
   return r;
@@ -815,16 +806,17 @@ TEST(sync_plan_after_repair_not_installed) {
   CHECK(stored_is("plan-active") && !L.plan_ok);
 }
 
-// An ACK that comes once the pairing question is up settles nothing: the question still offers all.
-TEST(ack_after_prompt_settles_nothing) {
+// An ACK of the old pairing's exchange that comes after a re-pair settles nothing (the events are gone).
+TEST(ack_after_repair_settles_nothing) {
   three_unsent();
   CHECK(sync_begin(T0 + 130));
   size_t n = fixture("plan-active", BYTES);
   CHECK(js_link(L.batch, LINK_OK, 7) == LK_STATUS);
   CHECK(js_plan(L.batch, BYTES, n) == LK_PLAN_READY);
-  CHECK(core_pair_heard(FP, &M.h, &M.ss, 9) == PAIR_PROMPT);
+  CHECK(core_pair_heard(FP, &M.h, &M.ss, 9) == PAIR_ADOPTED);
+  uint32_t sent = M.h.sent;
   js_ack(L.batch, "pb-3,pb-4,pb-5");
-  CHECK(SETTLED <= 0 && M.h.end - M.h.sent == 3);
+  CHECK(SETTLED <= 0 && M.h.sent == sent && M.h.end == M.h.sent);
 }
 
 // The page applied pb-3, its ACK was lost, the owner unticked it on the phone, and the write marking
@@ -1027,7 +1019,7 @@ int main(void) {
   RUN(newer_phone_edit_wins);
   RUN(untick_on_phone_sticks);
   RUN(phone_ends_workout_detected);
-  RUN(pairing_change_prompts_then_sends);
+  RUN(pairing_change_drops_unsent);
   RUN(lost_reply_then_retry_settles_exactly);
   RUN(stale_answer_ignored_during_next);
   RUN(ack_prefix_only);
@@ -1041,7 +1033,7 @@ int main(void) {
   RUN(tick_during_exchange_not_settled);
   RUN(pick_reply_after_repair_not_taken);
   RUN(sync_plan_after_repair_not_installed);
-  RUN(ack_after_prompt_settles_nothing);
+  RUN(ack_after_repair_settles_nothing);
   RUN(failed_confirm_retried_before_next_exchange);
   RUN(failed_adoption_save_retried_before_next_exchange);
   RUN(discarded_start_stays_ended);

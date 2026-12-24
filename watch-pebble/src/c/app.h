@@ -61,12 +61,6 @@ void app_pick_cancel(void);        // Back on "Asking your phone...": a late ans
 void app_pick_seen(void);  // its outcome was shown: back to none, nothing redrawn
 bool app_save_session(void);       // the session as it is now (selection, skips, passes)
 uint32_t app_now(uint16_t *ms);    // the watch's clock: seconds, and the milliseconds
-void app_resolve_prompt(bool send);  // for the pairing the phone has now
-// The pairing question's destination: the pairing the phone has now (0: none, or no question).
-uint32_t app_prompt_dest(void);
-// The answer, given for destination `dest` (as shown): false and nothing done when that is not the
-// destination now, or the save failed (review T8 R8).
-bool app_resolve_prompt_for(uint32_t dest, bool send);
 
 // From link.c: a message of JS's (BATCH 0 with LINK is a status nobody asked for); the exchange's
 // own messages could not be sent.
