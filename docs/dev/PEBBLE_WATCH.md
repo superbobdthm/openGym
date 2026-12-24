@@ -19,8 +19,9 @@ wanted to build a Pebble app, so it is built in small steps that can be followed
 - Never loses a logged set: Bluetooth dropping, the watch app being closed, or the server being down
   only delays it. The watch keeps each set until the server has accepted it, and shows it done
   until the phone has it; from then on the server mailbox's and the phone's own rules apply
-  (Accepted limitations). The one exception is a re-pair, which drops what the watch had not sent
-  (Pairing; the owner's ruling, 2026-12-24).
+  (Accepted limitations). The exceptions are a re-pair, which drops what the watch had not sent
+  (Pairing; the owner's ruling, 2026-12-24), and a stored record that could never be sent or that
+  storage can no longer read, which is skipped (Blocked records).
 - Heart rate per set from the watch's sensor, as the other watches send it.
 - Easy to learn from: `PEBBLE:` comments at the Pebble-specific ideas, and a user and developer
   guide `docs/PEBBLE.md` at the end.
@@ -126,6 +127,24 @@ watch-pebble/
   after its time (the page's own newer-edit rule, `Workout.jsx` setDone), or its workout is neither
   the phone's nor the watch's own running one. That confirmation is written into the event, so it
   holds after the id leaves the 80-id `acked` list; confirmed events are reclaimed from the front.
+- **Blocked records** (Task 10c; the owner's rulings, 2026-12-24). A stored record is valid only when
+  it reads whole and the phone half would take it: the watch checks `events.toJson`'s rules itself
+  (`core_event_sendable`, held to the same table as the phone half, `test/fixtures/event-validity.json`)
+  plus an id of its own form (`<prefix>-<base 36>`, no comma). Every reader counts, replays and sends
+  only valid records. One that reads but is not valid is skipped when it is next to send. One that
+  does not read is watched (one slot, the lowest such) and skipped only after it has failed for 10
+  minutes, across an app restart, and for 2 minutes in the current launch, with no good read of it in
+  between; a good read anywhere ends the watch. Accepted residual risk: an intact record whose reads
+  keep failing that long is lost, as is one that read once (its reset not saved) and then failed
+  again for 2 minutes after a restart. The skip writes a tombstone (all zero but confirmed) over the
+  record, then moves `sent` past it; a tombstone is never sent, counted or replayed, and the next sync
+  start drains any left at the front. A re-pair passes a record that has persisted by the same rule
+  and drops it with the rest. The phone gets nothing for a skipped record: a set is missing in
+  openGym; after a skipped Start the phone holds that workout's later events up to 48 hours before
+  dropping them; after a skipped Finish or Discard the workout runs on in openGym until ended there.
+  An unreadable or invalid end is no evidence for the ended ring. The watch says "1 item couldn't be
+  read, skipped" in place of the waiting line until a sync completes after it was shown. Repeated ids
+  inside one batch wait for the next batch (the relay answers an id it holds as done).
   Unsent events never go except at a re-pair (Pairing), and the Start of the watch's own
   running workout stays until the phone has adopted it (or a re-pair drops it).
 - **The live workout** = the plan's workout with every outbox event re-applied in order (the

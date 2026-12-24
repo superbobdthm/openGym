@@ -114,3 +114,10 @@ test('fromMessage_takes_keys_by_name', () => {
   assert.equal(c.W, undefined)
   assert.equal('OTHER' in c, false)
 })
+
+// Task 10c: the table the watch's C check is held to as well (core_test, through scripts/test-c.sh):
+// what the phone half takes, for every event the watch could store.
+test('event_validity_table_matches_to_json', () => {
+  const table = JSON.parse(readFileSync(new URL('./fixtures/event-validity.json', import.meta.url), 'utf8'))
+  for (const e of table.events) assert.equal(toJson(fromMessage(e.msg)) !== null, e.json, e.name)
+})

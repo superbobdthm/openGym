@@ -253,6 +253,47 @@ void core_assign_id(CoreOutboxHeader *h, CoreEvent *ev) {
   snprintf(ev->id, sizeof ev->id, "%s-%s", h->prefix, num);
 }
 
+// --- What the phone half takes (Task 10c): events.toJson's rules (events.js), for the fields
+// link.c's write_event sends of each type. Kept equal by test/fixtures/event-validity.json.
+
+// The page's sid pattern (events.js SID_RE): letters, digits, _ and -, 1 to 40 of them.
+static bool sid_ok(const char *s) {
+  if (!s[0]) return true;  // none sent
+  for (const char *c = s; *c; c++)
+    if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '-'))
+      return false;
+  return strlen(s) <= 40;
+}
+
+// The routine ids of a start: not empty, and no empty one between the commas.
+static bool rids_ok(const char *s) {
+  if (!s[0] || s[0] == ',') return false;
+  for (const char *c = s; *c; c++)
+    if (*c == ',' && (c[1] == ',' || c[1] == 0)) return false;
+  return true;
+}
+
+bool core_event_json_ok(const CoreEvent *ev) {
+  if (ev->type < EV_START || ev->type > EV_DISCARD || !ev->id[0] || !ev->wid[0] || ev->at < 1 || ev->ms > 999)
+    return false;
+  if (ev->type == EV_START) return rids_ok(ev->rids);
+  if (ev->type != EV_SET_DONE) return true;
+  if (!ev->ex_id[0] || ev->ei >= CORE_MAX_ENTRIES || ev->si >= CORE_MAX_SETS || ev->side > SIDE_R) return false;
+  if (((ev->has & HAS_W) && ev->w < 0) || ((ev->has & HAS_R) && ev->r < 0) || ((ev->has & HAS_SEC) && ev->sec < 0))
+    return false;
+  if ((ev->has & HAS_SEC) && (ev->has & (HAS_W | HAS_R))) return false;  // a hold sends seconds only
+  return sid_ok(ev->sid);
+}
+
+bool core_event_sendable(const CoreEvent *ev, const char *prefix) {
+  if (!core_event_json_ok(ev)) return false;
+  size_t n = strlen(prefix);
+  if (strncmp(ev->id, prefix, n) != 0 || ev->id[n] != '-' || !ev->id[n + 1]) return false;
+  for (const char *c = ev->id + n + 1; *c; c++)  // core_assign_id's base 36 digits
+    if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z'))) return false;
+  return true;
+}
+
 void core_start_from(CoreWorkout *dst, const CoreWorkout *tmpl, const char *wid, uint32_t at) {
   if (dst != tmpl) *dst = *tmpl;
   copy_str(dst->id, sizeof dst->id, wid);
@@ -600,12 +641,6 @@ static bool row_has_it(const CoreSet *s, const CoreEvent *e) {
 
 static uint32_t slot_key(uint32_t pos) { return KEY_EVENTS + pos % CORE_OUTBOX_MAX; }
 
-static bool read_event(const CorePersist *p, uint32_t pos, CoreEvent *ev) {
-  if (p->read(slot_key(pos), ev, sizeof *ev) != (int)sizeof *ev) return false;
-  ev->id[sizeof ev->id - 1] = ev->wid[sizeof ev->wid - 1] = ev->ex_id[sizeof ev->ex_id - 1] = 0;
-  ev->sid[sizeof ev->sid - 1] = ev->rids[sizeof ev->rids - 1] = 0;
-  return true;
-}
 
 bool core_outbox_load(const CorePersist *p, CoreOutboxHeader *h) {
   CoreOutboxHeader t;
@@ -621,8 +656,40 @@ bool core_outbox_load(const CorePersist *p, CoreOutboxHeader *h) {
 
 bool core_outbox_save(const CorePersist *p, const CoreOutboxHeader *h) { return p->write(KEY_OUTBOX, h, sizeof *h); }
 
+// --- Blocked records (Task 10c) ---------------------------------------------------------------------
+
+static CoreBlockRam *s_obs;  // the app's look at the watched slot this launch (NULL in most tests)
+void core_block_observe(CoreBlockRam *ram) { s_obs = ram; }
+
+// The record a skip leaves: all zero but confirmed. Recognised on the raw bytes, before read_event
+// terminates the strings, so a near-tombstone with stray bytes past a string's end is not one.
+static bool is_tombstone(const CoreEvent *raw) {
+  static const CoreEvent tomb = { .confirmed = 1 };
+  return memcmp(raw, &tomb, sizeof tomb) == 0;
+}
+
+static int read_record(const CorePersist *p, const CoreOutboxHeader *h, uint32_t pos, CoreEvent *ev) {
+  int r;
+  if (p->read(slot_key(pos), ev, sizeof *ev) != (int)sizeof *ev) r = REC_FAIL;
+  else if (is_tombstone(ev)) r = REC_TOMB;
+  else {
+    ev->id[sizeof ev->id - 1] = ev->wid[sizeof ev->wid - 1] = ev->ex_id[sizeof ev->ex_id - 1] = 0;
+    ev->sid[sizeof ev->sid - 1] = ev->rids[sizeof ev->rids - 1] = 0;
+    r = core_event_sendable(ev, h->prefix) ? REC_OK : REC_INVALID;
+  }
+  if (r != REC_FAIL && s_obs && s_obs->pos == pos) s_obs->ok = true;  // it read: the watch has no case
+  return r;
+}
+static bool read_ok(const CorePersist *p, const CoreOutboxHeader *h, uint32_t pos, CoreEvent *ev) {
+  return read_record(p, h, pos, ev) == REC_OK;
+}
+
+int core_outbox_record(const CorePersist *p, const CoreOutboxHeader *h, uint32_t pos, CoreEvent *ev) {
+  return read_record(p, h, pos, ev);
+}
+
 bool core_outbox_read(const CorePersist *p, const CoreOutboxHeader *h, uint32_t pos, CoreEvent *ev) {
-  return pos >= h->first && pos < h->end && read_event(p, pos, ev);
+  return pos >= h->first && pos < h->end && read_ok(p, h, pos, ev);  // valid only, also when sent (10c R1)
 }
 
 // A Start nothing has confirmed and no finish or discard followed: the watch's own open workout,
@@ -631,16 +698,18 @@ static bool open_start(const CorePersist *p, const CoreOutboxHeader *h, uint32_t
   if (ev->type != EV_START || ev->confirmed) return false;
   CoreEvent e;
   for (uint32_t q = pos + 1; q < h->end; q++)
-    if (read_event(p, q, &e) && ends(e.type) && strcmp(e.wid, ev->wid) == 0) return false;
+    if (read_ok(p, h, q, &e) && ends(e.type) && strcmp(e.wid, ev->wid) == 0) return false;
   return true;
 }
 
 int core_outbox_append(const CorePersist *p, CoreOutboxHeader *h, CoreEvent *ev) {
   CoreEvent e;
   uint32_t first = h->first;
-  while (first < h->sent && read_event(p, first, &e) && e.confirmed) first++;
+  // confirmed events and tombstones go first; under pressure anything but a valid open Start (10c R5)
+  for (int r; first < h->sent && ((r = read_record(p, h, first, &e)) == REC_TOMB || (r == REC_OK && e.confirmed));)
+    first++;
   while (first < h->sent && CORE_OUTBOX_MAX - (h->end - first) < FREE_MIN) {
-    if (read_event(p, first, &e) && open_start(p, h, first, &e)) break;
+    if (read_ok(p, h, first, &e) && open_start(p, h, first, &e)) break;
     first++;
   }
   uint32_t room = ev->type == EV_SET_DONE ? ROOM_SET : ev->type == EV_START ? ROOM_START : CORE_OUTBOX_MAX;
@@ -685,7 +754,7 @@ void core_outbox_counts(const CorePersist *p, const CoreOutboxHeader *h, int *un
   int sets = 0, other = 0, acc = 0;
   CoreEvent e;
   for (uint32_t pos = h->first; pos < h->end; pos++) {
-    if (!read_event(p, pos, &e)) continue;
+    if (!read_ok(p, h, pos, &e)) continue;
     if (pos < h->sent) {
       if (!e.confirmed) acc++;
       continue;
@@ -711,7 +780,7 @@ bool core_own_running(const CorePersist *p, const CoreOutboxHeader *h, const Cor
   out[0] = 0;
   CoreEvent e;
   for (uint32_t pos = h->first; pos < h->end; pos++) {
-    if (!read_event(p, pos, &e) || e.confirmed) continue;
+    if (!read_ok(p, h, pos, &e) || e.confirmed) continue;
     // A Start the phone runs was adopted by the confirm before this (so the plan as the overlay left
     // it, with the own workout in the phone's place, gives the same answer as the phone's own plan).
     if (e.type == EV_START && ss->adopted != core_fnv(e.wid) && !core_is_ended(ss, plan, e.wid))
@@ -731,7 +800,7 @@ bool core_note_ends(CoreSession *ss, const CorePersist *p, const CoreOutboxHeade
   bool changed = false;
   CoreEvent e;
   for (uint32_t pos = h->first; pos < h->end; pos++) {
-    if (!read_event(p, pos, &e) || !ends(e.type) || core_is_ended(ss, NULL, e.wid)) continue;
+    if (!read_ok(p, h, pos, &e) || !ends(e.type) || core_is_ended(ss, NULL, e.wid)) continue;
     core_mark_finished(ss, e.wid);
     changed = true;
   }
@@ -775,7 +844,7 @@ int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePla
   core_note_ends(ss, p, h);
   CoreEvent e;
   for (uint32_t pos = h->first; pos < h->end; pos++) {
-    if (!read_event(p, pos, &e) || e.type != EV_START) continue;
+    if (!read_ok(p, h, pos, &e) || e.type != EV_START) continue;
     if (core_is_ended(NULL, plan, e.wid)) core_mark_finished(ss, e.wid);
     else if (plan_shows(plan, e.wid)) ss->adopted = core_fnv(e.wid);
   }
@@ -792,7 +861,7 @@ int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePla
   // What the phone shows: an acked id (sent or not: its ACK may have been lost), a Start of the
   // workout it runs; for an accepted set, also its row done there at its time or later.
   for (uint32_t pos = h->first; ok && pos < h->end; pos++) {
-    if (!read_event(p, pos, &e) || e.confirmed) continue;
+    if (!read_ok(p, h, pos, &e) || e.confirmed) continue;
     bool shown = in_acked(plan, e.id) || (e.type == EV_START && plan_shows(plan, e.wid));
     if (!shown && pos < h->sent && e.type == EV_SET_DONE && plan_shows(plan, e.wid)) {
       int ei, si;
@@ -808,13 +877,14 @@ int core_outbox_confirm(const CorePersist *p, CoreOutboxHeader *h, const CorePla
   char own[CORE_WID_LEN];
   core_own_running(p, h, plan, ss, own);
   for (uint32_t pos = h->first; ok && pos < h->sent; pos++) {
-    if (!read_event(p, pos, &e) || e.confirmed) continue;
+    if (!read_ok(p, h, pos, &e) || e.confirmed) continue;
     if (plan_shows(plan, e.wid) || strcmp(e.wid, own) == 0) continue;
     ok = mark_confirmed(p, pos, &e);
     marked += ok;
   }
   uint32_t first = h->first;
-  while (first < h->sent && read_event(p, first, &e) && e.confirmed) first++;
+  for (int r; first < h->sent && ((r = read_record(p, h, first, &e)) == REC_TOMB || (r == REC_OK && e.confirmed));)
+    first++;
   if (first != h->first) {
     CoreOutboxHeader nh = *h;
     nh.first = first;
@@ -837,11 +907,16 @@ bool core_session_load(const CorePersist *p, CoreSession *ss) {
   memset(buf, 0, sizeof buf);
   // PEBBLE: a read returns the bytes the value has; a session saved before sel_seq is shorter (R11)
   int n = p->read(KEY_SESSION, buf, sizeof buf);
-  if ((n != (int)sizeof buf && n != 1 + (int)CORE_SESSION_V1) || buf[0] != SESSION_LAYOUT) return false;
+  if ((n != (int)sizeof buf && n != 1 + (int)CORE_SESSION_V2 && n != 1 + (int)CORE_SESSION_V1) || buf[0] != SESSION_LAYOUT)
+    return false;
   memcpy(ss, buf + 1, sizeof *ss);
   if (ss->n_skips > CORE_MAX_SKIPS) ss->n_skips = CORE_MAX_SKIPS;
   if (ss->finished_next >= N_FINISHED) ss->finished_next = 0;
   ss->prompt = 0;  // the pairing question is gone (Task 10b): a session an older build saved with it open
+  if (n != (int)sizeof buf) {  // an older size: no watched slot, nothing skipped (10c)
+    ss->blk_pos = ss->blk_since = ss->blk_launch = ss->launches = 0;
+    ss->skipped_n = 0;
+  }
   return true;
 }
 
@@ -854,6 +929,11 @@ void core_session_for(CoreSession *ss, const char *live_wid) {
   ss->adopted = keep.adopted;
   ss->batch = keep.batch;
   ss->pair = keep.pair;
+  ss->blk_pos = keep.blk_pos;  // the watched slot, the launch count and the note outlive a workout (10c)
+  ss->blk_since = keep.blk_since;
+  ss->blk_launch = keep.blk_launch;
+  ss->launches = keep.launches;
+  ss->skipped_n = keep.skipped_n;
   ss->rest_gen = keep.rest_gen;
   ss->wakeup_id = keep.wakeup_id;  // the app cancels the old rest's wakeup with it
   memcpy(ss->finished, keep.finished, sizeof ss->finished);
@@ -1131,7 +1211,7 @@ int core_overlay(CorePlan *plan, const CorePersist *p, const CoreOutboxHeader *h
   }
   CoreEvent e;
   for (uint32_t pos = h->first; pos < h->end; pos++)
-    if (read_event(p, pos, &e) && !e.confirmed) live = core_apply_event(plan, live, &e, ss, own_template, ctx);
+    if (read_ok(p, h, pos, &e) && !e.confirmed) live = core_apply_event(plan, live, &e, ss, own_template, ctx);
   return live;
 }
 
@@ -1160,6 +1240,104 @@ static void drop_unclaimed_pick(const CorePersist *p, const CoreOutboxHeader *ol
 // The last set logged (R11) is the old pairing's: under another it says nothing (review T10 R5).
 static void drop_anchor(CoreOutboxHeader *h) { h->last_wid = h->last_key = h->last_seq = 0; }
 
+// --- The watched slot (Task 10c; Doug 2026-12-24: invalid records skip at once, unreadable ones only
+// after failing for CORE_BLOCK_WAIT_S across a restart and for CORE_BLOCK_LAUNCH_S in this launch with no
+// good read; residual risk accepted, codex-brief-t10c split and round-3 ruling).
+
+static void watch_clear(CoreSession *ss) {
+  ss->blk_since = 0;
+  ss->blk_pos = 0;
+  ss->blk_launch = 0;
+  if (s_obs) s_obs->pos = UINT32_MAX;
+}
+
+// A failed read of `pos`: watched when nothing is, or when it is lower than the watched slot (the
+// lowest blocked one is watched, so alternating checks cannot restart the clock). True when the
+// session changed (the caller saves it).
+static bool block_seen(CoreSession *ss, uint32_t pos, uint32_t now) {
+  bool changed = false;
+  if (!ss->blk_since || pos < ss->blk_pos) {
+    ss->blk_pos = pos;
+    ss->blk_since = now ? now : 1;
+    ss->blk_launch = ss->launches;
+    if (s_obs) {
+      s_obs->pos = pos;
+      s_obs->first = 0;
+      s_obs->ok = false;
+    }
+    changed = true;
+  }
+  if (s_obs && s_obs->pos == pos && !s_obs->first) s_obs->first = now ? now : 1;
+  return changed;
+}
+
+static bool block_due(const CoreSession *ss, uint32_t pos, uint32_t now) {
+  return ss->blk_since && ss->blk_pos == pos && now >= ss->blk_since + CORE_BLOCK_WAIT_S &&
+         ss->blk_launch < ss->launches && s_obs && s_obs->pos == pos && !s_obs->ok && s_obs->first &&
+         now >= s_obs->first + CORE_BLOCK_LAUNCH_S;
+}
+
+// The skip: the tombstone written over the record is the commit; then a front record's `sent` moves on
+// (a failed header write leaves a tombstone at the front, drained by the next check).
+static bool tomb_write(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pos) {
+  static const CoreEvent tomb = { .confirmed = 1 };
+  if (!p->write(slot_key(pos), &tomb, sizeof tomb)) return false;
+  if (pos == h->sent) {
+    CoreOutboxHeader nh = *h;
+    nh.sent = pos + 1;
+    if (core_outbox_save(p, &nh)) *h = nh;
+  }
+  if (ss->blk_since && ss->blk_pos == pos) watch_clear(ss);
+  if (ss->skipped_n < 99) ss->skipped_n++;
+  core_session_save(p, ss);  // the note's count (best effort: a failed save may not show it)
+  return true;
+}
+
+bool core_blocked_check(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t now) {
+  bool skipped = false, save = false;
+  CoreEvent e;
+  // the watched slot read this launch, or left the window: the watch ends
+  if (ss->blk_since && ((s_obs && s_obs->pos == ss->blk_pos && s_obs->ok) || ss->blk_pos < h->first ||
+                        ss->blk_pos >= h->end)) {
+    watch_clear(ss);
+    save = true;
+  }
+  // the watched slot below `sent` (r3.1: looked at on every sync, so it cannot wait for ever)
+  if (ss->blk_since && ss->blk_pos < h->sent) {
+    uint32_t pos = ss->blk_pos;
+    if (read_record(p, h, pos, &e) != REC_FAIL) {
+      watch_clear(ss);
+      save = true;
+    } else {
+      save = block_seen(ss, pos, now) || save;
+      if (block_due(ss, pos, now) && tomb_write(p, h, ss, pos)) skipped = true, save = false;
+    }
+  }
+  // the front: tombstones drained, then the record at `sent`
+  uint32_t s = h->sent;
+  while (s < h->end && read_record(p, h, s, &e) == REC_TOMB) s++;
+  if (s != h->sent) {
+    CoreOutboxHeader nh = *h;
+    nh.sent = s;
+    if (!core_outbox_save(p, &nh)) {
+      if (save) core_session_save(p, ss);
+      return skipped;
+    }
+    *h = nh;
+  }
+  if (h->sent < h->end) {
+    int r = read_record(p, h, h->sent, &e);
+    if (r == REC_INVALID) {
+      if (tomb_write(p, h, ss, h->sent)) skipped = true, save = false;
+    } else if (r == REC_FAIL) {
+      save = block_seen(ss, h->sent, now) || save;
+      if (block_due(ss, h->sent, now) && tomb_write(p, h, ss, h->sent)) skipped = true, save = false;
+    }
+  }
+  if (save) core_session_save(p, ss);
+  return skipped;
+}
+
 // Another pairing: what the watch had not sent goes, and nothing the old pairing's server took is this
 // one's to confirm (Doug 2026-12-24: "Always drop them"; the pairing question is gone). Before the
 // header lets the events go, every Finish and Discard among them goes into the session's ended ring and
@@ -1168,6 +1346,13 @@ static void drop_anchor(CoreOutboxHeader *h) { h->last_wid = h->last_key = h->la
 // re-pair, since it could be such an end. PAIR_FAIL: the header and events are as they were; the session
 // may already hold the ends and the cleared rest, which are true either way.
 int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair) {
+  return core_pair_heard_at(p, h, ss, pair, 0);
+}
+
+// An unreadable record refuses the re-pair (it could be an end whose ring entry is not saved) until it
+// has persisted by the watch's rule; then it goes with the rest (10c R3). Tombstones and records that
+// could never be sent hold nothing to keep.
+int core_pair_heard_at(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair, uint32_t now) {
   if (pair == h->pair) {
     ss->prompt = 0;
     return PAIR_SAME;
@@ -1175,9 +1360,16 @@ int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, 
   CoreSession ns = *ss;
   CoreEvent e;
   for (uint32_t pos = h->first; pos < h->end; pos++) {
-    if (!read_event(p, pos, &e)) return PAIR_FAIL;
+    int r = read_record(p, h, pos, &e);
+    if (r == REC_FAIL) {
+      if (block_due(ss, pos, now)) continue;
+      if (block_seen(ss, pos, now)) core_session_save(p, ss);  // the watch, kept for the next try
+      return PAIR_FAIL;
+    }
+    if (r != REC_OK) continue;
     if (ends(e.type) && !core_is_ended(&ns, NULL, e.wid)) core_mark_finished(&ns, e.wid);
   }
+  ns.blk_since = 0;  // the window goes with the re-pair: nothing left to watch
   core_rest_clear(&ns, 0);
   ns.prompt = 0;
   if (!core_session_save(p, &ns)) return PAIR_FAIL;
@@ -1223,7 +1415,10 @@ bool core_link_begin(CoreLink *l, CoreSession *ss, const CorePersist *p, const C
   link_start(l, ss, h, XCH_SYNC, now);
   CoreEvent e;
   for (uint32_t pos = h->sent; pos < h->end && l->sent_n < CORE_BATCH_MAX; pos++) {
-    if (!read_event(p, pos, &e)) break;  // the rest wait behind one that cannot be read
+    if (!read_ok(p, h, pos, &e)) break;  // the rest wait behind a blocked record (core_blocked_check skips it)
+    bool again = false;  // an id already in this batch: the phone half would count it once (10c R1)
+    for (int k = 0; k < l->sent_n; k++) again = again || strcmp(l->sent_ids[k], e.id) == 0;
+    if (again) break;
     copy_str(l->sent_ids[l->sent_n++], CORE_ID_LEN, e.id);
   }
   return true;

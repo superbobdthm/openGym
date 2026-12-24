@@ -44,6 +44,8 @@ static const char *const STR[S_COUNT] = {
   [S_WAITING] = "Waiting to sync",
   [S_SENT] = "Sent, waiting for your phone",
   [S_ALL_SYNCED] = "All synced",
+  [S_SKIPPED_ONE] = "1 item couldn't be read, skipped",
+  [S_SKIPPED] = "%d items couldn't be read, skipped",
   [S_REST] = "Rest",
   [S_UP_NEXT] = "Up next",
   [S_REST_PAUSED] = "Paused on your phone",
@@ -71,6 +73,12 @@ const char *fmt_str(StrId id) { return id < S_COUNT && STR[id] ? STR[id] : ""; }
 
 void fmt_waiting(char *buf, size_t n) {
   App *a = app_get();
+  if (a->ss.skipped_n) {  // told once, in place of the waiting line (Task 10c)
+    if (a->ss.skipped_n == 1) snprintf(buf, n, "%s", fmt_str(S_SKIPPED_ONE));
+    else snprintf(buf, n, fmt_str(S_SKIPPED), (int)a->ss.skipped_n);
+    a->skip_drawn = true;
+    return;
+  }
   if (a->unsent_sets == 1) snprintf(buf, n, "%s", fmt_str(S_WAITING_ONE));
   else if (a->unsent_sets > 1) snprintf(buf, n, fmt_str(S_WAITING_SETS), a->unsent_sets);
   else if (a->unsent_other > 0) snprintf(buf, n, "%s", fmt_str(S_WAITING));

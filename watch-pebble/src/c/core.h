@@ -126,8 +126,13 @@ typedef struct {
   uint16_t hr_n;
   uint32_t hr_sum;
   uint32_t sel_seq;  // the outbox's event number when sel_row was chosen (R11); 0 in an older session
+  // Task 10c: the outbox slot watched because it did not read (blk_since 0: none), when that began and
+  // in which launch; the launch count; records skipped and not yet told. 0 in an older session.
+  uint32_t blk_pos, blk_since, blk_launch, launches;
+  uint8_t skipped_n;
 } CoreSession;
 #define CORE_SESSION_V1 208u  // the size before sel_seq: still loaded
+#define CORE_SESSION_V2 216u  // the size before the watched slot (Task 10c): still loaded
 
 // One thing done on the watch, as it waits in the outbox. Self-describing: it names its workout,
 // exercise, row and routine, so it means the same thing whenever it is sent.
@@ -215,6 +220,28 @@ void core_make_set_event(CoreEvent *ev, const CoreWorkout *w, int ei, int si, in
 void core_make_start_event(CoreEvent *ev, const char *wid, const char *rids, uint32_t at, uint16_t ms);
 void core_make_end_event(CoreEvent *ev, int type, const char *wid, uint32_t at, uint16_t ms);
 void core_assign_id(CoreOutboxHeader *h, CoreEvent *ev);
+// Task 10c: what the phone half (events.toJson) takes, for the fields the watch sends of this type;
+// and that plus an id of the watch's own form (`<prefix>-<base 36>`): a record that is not sendable can
+// never go and is skipped (core_blocked_*).
+bool core_event_json_ok(const CoreEvent *ev);
+bool core_event_sendable(const CoreEvent *ev, const char *prefix);
+
+// A stored record (Task 10c): it did not read (FAIL), the canonical tombstone a skip leaves (TOMB: all
+// zero but confirmed, recognised on the raw bytes), one that reads but could never be sent (INVALID),
+// or a valid event (OK). Every reader of the outbox counts only OK records.
+enum { REC_FAIL = 0, REC_OK = 1, REC_TOMB = 2, REC_INVALID = 3 };
+int core_outbox_record(const CorePersist *p, const CoreOutboxHeader *h, uint32_t pos, CoreEvent *ev);
+// This launch's look at the watched slot, kept by the app (RAM): its position, the first failed read
+// this launch (0: none yet), and whether it read this launch. A good read anywhere marks it.
+typedef struct { uint32_t pos, first; bool ok; } CoreBlockRam;
+void core_block_observe(CoreBlockRam *ram);
+#define CORE_BLOCK_WAIT_S 600u    // an unreadable record is skipped only after 10 minutes of failing,
+#define CORE_BLOCK_LAUNCH_S 120u  // across a restart, and 2 minutes of failing in this launch
+// At a sync start, before core_link_begin: tombstones at the front drained (one header write), a
+// record at `sent` that could never be sent skipped, an unreadable one watched and skipped once it
+// persisted, the watched slot below `sent` looked at too. True when a tombstone was written (the app
+// works the live workout out again, whatever else failed).
+bool core_blocked_check(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t now);
 uint32_t core_event_row_key(const CoreEvent *ev);  // the row key of a set's event (core_row_key)  // "<prefix>-<seq in base 36>", seq first moves on
 // A new workout from a routine: its exercises and targets, nothing done, no set ids yet.
 void core_start_from(CoreWorkout *dst, const CoreWorkout *tmpl, const char *wid, uint32_t at);
@@ -333,6 +360,8 @@ int core_plan_transition(const char *old_wid, const CorePlan *plan, int live, co
 
 // Pairing: the pairing number JS reports. Another pairing drops what the watch had not sent (Task 10b).
 int core_pair_heard(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair);
+// The same at time `now`: an unreadable record past the watch's persistence no longer refuses (10c).
+int core_pair_heard_at(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t pair, uint32_t now);
 
 // --- The exchange with the phone half (Task 6) ------------------------------------------------------
 // One numbered exchange at a time. A sync sends up to CORE_BATCH_MAX unsent events; JS answers with

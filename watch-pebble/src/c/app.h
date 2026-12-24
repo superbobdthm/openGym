@@ -27,6 +27,7 @@ typedef struct {
   CoreSummary ended;   // the live workout as it was just before a plan ended it
   AppEnded shown;      // the summary to show once (Task 10): finished here, or ended on the phone
   int unsent_sets, unsent_other, accepted;  // for the waiting line, counted at each change
+  bool skip_drawn;     // the skip note was drawn (Task 10c): told once a sync completes after it
   char note[48];       // the last thing worth telling ("3 settled", "No answer from your phone")
 } App;
 

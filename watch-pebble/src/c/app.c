@@ -14,6 +14,7 @@
 #define SYNC_EVERY_MS 15000  // an exchange every 15 s while the app is open
 
 static App s_app;
+static CoreBlockRam s_blk;      // this launch's look at the watched outbox slot (Task 10c)
 static uint8_t *s_buf;            // where the plan's parts are put together, while an exchange needs it
 static AppTimer *s_every, *s_expiry, *s_next;
 static AppTimer *s_pick_timer;  // a pick gives up 30 s after it was chosen (the plan, Task 8)
@@ -174,6 +175,16 @@ static bool reconcile(void) {
   own_drop();
   free(buf);
   return ok;
+}
+
+// After a record was skipped (Task 10c): the live workout worked out again from the stored plan and
+// the outbox, as after a reconcile (a skipped Start's own workout goes, its rest with it), whatever
+// the step that skipped it did next.
+static void after_skip(void) {
+  APP_LOG(APP_LOG_LEVEL_WARNING, "a record that could not go was skipped (%d)", (int)s_app.ss.skipped_n);
+  if (!reconcile()) APP_LOG(APP_LOG_LEVEL_WARNING, "after a skip: confirm again before the next exchange");
+  app_rest_follow();
+  app_changed();
 }
 
 bool app_has_plan(void) {
@@ -481,6 +492,14 @@ int app_init(void) {
     if (!core_outbox_save(&STORE, &s_app.h)) APP_LOG(APP_LOG_LEVEL_ERROR, "outbox header not saved");
   }
   if (!core_session_load(&STORE, &s_app.ss)) memset(&s_app.ss, 0, sizeof s_app.ss);
+  // Task 10c: this launch counted (an unreadable record is skipped only across a restart), and this
+  // launch's look at the watched slot starts empty; a good read of it anywhere marks it.
+  s_app.ss.launches++;
+  if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "launch count not saved");
+  s_blk.pos = s_app.ss.blk_since ? s_app.ss.blk_pos : UINT32_MAX;
+  s_blk.first = 0;
+  s_blk.ok = false;
+  core_block_observe(&s_blk);
 #ifdef OG_DEMO
   // The demo plan (snap-active, pairing 7) when no plan is stored: the screens without a phone. (A
   // load into a small probe always failed for a real plan, so it overwrote one: Task 7 review N.)
@@ -675,6 +694,9 @@ static bool begin(bool pick) {
   }
   free_buf();
   uint32_t now = now_s(NULL);
+  // A record that can never be sent, or one that has stayed unreadable, is skipped here, before the
+  // exchange numbers anything (Task 10c); a skip means the live workout is worked out again.
+  if (core_blocked_check(&STORE, &s_app.h, &s_app.ss, now)) after_skip();
   bool ok = pick ? core_link_begin_pick(&s_app.link, &s_app.ss, &STORE, &s_app.h, now)
                  : core_link_begin(&s_app.link, &s_app.ss, &STORE, &s_app.h, now);
   if (!ok) {
@@ -787,7 +809,7 @@ void app_on_pair(uint32_t pair) {
     s_rest_timer = NULL;
   }
   // Another pairing drops what the watch had not sent (Doug 2026-12-24: "Always drop them"; no question).
-  int r = core_pair_heard(&STORE, &s_app.h, &s_app.ss, pair);
+  int r = core_pair_heard_at(&STORE, &s_app.h, &s_app.ss, pair, now_s(NULL));
   if (r == PAIR_FAIL) app_changed();  // the next status tries again
   if (r != PAIR_ADOPTED) return;
   // The old account's plan, own workout and events are not this one's: the overlay of a plan of another
@@ -912,6 +934,12 @@ void app_on_ack(const char *csv) {
   if (!taken) return;  // the plan was not taken: what went wrong stays said (review R4)
   APP_LOG(APP_LOG_LEVEL_INFO, "%d settled", n);
   snprintf(s_app.note, sizeof s_app.note, "Synced, %d sent", n);
+  // the skip note was on screen and a sync has completed since: told (Task 10c)
+  if (s_app.skip_drawn && s_app.ss.skipped_n) {
+    s_app.ss.skipped_n = 0;
+    if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "skip note not cleared");
+  }
+  s_app.skip_drawn = false;
 }
 
 void app_on_message(const CoreMsg *m) {

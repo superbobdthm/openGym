@@ -102,7 +102,7 @@ function createSync (o) {
     const batch = Number(m.BATCH)
     if (!(batch > 0) || batch < latest || batch <= taken) return
     latest = batch
-    if (!collector || collector.batch !== batch) collector = { batch: batch, list: [], seen: {}, bad: false }
+    if (!collector || collector.batch !== batch) collector = { batch: batch, list: [], seen: Object.create(null), bad: false }  // no prototype: an id like 'constructor' is not seen (10c)
     const ev = events.toJson(events.fromMessage(m))
     if (!ev) {
       // The watch only makes events that hold up; one that does not fails the exchange, so

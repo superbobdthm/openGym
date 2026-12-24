@@ -98,6 +98,19 @@ test('count_mismatch_fails', async () => {
   assert.equal(w.sent.length, 1)
 })
 
+// Task 10c: an id that names an object property is not taken for one already seen (the batch would
+// come up a count short and fail every time).
+test('id_named_like_a_property_counted', async () => {
+  const w = watch(PAIRED)
+  await frames(w, 1, ['constructor', 'toString'])
+  const done = w.s.onMessage(syncMsg(1, 2))
+  await tick()
+  assert.equal(w.srv.posts.length, 1)
+  assert.deepEqual(w.srv.posts[0].body.events.map(e => e.id), ['constructor', 'toString'])
+  w.srv.ok(['constructor', 'toString'], SNAP)
+  await done
+})
+
 test('order_is_link_plan_ack', async () => {
   const w = watch(PAIRED)
   await frames(w, 4, ['pb-3'])

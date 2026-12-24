@@ -48,6 +48,8 @@ typedef enum {
   S_WAITING,         // "Waiting to sync"
   S_SENT,            // "Sent, waiting for your phone"
   S_ALL_SYNCED,
+  S_SKIPPED_ONE,     // "1 item couldn't be read, skipped" (Task 10c; fits Start's 40 bytes)
+  S_SKIPPED,         // "%d items couldn't be read, skipped"
   S_REST,            // "Rest"
   S_UP_NEXT,         // "Up next"
   S_REST_PAUSED,     // "Paused on your phone"

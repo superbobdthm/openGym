@@ -1080,6 +1080,62 @@ TEST(pick_kept_after_a_sync_short_of_40k) {
   fail_40k_off();
 }
 
+// --- Task 10c: a record that can never be sent is skipped; the owner is told once.
+
+static uint32_t sel_on(int ei);  // below
+static void make_front_invalid(void) {  // the record at `sent`, as a write bug could leave it
+  CoreEvent e;
+  uint32_t key = KEY_EVENTS + app_get()->h.sent % CORE_OUTBOX_MAX;
+  CHECK(fake_read(key, &e, sizeof e) == (int)sizeof e);
+  if (e.type == EV_START) e.rids[0] = 0; else e.ei = 30;
+  CHECK(fake_write(key, &e, sizeof e));
+}
+
+TEST(skip_note_shown_and_cleared) {
+  paired(7, "plan-active");
+  fake_connected = false;
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  make_front_invalid();
+  fake_connected = true;
+  app_sync();  // the sync start skips it
+  CHECK(app_get()->ss.skipped_n == 1 && app_get()->unsent_sets == 0);
+  relaunch();  // kept until told
+  CHECK(app_get()->ss.skipped_n == 1);
+  char line[48];
+  fmt_waiting(line, sizeof line);
+  CHECK(strcmp(line, "1 item couldn't be read, skipped") == 0 && strlen(line) < 40);
+  app_sync();
+  js_sync("plan-active", 7, -1);  // a sync completed after it was drawn: told
+  CHECK(app_get()->ss.skipped_n == 0);
+  fmt_waiting(line, sizeof line);
+  CHECK(strcmp(line, "1 item couldn't be read, skipped") != 0);
+}
+
+// A skipped Start: the watch's own workout it began is no longer there (the live workout is worked
+// out again), whatever the sync then brings.
+TEST(skip_reworks_live_workout) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(app_start());
+  CHECK(app_get()->live == LIVE_OWN);
+  make_front_invalid();
+  fake_connected = true;
+  app_sync();
+  CHECK(app_get()->ss.skipped_n == 1 && !core_live_running(app_get()->live));
+}
+
+TEST(launch_counted) {
+  paired(7, "plan-asleep");
+  uint32_t n = app_get()->ss.launches;
+  relaunch();
+  relaunch();
+  CHECK(app_get()->ss.launches == n + 2);
+  CoreSession d;
+  CHECK(core_session_load(&STORE, &d) && d.launches == n + 2);
+}
+
 // --- Review T7 R5: short of memory is not taken for "no such workout".
 
 TEST(launch_short_of_memory_reconciles_before_next_exchange) {
@@ -3181,6 +3237,9 @@ int main(void) {
   RUN(plan_not_stored_over_an_unreadable_pointer);
   RUN(keep_and_debug_plans_fit_the_budget);
   RUN(deferred_launch_then_another_workout_retires_the_alarm);
+  RUN(skip_note_shown_and_cleared);
+  RUN(skip_reworks_live_workout);
+  RUN(launch_counted);
   RUN(launch_short_of_memory_reconciles_before_next_exchange);
   RUN(own_workout_kept_when_plan_comes_short_of_memory);
   RUN(start_short_of_memory_still_starts);

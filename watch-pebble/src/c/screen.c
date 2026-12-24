@@ -91,7 +91,7 @@ static struct {
 typedef struct {
   uint32_t wid, key;
   int side, kind, has, unit;
-  int wait[3];  // "All sets done": its waiting line (unsent sets, other, accepted)
+  int wait[4];  // "All sets done": its waiting line (unsent sets, other, accepted, skipped note)
   uint32_t name;  // and the workout's name it shows (review T10 r3 R2)
 } Frame;
 
@@ -204,6 +204,7 @@ static void make(SetView *v, Frame *f, uint32_t *sel) {
     f->wait[0] = a->unsent_sets;
     f->wait[1] = a->unsent_other;
     f->wait[2] = a->accepted;
+    f->wait[3] = a->ss.skipped_n;
     f->name = core_fnv(w->name);
     return;
   }
@@ -541,7 +542,7 @@ bool screen_open_on_set(bool launch) {
 typedef struct {
   uint32_t wid, pair;
   int live, done;
-  int unsent_sets, unsent_other, accepted;  // the waiting line (fmt_waiting)
+  int unsent_sets, unsent_other, accepted, skipped;  // the waiting line (fmt_waiting)
   CoreSummary sum;
 } EndFrame;
 typedef struct {
@@ -568,13 +569,14 @@ static void end_frame(EndFrame *f) {
   f->unsent_sets = a->unsent_sets;
   f->unsent_other = a->unsent_other;
   f->accepted = a->accepted;
+  f->skipped = a->ss.skipped_n;
   f->sum = core_summary(w, 0, &a->ss);
   f->sum.duration_s = 0;  // the clock is not part of what is drawn
 }
 
 static bool end_same(const EndFrame *x, const EndFrame *y) {
   return x->wid == y->wid && x->pair == y->pair && x->live == y->live && x->done == y->done &&
-         x->unsent_sets == y->unsent_sets && x->unsent_other == y->unsent_other && x->accepted == y->accepted &&
+         x->unsent_sets == y->unsent_sets && x->unsent_other == y->unsent_other && x->accepted == y->accepted && x->skipped == y->skipped &&
          x->sum.sets == y->sum.sets && x->sum.cut_entries == y->sum.cut_entries && x->sum.cut_sets == y->sum.cut_sets &&
          strcmp(x->sum.name, y->sum.name) == 0;
 }
