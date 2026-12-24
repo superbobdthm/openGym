@@ -767,7 +767,6 @@ void app_on_send_failed(uint32_t batch) {
 // The phone half's status: in an exchange, or on its own (BATCH 0) when it starts or re-pairs.
 static void on_status(int link, uint32_t pair) {
   s_app.js = link;
-  s_app.js_pair = pair;
   if (link == LINK_UNPAIRED) pick_drop();  // nowhere to ask (r2 R6)
   if (link == LINK_OK && pair) app_on_pair(pair);
 }

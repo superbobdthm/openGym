@@ -127,12 +127,12 @@ watch-pebble/
   the phone's nor the watch's own running one. That confirmation is written into the event, so it
   holds after the id leaves the 80-id `acked` list; confirmed events are reclaimed from the front.
   Unsent events never go except at a re-pair (Pairing), and the Start of the watch's own
-  running workout stays until the phone has adopted it.
+  running workout stays until the phone has adopted it (or a re-pair drops it).
 - **The live workout** = the plan's workout with every outbox event re-applied in order (the
   overlay), the Zepp rules: a set shows the watch's values until the phone shows it done at that
   time or later (a newer phone edit wins) or has applied it (an untick on the phone sticks). A row
   is found by its `sid` and side, else by entry and set index when the exercise id matches. A
-  workout started on the watch is kept while its start is unconfirmed, built from the template it
+  workout started on the watch is kept while its start is unconfirmed (until a re-pair), built from the template it
   started from (saved at Start, tied to that Start), even when the plan has no workout or another
   one. It is *adopted* once a plan shows it or its start is confirmed: from then on the phone's
   copy is the base, and the watch's skips and selected set move to the phone's set ids. Finish and
@@ -369,8 +369,9 @@ is no question). Re-pairing the same account after the Pebble app was cleared th
 workout logged offline and not yet synced. Before the header lets the events go, every Finish and
 Discard among them goes into the session's ended ring and the old pairing's rest is cleared, in one
 session save; an event that does not read refuses the re-pair until it does. The watch cancels its
-alarm and rest timer and any exchange in flight as soon as it hears the new number, so a re-pair whose
-writes then fail has silenced the current rest too (accepted, 2026-12-24). Accepted events, the plan
+alarm and rest timer and any exchange in flight as soon as it hears the new number, so a re-pair that
+then fails (an event that does not read, or a write that fails) has silenced the current rest too
+(accepted, 2026-12-24). Accepted events, the plan
 and any own workout of the old pairing are dropped (that account has them) and the watch says
 "Paired. Syncing..." and waits for the new account's plan. The watch tells JS
 the pairing of every batch, and JS posts nothing for another pairing. JS drops the answer of an

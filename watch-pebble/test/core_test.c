@@ -1225,6 +1225,7 @@ TEST(repair_saves_the_ended_ring_first) {
     fake_cut_at = fake_writes + cut;
     int r = core_pair_heard(FP, &H, &S, 9);
     fake_cut_at = 0;
+    if (cut == 1) CHECK(r == PAIR_FAIL && S.rest_end == 5000 && S.wakeup_id == 3 && !core_is_ended(&S, NULL, "w1"));  // memory as it was
     CoreOutboxHeader d;
     CoreSession ls;
     CHECK(core_outbox_load(FP, &d) && core_session_load(FP, &ls));

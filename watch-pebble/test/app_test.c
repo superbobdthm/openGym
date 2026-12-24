@@ -2434,8 +2434,10 @@ TEST(repair_while_unconfirmed_retires_the_alarm) {
   fresh();
   rest_ready();
   CHECK(log_bench() == OB_OK && alarms_live() == 1);
-  fake_fail_key = KEY_OUTBOX;  // the header write fails, after the session (rest cleared) was saved
+  fake_writes = 0;
+  fake_cut_at = 2;  // a power cut at the header write: the session (rest cleared) was the first write
   js_status(0, LINK_OK, 9);
+  fake_cut_at = 0;
   CHECK(app_get()->h.pair == 7 && alarms_live() == 0 && !core_rest_running(SS()));
   fail_reconcile_buffer(1);
   relaunch();
@@ -2468,19 +2470,26 @@ TEST(repair_retires_the_rest_timer) {
 // the re-pair's header write fails; the old exchange's late answers then change nothing.
 TEST(failed_repair_cancels_the_exchange) {
   paired(7, "plan-active");
+  fake_connected = false;
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);  // a set waiting: the exchange will carry it
+  fake_connected = true;
   app_sync();
   phone_takes_all();
   uint32_t b = last_exchange();
-  CHECK(app_get()->link.active);
+  char csv[CORE_BATCH_MAX * CORE_ID_LEN + 1];
+  CHECK(app_get()->link.active && ids_sent(b, csv, sizeof csv) == 1);
   fake_fail_key = KEY_OUTBOX;
   js_status(0, LINK_OK, 9);
-  CHECK(app_get()->h.pair == 7 && !app_get()->link.active);
+  CHECK(app_get()->h.pair == 7 && !app_get()->link.active && app_get()->unsent_sets == 1);
   js_status(b, LINK_OK, 7);
   size_t len = fixture("plan-other", BYTES);
   rekey(BYTES, len, 7);
   js_plan(b, BYTES, len);
-  js_ack(b, "");
+  js_ack(b, csv);  // the server took the set, says the late ACK
   CHECK(strcmp(app_get()->plan->workout.id, "w1") == 0);  // the late plan was not installed
+  CHECK(app_get()->unsent_sets == 1 && app_get()->accepted == 0);  // nor the set settled by it
 }
 
 // A watch upgraded from a build that had the pairing question open (session byte set, a set waiting

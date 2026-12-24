@@ -23,7 +23,6 @@ typedef struct {
   int pick;            // PICK_*: a routine asked of the phone, and how that went
   char pick_rids[CORE_RIDS_LEN];
   int js;              // the phone half's last status (LINK_*), or -1 before it said anything
-  uint32_t js_pair;    // the pairing it named
   int transition;      // what became of the live workout at the last plan (core_plan_transition)
   CoreSummary ended;   // the live workout as it was just before a plan ended it
   AppEnded shown;      // the summary to show once (Task 10): finished here, or ended on the phone
