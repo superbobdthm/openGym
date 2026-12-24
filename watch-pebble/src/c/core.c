@@ -1293,12 +1293,18 @@ static bool tomb_write(const CorePersist *p, CoreOutboxHeader *h, CoreSession *s
   return true;
 }
 
-bool core_blocked_check(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t now) {
+bool core_block_settle(CoreSession *ss) {
+  if (!ss->blk_since || !s_obs || s_obs->pos != ss->blk_pos || !s_obs->ok) return false;
+  watch_clear(ss);
+  return true;
+}
+
+int core_blocked_check(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t now) {
   bool skipped = false, save = false;
   CoreEvent e;
   // the watched slot read this launch, or left the window: the watch ends
-  if (ss->blk_since && ((s_obs && s_obs->pos == ss->blk_pos && s_obs->ok) || ss->blk_pos < h->first ||
-                        ss->blk_pos >= h->end)) {
+  if (core_block_settle(ss)) save = true;
+  if (ss->blk_since && (ss->blk_pos < h->first || ss->blk_pos >= h->end)) {
     watch_clear(ss);
     save = true;
   }
@@ -1321,7 +1327,7 @@ bool core_blocked_check(const CorePersist *p, CoreOutboxHeader *h, CoreSession *
     nh.sent = s;
     if (!core_outbox_save(p, &nh)) {
       if (save) core_session_save(p, ss);
-      return skipped;
+      return (skipped ? BLK_SKIPPED : 0) | BLK_HOLD;
     }
     *h = nh;
   }
@@ -1335,7 +1341,8 @@ bool core_blocked_check(const CorePersist *p, CoreOutboxHeader *h, CoreSession *
     }
   }
   if (save) core_session_save(p, ss);
-  return skipped;
+  bool held = h->sent < h->end && read_record(p, h, h->sent, &e) == REC_TOMB;  // its header write failed
+  return (skipped ? BLK_SKIPPED : 0) | (held ? BLK_HOLD : 0);
 }
 
 // Another pairing: what the watch had not sent goes, and nothing the old pairing's server took is this
@@ -1357,19 +1364,23 @@ int core_pair_heard_at(const CorePersist *p, CoreOutboxHeader *h, CoreSession *s
     ss->prompt = 0;
     return PAIR_SAME;
   }
-  CoreSession ns = *ss;
   CoreEvent e;
+  // First every unreadable record: one that has persisted gets its tombstone (the skip, so the next
+  // one can be watched: 10c code R1); one that has not refuses the re-pair, watched for the next try.
+  if (core_block_settle(ss)) core_session_save(p, ss);
   for (uint32_t pos = h->first; pos < h->end; pos++) {
-    int r = read_record(p, h, pos, &e);
-    if (r == REC_FAIL) {
-      if (block_due(ss, pos, now)) continue;
-      if (block_seen(ss, pos, now)) core_session_save(p, ss);  // the watch, kept for the next try
-      return PAIR_FAIL;
+    if (read_record(p, h, pos, &e) != REC_FAIL) continue;
+    if (block_due(ss, pos, now)) {
+      if (!tomb_write(p, h, ss, pos)) return PAIR_FAIL;
+      continue;
     }
-    if (r != REC_OK) continue;
-    if (ends(e.type) && !core_is_ended(&ns, NULL, e.wid)) core_mark_finished(&ns, e.wid);
+    if (block_seen(ss, pos, now)) core_session_save(p, ss);
+    return PAIR_FAIL;
   }
-  ns.blk_since = 0;  // the window goes with the re-pair: nothing left to watch
+  CoreSession ns = *ss;
+  for (uint32_t pos = h->first; pos < h->end; pos++)
+    if (read_ok(p, h, pos, &e) && ends(e.type) && !core_is_ended(&ns, NULL, e.wid)) core_mark_finished(&ns, e.wid);
+  ns.blk_since = 0;  // nothing unreadable is left in the window, which goes with the re-pair
   core_rest_clear(&ns, 0);
   ns.prompt = 0;
   if (!core_session_save(p, &ns)) return PAIR_FAIL;

@@ -1256,7 +1256,7 @@ TEST(invalid_front_skipped_at_once) {
   int us, uo, ac;
   core_outbox_counts(FP, &H, &us, &uo, &ac);
   CHECK(us == 1);  // never counted
-  CHECK(core_blocked_check(FP, &H, &S, 100));
+  CHECK((core_blocked_check(FP, &H, &S, 100) & BLK_SKIPPED));
   CHECK(H.sent == 1 && rec(0) == REC_TOMB && S.skipped_n == 1);
   CoreOutboxHeader d;
   CHECK(core_outbox_load(FP, &d) && d.sent == 1);
@@ -1269,15 +1269,15 @@ TEST(unreadable_front_waits_for_persistence) {
   add_set(0, 1);
   slot_gone(0);
   uint32_t t0 = 1000;
-  CHECK(!core_blocked_check(FP, &H, &S, t0));
+  CHECK(!(core_blocked_check(FP, &H, &S, t0) & BLK_SKIPPED));
   CHECK(S.blk_since == t0 && S.blk_pos == 0 && S.blk_launch == 1 && RAM.first == t0);
   CHECK(!core_link_begin(&LK2, &S, FP, &H, t0) || LK2.sent_n == 0);  // nothing behind it goes meanwhile
-  CHECK(!core_blocked_check(FP, &H, &S, t0 + 540));
-  CHECK(!core_blocked_check(FP, &H, &S, t0 + 600));  // 10 minutes, but no restart
+  CHECK(!(core_blocked_check(FP, &H, &S, t0 + 540) & BLK_SKIPPED));
+  CHECK(!(core_blocked_check(FP, &H, &S, t0 + 600) & BLK_SKIPPED));  // 10 minutes, but no restart
   blk_restart();
-  CHECK(!core_blocked_check(FP, &H, &S, t0 + 600));  // a restart, but not 2 minutes in this launch yet
-  CHECK(!core_blocked_check(FP, &H, &S, t0 + 719));
-  CHECK(core_blocked_check(FP, &H, &S, t0 + 720));
+  CHECK(!(core_blocked_check(FP, &H, &S, t0 + 600) & BLK_SKIPPED));  // a restart, but not 2 minutes in this launch yet
+  CHECK(!(core_blocked_check(FP, &H, &S, t0 + 719) & BLK_SKIPPED));
+  CHECK((core_blocked_check(FP, &H, &S, t0 + 720) & BLK_SKIPPED));
   CHECK(H.sent == 1 && rec(0) == REC_TOMB && !S.blk_since && S.skipped_n == 1);
 }
 
@@ -1286,22 +1286,22 @@ TEST(transient_read_failure_is_not_skipped) {
   add_set(0, 0);
   CoreEvent keep = *ev_at(0);
   slot_gone(0);
-  CHECK(!core_blocked_check(FP, &H, &S, 1000));
+  CHECK(!(core_blocked_check(FP, &H, &S, 1000) & BLK_SKIPPED));
   CHECK(S.blk_since == 1000);
   CHECK(fake_write(slot(0), &keep, sizeof keep));  // it reads again
   int us, uo, ac;
   core_outbox_counts(FP, &H, &us, &uo, &ac);  // any reader's good read marks it
   CHECK(us == 1 && RAM.ok);
-  CHECK(!core_blocked_check(FP, &H, &S, 1060));  // the watch ends, saved
+  CHECK(!(core_blocked_check(FP, &H, &S, 1060) & BLK_SKIPPED));  // the watch ends, saved
   CHECK(!S.blk_since);
   slot_gone(0);  // it fails again from 1500: the clock starts there, not at 1000
-  CHECK(!core_blocked_check(FP, &H, &S, 1500));
+  CHECK(!(core_blocked_check(FP, &H, &S, 1500) & BLK_SKIPPED));
   CHECK(S.blk_since == 1500);
   blk_restart();
-  CHECK(!core_blocked_check(FP, &H, &S, 1700));
-  CHECK(!core_blocked_check(FP, &H, &S, 1830));  // due by the old clock (1000), not by the new (1500)
+  CHECK(!(core_blocked_check(FP, &H, &S, 1700) & BLK_SKIPPED));
+  CHECK(!(core_blocked_check(FP, &H, &S, 1830) & BLK_SKIPPED));  // due by the old clock (1000), not by the new (1500)
   CHECK(rec(0) == REC_FAIL && H.sent == 0);
-  CHECK(core_blocked_check(FP, &H, &S, 2100));  // 10 minutes from 1500, across the restart
+  CHECK((core_blocked_check(FP, &H, &S, 2100) & BLK_SKIPPED));  // 10 minutes from 1500, across the restart
 }
 
 TEST(failed_reset_cannot_skip_early) {
@@ -1309,7 +1309,7 @@ TEST(failed_reset_cannot_skip_early) {
   add_set(0, 0);
   CoreEvent keep = *ev_at(0);
   slot_gone(0);
-  CHECK(!core_blocked_check(FP, &H, &S, 1000));
+  CHECK(!(core_blocked_check(FP, &H, &S, 1000) & BLK_SKIPPED));
   CHECK(fake_write(slot(0), &keep, sizeof keep));
   CHECK(rec(0) == REC_OK && RAM.ok);
   slot_gone(0);
@@ -1317,7 +1317,7 @@ TEST(failed_reset_cannot_skip_early) {
   core_blocked_check(FP, &H, &S, 1100);
   blk_restart();  // the stale watch comes back from storage
   CHECK(S.blk_since == 1000);
-  CHECK(!core_blocked_check(FP, &H, &S, 1000 + 700));  // 10 minutes and a restart, but no 2 minutes here yet
+  CHECK(!(core_blocked_check(FP, &H, &S, 1000 + 700) & BLK_SKIPPED));  // 10 minutes and a restart, but no 2 minutes here yet
   CHECK(rec(0) == REC_FAIL && H.sent == 0);
 }
 
@@ -1328,7 +1328,7 @@ TEST(lowest_blocked_is_watched) {
   add_set(0, 2);
   core_outbox_settle(FP, &H, 1);  // A (pos 0) accepted; B (pos 1) at sent
   slot_gone(1);
-  CHECK(!core_blocked_check(FP, &H, &S, 1000));
+  CHECK(!(core_blocked_check(FP, &H, &S, 1000) & BLK_SKIPPED));
   CHECK(S.blk_pos == 1 && S.blk_since == 1000);
   slot_gone(0);
   CHECK(core_pair_heard_at(FP, &H, &S, 9, 1100) == PAIR_FAIL);  // the re-pair finds A first: lower, watched
@@ -1352,11 +1352,11 @@ TEST(watched_below_sent_checked_at_sync_start) {
   S.blk_launch = 1;
   CHECK(core_session_save(FP, &S));
   blk_restart();
-  CHECK(!core_blocked_check(FP, &H, &S, 1700));  // syncs only: first failure in this launch
-  CHECK(core_blocked_check(FP, &H, &S, 1820));  // 2 minutes on: A tombstoned in place
+  CHECK(!(core_blocked_check(FP, &H, &S, 1700) & BLK_SKIPPED));  // syncs only: first failure in this launch
+  CHECK((core_blocked_check(FP, &H, &S, 1820) & BLK_SKIPPED));  // 2 minutes on: A tombstoned in place
   CHECK(rec(0) == REC_TOMB && H.sent == 1 && !S.blk_since);
   slot_gone(1);  // then B at sent is watched
-  CHECK(!core_blocked_check(FP, &H, &S, 1900));
+  CHECK(!(core_blocked_check(FP, &H, &S, 1900) & BLK_SKIPPED));
   CHECK(S.blk_pos == 1);
 }
 
@@ -1366,17 +1366,17 @@ TEST(skip_cut_at_every_write) {
   add_set(0, 1);
   make_invalid(0);
   fake_fail_key = (int)slot(0);  // the tombstone's write fails: nothing changed
-  CHECK(!core_blocked_check(FP, &H, &S, 100));
+  CHECK(!(core_blocked_check(FP, &H, &S, 100) & BLK_SKIPPED));
   CHECK(rec(0) == REC_INVALID && H.sent == 0);
-  fake_fail_key = KEY_OUTBOX;  // the tombstone is written, the header is not
-  CHECK(core_blocked_check(FP, &H, &S, 110));
+  fake_fail_key = KEY_OUTBOX;  // the tombstone is written, the header is not: skipped, and held
+  CHECK(core_blocked_check(FP, &H, &S, 110) == (BLK_SKIPPED | BLK_HOLD));
   CHECK(rec(0) == REC_TOMB && H.sent == 0);
   CHECK(core_link_begin(&LK2, &S, FP, &H, 110) && LK2.sent_n == 0);  // a tombstone is never sent
   memset(&LK2, 0, sizeof LK2);
-  fake_fail_key = KEY_OUTBOX;  // the drain fails too: still nothing sent, nothing lost
-  CHECK(!core_blocked_check(FP, &H, &S, 120));
+  fake_fail_key = KEY_OUTBOX;  // the drain fails too: held (no exchange), nothing sent, nothing lost
+  CHECK(core_blocked_check(FP, &H, &S, 120) == BLK_HOLD);
   CHECK(H.sent == 0);
-  CHECK(!core_blocked_check(FP, &H, &S, 130));  // the drain works
+  CHECK(!(core_blocked_check(FP, &H, &S, 130) & BLK_SKIPPED));  // the drain works
   CoreOutboxHeader d;
   CHECK(H.sent == 1 && core_outbox_load(FP, &d) && d.sent == 1);
   CHECK(core_link_begin(&LK2, &S, FP, &H, 130) && LK2.sent_n == 1 && strcmp(LK2.sent_ids[0], "pb-2") == 0);
@@ -1390,7 +1390,7 @@ TEST(skip_keeps_positions_and_settle) {
   CHECK(core_link_settle(&LK2, &H, "pb-1,pb-2") == 2);  // a partial ACK
   CHECK(core_outbox_settle(FP, &H, 2));
   make_invalid(2);  // the record now at sent cannot go
-  CHECK(core_blocked_check(FP, &H, &S, 110));
+  CHECK((core_blocked_check(FP, &H, &S, 110) & BLK_SKIPPED));
   CHECK(H.sent == 3);
   memset(&LK2, 0, sizeof LK2);
   CHECK(core_link_begin(&LK2, &S, FP, &H, 110) && LK2.sent_n == 1 && LK2.sent_from == 3 && strcmp(LK2.sent_ids[0], "pb-4") == 0);
@@ -1427,6 +1427,26 @@ TEST(repair_with_valid_then_unreadable) {
   CHECK(core_pair_heard_at(FP, &H, &S, 9, 1650) == PAIR_FAIL);  // first failure in this launch
   CHECK(core_pair_heard_at(FP, &H, &S, 9, 1770) == PAIR_ADOPTED);  // persisted: A and B go with the window
   CHECK(H.pair == 9 && H.first == H.end && H.sent == H.end && !S.blk_since);
+}
+
+// Two unreadable records: the re-pair skips the first once it persisted (a tombstone), then watches the
+// second, so it is not refused for ever (10c code R1).
+TEST(repair_with_two_unreadable) {
+  blk_new();
+  add_set(0, 0);
+  add_set(0, 1);  // B
+  add_set(0, 2);  // C
+  slot_gone(1);
+  slot_gone(2);
+  CHECK(core_pair_heard_at(FP, &H, &S, 9, 1000) == PAIR_FAIL && S.blk_pos == 1);
+  blk_restart();
+  CHECK(core_pair_heard_at(FP, &H, &S, 9, 1650) == PAIR_FAIL);
+  CHECK(core_pair_heard_at(FP, &H, &S, 9, 1770) == PAIR_FAIL);  // B skipped, C now watched
+  CHECK(rec(1) == REC_TOMB && S.blk_pos == 2 && S.skipped_n == 1);
+  blk_restart();
+  CHECK(core_pair_heard_at(FP, &H, &S, 9, 2400) == PAIR_FAIL);
+  CHECK(core_pair_heard_at(FP, &H, &S, 9, 2520) == PAIR_ADOPTED);
+  CHECK(H.pair == 9 && H.sent == H.end && !S.blk_since);
 }
 
 TEST(readers_pass_invalid_and_tombstones) {
@@ -2781,6 +2801,7 @@ int main(void) {
   RUN(skip_keeps_positions_and_settle);
   RUN(repeat_id_in_one_batch_waits_for_the_next);
   RUN(repair_with_valid_then_unreadable);
+  RUN(repair_with_two_unreadable);
   RUN(readers_pass_invalid_and_tombstones);
   RUN(watch_survives_session_for_and_old_sizes);
   RUN(repair_drops_unsent_events);

@@ -123,8 +123,11 @@ static void count_waiting(void) {
   core_outbox_counts(&STORE, &s_app.h, &s_app.unsent_sets, &s_app.unsent_other, &s_app.accepted);
 }
 
+static bool session_save(void);
 void app_changed(void) {
   count_waiting();
+  // the watched outbox slot read well (the counts read it too): the watch ends now, saved (10c code R2)
+  if (core_block_settle(&s_app.ss) && !session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "watch end not saved");
   ui_refresh();
 }
 
@@ -180,11 +183,18 @@ static bool reconcile(void) {
 // After a record was skipped (Task 10c): the live workout worked out again from the stored plan and
 // the outbox, as after a reconcile (a skipped Start's own workout goes, its rest with it), whatever
 // the step that skipped it did next.
-static void after_skip(void) {
+// No summary comes of it: a vanished own workout was not ended on the phone (10c code R5). False when
+// the reconcile could not be done: no exchange then (code R6), it is done first next time.
+static bool s_quiet_end;
+static bool after_skip(void) {
   APP_LOG(APP_LOG_LEVEL_WARNING, "a record that could not go was skipped (%d)", (int)s_app.ss.skipped_n);
-  if (!reconcile()) APP_LOG(APP_LOG_LEVEL_WARNING, "after a skip: confirm again before the next exchange");
+  s_quiet_end = true;
+  bool ok = reconcile();
+  s_quiet_end = false;
+  if (!ok) APP_LOG(APP_LOG_LEVEL_WARNING, "after a skip: confirm again before the next exchange");
   app_rest_follow();
   app_changed();
+  return ok;
 }
 
 bool app_has_plan(void) {
@@ -419,7 +429,7 @@ static void after_replace(const char *old, const CoreSummary *sum, int transitio
   if (!old[0] || transition == 0) return;
   rest_retire(old);
   hr_workout_stop();
-  if (transition != 1 || discarded_on_phone(s_app.plan, old)) return;
+  if (transition != 1 || s_quiet_end || discarded_on_phone(s_app.plan, old)) return;
   s_app.shown.on = true;
   s_app.shown.here = false;
   s_app.shown.pair = s_app.h.pair;
@@ -526,6 +536,7 @@ int app_init(void) {
 }
 
 void app_deinit(void) {
+  if (core_block_settle(&s_app.ss)) session_save();  // a good read of the watched slot, kept (10c)
   rest_settle_at(true);  // the alarm for a rest still to come, before the app closes (brief 24, 25)
   if (s_rest_timer) app_timer_cancel(s_rest_timer);
   s_rest_timer = NULL;
@@ -696,7 +707,9 @@ static bool begin(bool pick) {
   uint32_t now = now_s(NULL);
   // A record that can never be sent, or one that has stayed unreadable, is skipped here, before the
   // exchange numbers anything (Task 10c); a skip means the live workout is worked out again.
-  if (core_blocked_check(&STORE, &s_app.h, &s_app.ss, now)) after_skip();
+  int blk = core_blocked_check(&STORE, &s_app.h, &s_app.ss, now);
+  if ((blk & BLK_SKIPPED) && !after_skip()) return false;
+  if (blk & BLK_HOLD) return false;  // a tombstone still at the front: drained at the next start (code R4)
   bool ok = pick ? core_link_begin_pick(&s_app.link, &s_app.ss, &STORE, &s_app.h, now)
                  : core_link_begin(&s_app.link, &s_app.ss, &STORE, &s_app.h, now);
   if (!ok) {
@@ -809,7 +822,9 @@ void app_on_pair(uint32_t pair) {
     s_rest_timer = NULL;
   }
   // Another pairing drops what the watch had not sent (Doug 2026-12-24: "Always drop them"; no question).
+  uint8_t skipped = s_app.ss.skipped_n;
   int r = core_pair_heard_at(&STORE, &s_app.h, &s_app.ss, pair, now_s(NULL));
+  if (r != PAIR_ADOPTED && s_app.ss.skipped_n != skipped) after_skip();  // it skipped, then refused (10c)
   if (r == PAIR_FAIL) app_changed();  // the next status tries again
   if (r != PAIR_ADOPTED) return;
   // The old account's plan, own workout and events are not this one's: the overlay of a plan of another
@@ -934,12 +949,13 @@ void app_on_ack(const char *csv) {
   if (!taken) return;  // the plan was not taken: what went wrong stays said (review R4)
   APP_LOG(APP_LOG_LEVEL_INFO, "%d settled", n);
   snprintf(s_app.note, sizeof s_app.note, "Synced, %d sent", n);
-  // the skip note was on screen and a sync has completed since: told (Task 10c)
+  // the skip note was on screen and a sync has completed since: what it said is told; a skip since
+  // then still waits to be shown (Task 10c code R7)
   if (s_app.skip_drawn && s_app.ss.skipped_n) {
-    s_app.ss.skipped_n = 0;
+    s_app.ss.skipped_n = s_app.ss.skipped_n > s_app.skip_drawn ? s_app.ss.skipped_n - s_app.skip_drawn : 0;
     if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "skip note not cleared");
   }
-  s_app.skip_drawn = false;
+  s_app.skip_drawn = 0;
 }
 
 void app_on_message(const CoreMsg *m) {

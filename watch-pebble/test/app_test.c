@@ -1124,6 +1124,94 @@ TEST(skip_reworks_live_workout) {
   fake_connected = true;
   app_sync();
   CHECK(app_get()->ss.skipped_n == 1 && !core_live_running(app_get()->live));
+  CHECK(screen_summary() == NULL);  // not "Ended on your phone" (code R5)
+}
+
+// The reconcile after a skip cannot be done: no exchange this time (code R6).
+TEST(skip_with_failed_reconcile_holds_the_exchange) {
+  paired(7, "plan-active");
+  fake_connected = false;
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  make_front_invalid();
+  fake_connected = true;
+  fail_reconcile_buffer(1);
+  int before = NSENT;
+  app_sync();
+  CHECK(app_get()->ss.skipped_n == 1 && app_get()->unconfirmed && NSENT == before);
+  fail_40k_off();
+  app_sync();
+  CHECK(!app_get()->unconfirmed && NSENT == before + 1);
+}
+
+// A tombstone left at the front by a failed header write: no exchange until it is drained (code R4).
+TEST(front_tombstone_holds_the_exchange) {
+  paired(7, "plan-active");
+  fake_connected = false;
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  make_front_invalid();
+  fake_connected = true;
+  fake_fail_key = KEY_OUTBOX;  // the header after the tombstone fails
+  int before = NSENT;
+  app_sync();
+  CHECK(app_get()->ss.skipped_n == 1 && NSENT == before && app_get()->h.sent == app_get()->h.end - 1);
+  app_sync();  // drained now
+  CHECK(NSENT == before + 1 && app_get()->h.sent == app_get()->h.end);
+}
+
+// A skip after the note was drawn is not cleared with it (code R7): two bad records; the first skip's
+// exchange gets no answer, the note shows 1, then the second skip, then a sync completes.
+TEST(skip_after_the_note_waits_its_turn) {
+  paired(7, "plan-active");
+  fake_connected = false;
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  uint32_t a = app_get()->h.sent;
+  for (uint32_t pos = a; pos < a + 2; pos++) {
+    CoreEvent e;
+    uint32_t key = KEY_EVENTS + pos % CORE_OUTBOX_MAX;
+    CHECK(fake_read(key, &e, sizeof e) == (int)sizeof e);
+    e.ei = 30;
+    CHECK(fake_write(key, &e, sizeof e));
+  }
+  fake_connected = true;
+  app_sync();  // the first skip; its exchange goes unanswered
+  CHECK(app_get()->ss.skipped_n == 1);
+  char line[48];
+  fmt_waiting(line, sizeof line);  // the note shows 1
+  fake_advance((CORE_LINK_SECONDS + 1) * 1000);  // the exchange gives up; the next sync start skips again
+  app_sync();  // (or this one, if the 15 s sync has not come yet)
+  CHECK(app_get()->ss.skipped_n == 2);
+  js_sync("plan-active", 7, -1);
+  CHECK(app_get()->ss.skipped_n == 1);  // the one shown is told; the other still waits
+}
+
+// The watched slot reads well: the watch ends at once, in storage, not only at the next sync (code R2).
+TEST(watch_end_saved_soon) {
+  paired(7, "plan-active");
+  fake_connected = false;
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  uint32_t key = KEY_EVENTS + app_get()->h.sent % CORE_OUTBOX_MAX;
+  CoreEvent keep;
+  CHECK(fake_read(key, &keep, sizeof keep) == (int)sizeof keep);
+  FAKE[key].used = false;  // it does not read
+  fake_connected = true;
+  app_sync();
+  CHECK(app_get()->ss.blk_since);
+  CHECK(fake_write(key, &keep, sizeof keep));  // it reads again
+  fake_connected = false;
+  app_changed();  // the counts read it: the watch ends, saved
+  CoreSession d;
+  CHECK(core_session_load(&STORE, &d) && !d.blk_since && !app_get()->ss.blk_since);
 }
 
 TEST(launch_counted) {
@@ -3239,6 +3327,10 @@ int main(void) {
   RUN(deferred_launch_then_another_workout_retires_the_alarm);
   RUN(skip_note_shown_and_cleared);
   RUN(skip_reworks_live_workout);
+  RUN(skip_with_failed_reconcile_holds_the_exchange);
+  RUN(front_tombstone_holds_the_exchange);
+  RUN(skip_after_the_note_waits_its_turn);
+  RUN(watch_end_saved_soon);
   RUN(launch_counted);
   RUN(launch_short_of_memory_reconciles_before_next_exchange);
   RUN(own_workout_kept_when_plan_comes_short_of_memory);

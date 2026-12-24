@@ -239,9 +239,14 @@ void core_block_observe(CoreBlockRam *ram);
 #define CORE_BLOCK_LAUNCH_S 120u  // across a restart, and 2 minutes of failing in this launch
 // At a sync start, before core_link_begin: tombstones at the front drained (one header write), a
 // record at `sent` that could never be sent skipped, an unreadable one watched and skipped once it
-// persisted, the watched slot below `sent` looked at too. True when a tombstone was written (the app
-// works the live workout out again, whatever else failed).
-bool core_blocked_check(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t now);
+// persisted, the watched slot below `sent` looked at too. BLK_SKIPPED: a tombstone was written (the app
+// works the live workout out again, whatever else failed); BLK_HOLD: a tombstone is still at the front
+// (its header write failed): no exchange this time.
+enum { BLK_SKIPPED = 1, BLK_HOLD = 2 };
+int core_blocked_check(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, uint32_t now);
+// The watched slot read well this launch: the watch ends (true: the caller saves the session). Called
+// often by the app, so a good read is made durable soon, not only at the next sync (10c code R2).
+bool core_block_settle(CoreSession *ss);
 uint32_t core_event_row_key(const CoreEvent *ev);  // the row key of a set's event (core_row_key)  // "<prefix>-<seq in base 36>", seq first moves on
 // A new workout from a routine: its exercises and targets, nothing done, no set ids yet.
 void core_start_from(CoreWorkout *dst, const CoreWorkout *tmpl, const char *wid, uint32_t at);

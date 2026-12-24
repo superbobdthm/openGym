@@ -145,7 +145,7 @@ watch-pebble/
   An unreadable or invalid end is no evidence for the ended ring. The watch says "1 item couldn't be
   read, skipped" in place of the waiting line until a sync completes after it was shown. Repeated ids
   inside one batch wait for the next batch (the relay answers an id it holds as done).
-  Unsent events never go except at a re-pair (Pairing), and the Start of the watch's own
+  Unsent events never go except at a re-pair (Pairing) or a skip (Blocked records), and the Start of the watch's own
   running workout stays until the phone has adopted it (or a re-pair drops it).
 - **The live workout** = the plan's workout with every outbox event re-applied in order (the
   overlay), the Zepp rules: a set shows the watch's values until the phone shows it done at that
