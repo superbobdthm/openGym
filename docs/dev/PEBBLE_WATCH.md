@@ -1,6 +1,6 @@
 # Pebble watch app: design
 
-Status: design approved by the owner 2026-12-10, revised through three Codex plan reviews (the owner approved building, option A); not built. Proposal upstream: https://github.com/DuarteSantos8/openGym/discussions/1946.
+Status: built through Task 11 (with 10a memory, 10b re-pair, 10c blocked records) and checked task by task on the owner's Pebble Time 2 on Android, 2026-12-24; the guide is written; Task 12's end-to-end run on the watch is still to do. Design approved by the owner 2026-12-10, revised through three Codex plan reviews. User guide: [docs/PEBBLE.md](../PEBBLE.md). Proposal upstream: https://github.com/DuarteSantos8/openGym/discussions/1946.
 Spike that fed it (throwaway, outside the repo): `~/src/pebble-spike` (README there has the evidence).
 
 ## Why
