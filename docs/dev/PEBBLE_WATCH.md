@@ -1,6 +1,6 @@
 # Pebble watch app: design
 
-Status: built through Task 11 (with 10a memory, 10b re-pair, 10c blocked records) and checked task by task on the owner's Pebble Time 2 on Android, 2026-12-24; the guide is written; Task 12's end-to-end run on the watch is still to do. Design approved by the owner 2026-12-10, revised through three Codex plan reviews. User guide: [docs/PEBBLE.md](../PEBBLE.md). Proposal upstream: https://github.com/DuarteSantos8/openGym/discussions/1946.
+Status: built through Task 11 (with 10a memory, 10b re-pair, 10c blocked records) and checked task by task on the owner's Pebble Time 2 on Android, 2026-12-24; the guide is written; Task 12's end-to-end run passed on the watch (13:42-13:50: a workout started and finished on the watch with openGym asleep, its 8 events applied once a signed-in openGym page woke, heart rate on the sets, and a rest run out with the app closed reopening it on Set with the buzz). Design approved by the owner 2026-12-10, revised through three Codex plan reviews. User guide: [docs/PEBBLE.md](../PEBBLE.md). Proposal upstream: https://github.com/DuarteSantos8/openGym/discussions/1946.
 Spike that fed it (throwaway, outside the repo): `~/src/pebble-spike` (README there has the evidence).
 
 ## Why
