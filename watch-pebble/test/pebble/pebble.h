@@ -211,3 +211,13 @@ void app_message_deregister_callbacks(void);
 AppMessageResult app_message_open(const uint32_t size_inbound, const uint32_t size_outbound);
 AppMessageResult app_message_outbox_begin(DictionaryIterator **iterator);
 AppMessageResult app_message_outbox_send(void);
+
+// --- HealthService (hr.c; its own test, test/hr_test.c, gives the bodies)
+typedef int32_t HealthValue;
+typedef enum { HealthMetricHeartRateBPM = 10 } HealthMetric;
+typedef enum { HealthEventSignificantUpdate = 0, HealthEventHeartRateUpdate = 4 } HealthEventType;
+typedef void (*HealthEventHandler)(HealthEventType event, void *context);
+bool health_service_events_subscribe(HealthEventHandler handler, void *context);
+bool health_service_events_unsubscribe(void);
+bool health_service_set_heart_rate_sample_period(uint16_t interval_sec);
+HealthValue health_service_peek_current_value(HealthMetric metric);

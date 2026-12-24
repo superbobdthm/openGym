@@ -9,7 +9,8 @@
 void hr_workout_start(void);
 void hr_workout_stop(void);
 bool hr_workout_on(void);
+void hr_init(void);                      // at launch: a period the last run left is given back
+bool hr_pending(void);                   // a period of ours may still be in force (hr_workout_stop sets it back)
 void hr_set_begin(void);                 // the current set's readings start over
-bool hr_set_peek(int *avg, int *max);    // the current set's average and max; false with no readings
-void hr_set_take(CoreHr *out);           // its readings, and the set starts over (after it was recorded)
+void hr_set_get(CoreHr *out);            // the current set's readings so far (a copy; they stay)
 int hr_now(void);                        // the last plausible reading, 0 when none

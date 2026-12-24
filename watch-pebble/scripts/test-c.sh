@@ -14,4 +14,12 @@ build/sim_test
 mkdir -p build/test-include
 node -e "const k = require('./package.json').pebble.messageKeys; console.log(k.map((n, i) => '#define MESSAGE_KEY_' + n + ' ' + (10000 + i)).join('\n'))" > build/test-include/message_keys.h
 cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -I test/pebble -I test -I build/test-include -I src/c src/c/core.c test/app_test.c -o build/app_test
+
+# hr.c over the stand-in pebble.h, its HealthService given in the test (Task 11 review R4)
+cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -I test/pebble -I test -I build/test-include -I src/c src/c/core.c test/hr_test.c -o build/hr_test
+build/hr_test
 build/app_test
+
+# hr.c over the stand-in pebble.h, its HealthService given in the test (Task 11 review R4)
+cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -I test/pebble -I test -I build/test-include -I src/c src/c/core.c test/hr_test.c -o build/hr_test
+build/hr_test

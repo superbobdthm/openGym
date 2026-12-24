@@ -71,6 +71,7 @@ void app_on_plan(void);
 void app_on_ack(const char *csv);
 void app_on_pair(uint32_t pair);
 void app_changed(void);  // the screens redraw
+void app_hr_boundary(void);  // a rest ended since the last look: the next set's readings start (Task 11)
 
 // --- Rest (Task 9). The session holds it (core.h "Rest"); the app keeps its timer and its alarm.
 uint64_t app_now_ms(void);   // the watch's clock in ms

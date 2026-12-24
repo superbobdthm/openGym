@@ -125,10 +125,21 @@ static void count_waiting(void) {
 
 static bool session_save(void);
 // Task 11: the heart-rate sensor sampled while a workout is live (own or the phone's), not otherwise.
+// Not while the app closes: a rest that runs out on the way out redraws through here (review R1).
+static bool s_closing;
+static bool s_hr_resting;  // a rest was on at the last look: its end starts the next set's readings
+void app_hr_boundary(void) {
+  bool resting = core_rest_running(&s_app.ss) || core_rest_paused(&s_app.ss);
+  // however it ended (run out, skipped, Down, on the phone): what was read during it is no set's (R2)
+  if (s_hr_resting && !resting) hr_set_begin();
+  s_hr_resting = resting;
+}
 static void hr_follow(void) {
+  if (s_closing) return;
   bool live = s_app.plan && core_live_running(s_app.live);
   if (live && !hr_workout_on()) hr_workout_start();
-  else if (!live && hr_workout_on()) hr_workout_stop();
+  else if (!live && (hr_workout_on() || hr_pending())) hr_workout_stop();  // a refused reset again (R4)
+  app_hr_boundary();
 }
 void app_changed(void) {
   count_waiting();
@@ -456,12 +467,14 @@ void app_rest_follow(void) {
     if (!session_save()) {
       s_app.ss = was;  // not followed; what was there is still put right (an old workout's alarm: R2)
       rest_settle();
+      app_hr_boundary();
       return;
     }
     APP_LOG(APP_LOG_LEVEL_INFO, "rest follows the phone: %d", f);
     if (f != FOLLOW_NONE && !unsaved) rest_arm();
   }
   rest_settle();
+  app_hr_boundary();  // ended on the phone: the readings since are the next set's (Task 11 review R2)
 }
 
 // A rest change on the watch, already made in the session (`was`: the session before it): saved,
@@ -499,6 +512,8 @@ int app_init(void) {
   // the launch's time, before any of its work: a rest still running now is not ended silently by the
   // launch's check, even if that work takes it past its end (review T9 round 3)
   s_launch_at = now_s(NULL);
+  s_closing = s_hr_resting = false;  // a launch (the statics of a close on the computer's tests too)
+  hr_init();  // a sample period the last run left on is given back at the first look (Task 11 review R4)
   if (!store_init()) return APP_NO_STORAGE;
   // PEBBLE: malloc'd, not a global: a 38 KB global would be counted against the app's size at load.
   s_app.plan = malloc(sizeof(CorePlan));
@@ -546,6 +561,7 @@ int app_init(void) {
 
 void app_deinit(void) {
   if (core_block_settle(&s_app.ss)) session_save();  // a good read of the watched slot, kept (10c)
+  s_closing = true;  // sampling stays off from here (review R1)
   hr_workout_stop();  // PEBBLE: the sample period outlives the app unless set back (hr.c)
   rest_settle_at(true);  // the alarm for a rest still to come, before the app closes (brief 24, 25)
   if (s_rest_timer) app_timer_cancel(s_rest_timer);

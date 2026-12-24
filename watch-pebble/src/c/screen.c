@@ -361,13 +361,17 @@ static int log_set(int ei, int si, int side, int32_t wt, int r, int sec) {
   uint16_t ms;
   uint32_t at = app_now(&ms);
   CoreEvent ev;
+  // the set's heart rate so far (Task 11), copied first: recording it may end an overdue rest, which
+  // starts the next set's readings, and the event and the totals must have the same ones (review R3)
+  app_hr_boundary();  // a rest that ended since the last check (on the phone) drops its readings (R2)
+  CoreHr set;
+  hr_set_get(&set);
   int hr_avg, hr_max;
-  hr_set_peek(&hr_avg, &hr_max);  // the set's heart rate so far (Task 11; 0, 0 without readings)
+  if (!core_hr_result(&set, &hr_avg, &hr_max)) hr_avg = hr_max = 0;
   core_make_set_event(&ev, w, ei, si, side, wt, r, sec, core_set_boxes(e, &e->sets[si]), at, ms, hr_avg, hr_max);
   int res = app_record_quiet(&ev);
   if (res != OB_OK) return res;  // nothing changed: the same set stays up with its numbers (its readings too)
-  CoreHr set;  // recorded: its readings into the workout's totals, and the next set starts over
-  hr_set_take(&set);
+  hr_set_begin();  // recorded: the next set starts over, its readings into the workout's totals
   if (set.n) {
     core_hr_merge(&a->ss, &set);
     if (!app_save_session()) APP_LOG(APP_LOG_LEVEL_WARNING, "heart-rate totals not saved");
@@ -410,6 +414,7 @@ static int session_step(bool skip, int ei, int si) {
     return OB_FAIL;
   }
   if (!skip && open_from(w, &a->ss, 0) < 0) finish_due();  // Select passed the last open one
+  hr_set_begin();  // what was read during a set skipped or passed is no set's (Task 11 review R2)
   app_changed();
   return OB_OK;
 }

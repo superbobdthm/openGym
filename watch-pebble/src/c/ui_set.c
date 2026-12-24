@@ -90,7 +90,8 @@ static void draw(Layer *layer, GContext *ctx) {
   fmt_waiting(line, sizeof line);
   // the live heart rate at the right of the top line, when openGym's "show heart rate" is on (Task 11);
   // text only: the fonts have no heart glyph
-  int bpm = (app_get()->plan->settings & OPT_SHOW_HR) ? hr_now() : 0;
+  // the "couldn't be read, skipped" note is told once, so it has the whole line (Task 11 review O)
+  int bpm = (app_get()->plan->settings & OPT_SHOW_HR) && !app_get()->ss.skipped_n ? hr_now() : 0;
   if (bpm > 0) {
     char hr[12];
     snprintf(hr, sizeof hr, fmt_str(S_BPM), bpm);

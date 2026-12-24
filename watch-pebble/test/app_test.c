@@ -19,18 +19,15 @@ bool fake_connected;
 // hr.c stands in (Pebble's health service): starts and stops counted, the current set's readings fed
 // by the test (core_hr_add on FAKE_HR_SET), as the sensor would.
 static int HR_STOPS, HR_STARTS, HR_BEGINS;
-static bool HR_ON;
+static bool HR_ON, HR_PENDING;
 static CoreHr FAKE_HR_SET;
-void hr_workout_start(void) { HR_STARTS++; HR_ON = true; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
-void hr_workout_stop(void) { HR_STOPS++; HR_ON = false; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
+void hr_init(void) { HR_PENDING = true; }
+void hr_workout_start(void) { HR_STARTS++; HR_ON = HR_PENDING = true; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
+void hr_workout_stop(void) { HR_STOPS++; HR_ON = HR_PENDING = false; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
 bool hr_workout_on(void) { return HR_ON; }
+bool hr_pending(void) { return HR_PENDING; }
 void hr_set_begin(void) { HR_BEGINS++; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
-bool hr_set_peek(int *avg, int *max) {
-  if (core_hr_result(&FAKE_HR_SET, avg, max)) return true;
-  *avg = *max = 0;
-  return false;
-}
-void hr_set_take(CoreHr *out) { *out = FAKE_HR_SET; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
+void hr_set_get(CoreHr *out) { *out = FAKE_HR_SET; }
 int hr_now(void) { return 0; }
 #include "../src/c/store.c"
 #include "../src/c/link.c"
@@ -428,7 +425,7 @@ static void fresh(void) {
   fake_malloc_fail_size = 0;
   fake_malloc_fails = 0;
   fake_heap_cap = fake_heap_arm_size = fake_heap_arm_free = 0;  // live bytes keep counting: the cap is relative
-  HR_ON = false;
+  HR_ON = HR_PENDING = false;
   HR_STARTS = HR_STOPS = HR_BEGINS = 0;
   memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET);
   fake_now_ms = 1800000000000ull;
@@ -2745,16 +2742,96 @@ TEST(upgrade_with_the_question_open_syncs) {
   CHECK(app_get()->h.pair == 9 && app_get()->unsent_sets == 0 && NSENT == before + 1);
 }
 
+// Task 11 code review r1 R1: a rest overdue at exit runs out while the app closes; sampling stays off.
+TEST(exit_with_an_overdue_rest_leaves_sampling_off) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()) && HR_ON);
+  fake_now_ms += 130000;  // past its end, the timer not yet run
+  link_deinit();
+  app_deinit();
+  CHECK(!core_rest_running(SS()));  // it ran out on the way out
+  CHECK(!HR_ON);
+}
+
+// R4: a launch with no workout gives back a sample period the last run may have left on.
+TEST(launch_without_a_workout_gives_the_period_back) {
+  paired(7, "plan-asleep");
+  CHECK(!HR_ON && !HR_PENDING && HR_STOPS == 1 && HR_STARTS == 0);  // set back at the first look
+  HR_PENDING = true;  // a stop whose reset was refused
+  app_changed();      // the next look tries again
+  CHECK(!HR_PENDING);
+}
+
+// R2: readings taken during a rest do not go with the next set, whichever way the rest ends.
+TEST(rest_ended_by_down_drops_its_readings) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()));
+  core_hr_add(&FAKE_HR_SET, 170);  // during the rest
+  fake_now_ms += 110000;           // 10 s left
+  screen_rest();
+  CHECK(screen_rest_add(-15) == OB_OK && !core_rest_running(SS()));
+  core_hr_add(&FAKE_HR_SET, 110);  // the set
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(hr_last().hr_avg == 110 && hr_last().hr_max == 110);
+}
+
+TEST(rest_ended_on_the_phone_drops_its_readings) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()));
+  core_hr_add(&FAKE_HR_SET, 170);
+  CoreWorkout *w = &app_get()->plan->workout;
+  w->rest_state = REST_NONE;  // the phone skipped it, newer
+  w->rest_at_ms = TL + 1000;
+  app_rest_follow();
+  CHECK(!core_rest_running(SS()));
+  core_hr_add(&FAKE_HR_SET, 110);
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(hr_last().hr_avg == 110 && hr_last().hr_max == 110);
+}
+
+TEST(skipped_set_drops_its_readings) {
+  paired(7, "plan-active");
+  fake_connected = false;
+  sel_on(0);
+  screen_set();
+  core_hr_add(&FAKE_HR_SET, 170);  // during the set skipped
+  CHECK(screen_set_skip() == OB_OK);
+  core_hr_add(&FAKE_HR_SET, 110);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(hr_last().hr_avg == 110 && app_get()->ss.hr_n == 1);
+}
+
+// R3: a rest that runs out while the set is recorded: the event and the totals have the same readings.
+TEST(set_logged_over_an_overdue_rest_keeps_event_and_totals_together) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()));
+  fake_now_ms += 130000;  // overdue, the timer not yet run
+  core_hr_add(&FAKE_HR_SET, 120);
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CoreEvent e = hr_last();
+  CHECK(e.type == EV_SET_DONE);
+  CHECK((e.hr_avg == 0) == (app_get()->ss.hr_n == 0));
+  CHECK(e.hr_avg == 0 || app_get()->ss.hr_max == e.hr_max);
+}
+
 // Task 11: a rest's end (skipped or run out) starts the next set's readings.
 TEST(set_begin_at_rest_end) {
   rest_ready();
   CHECK(log_bench() == OB_OK && core_rest_running(SS()));
-  int b = HR_BEGINS;
+  core_hr_add(&FAKE_HR_SET, 170);  // during the rest
   screen_rest();
-  CHECK(screen_rest_skip() == OB_OK && HR_BEGINS == b + 1);
+  CHECK(screen_rest_skip() == OB_OK && FAKE_HR_SET.n == 0);
   CHECK(log_bench() == OB_OK && core_rest_running(SS()));
+  core_hr_add(&FAKE_HR_SET, 170);
   fake_advance(130000);  // this one runs out
-  CHECK(!core_rest_running(SS()) && HR_BEGINS == b + 2);
+  CHECK(!core_rest_running(SS()) && FAKE_HR_SET.n == 0);
 }
 
 // O: a held wakeup for the rest is not replaced by a stale one arriving after it
@@ -3433,6 +3510,12 @@ int main(void) {
   RUN(refused_set_keeps_its_readings);
   RUN(relaunch_keeps_workout_heart_rate);
   RUN(sampling_follows_the_live_workout);
+  RUN(exit_with_an_overdue_rest_leaves_sampling_off);
+  RUN(launch_without_a_workout_gives_the_period_back);
+  RUN(rest_ended_by_down_drops_its_readings);
+  RUN(rest_ended_on_the_phone_drops_its_readings);
+  RUN(skipped_set_drops_its_readings);
+  RUN(set_logged_over_an_overdue_rest_keeps_event_and_totals_together);
   RUN(skip_note_shown_and_cleared);
   RUN(skip_reworks_live_workout);
   RUN(skip_with_failed_reconcile_holds_the_exchange);

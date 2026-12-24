@@ -1205,10 +1205,19 @@ TEST(hr_merge_totals) {
   CoreHr none = { 0 };
   core_hr_merge(&S, &none);
   CHECK(S.hr_n == 3);
-  S.hr_n = UINT16_MAX - 1;  // the count and the sum saturate, never wrap
-  S.hr_sum = UINT32_MAX - 50;
-  core_hr_merge(&S, &a);
-  CHECK(S.hr_n == UINT16_MAX && S.hr_sum == UINT32_MAX);
+  // full: a set that would not fit leaves the count and the sum as they were, so the average stays
+  // true (a saturated count with a growing sum drifted: Task 11 review N); its max still counts
+  S.hr_n = UINT16_MAX - 1;
+  S.hr_sum = (uint32_t)(UINT16_MAX - 1) * 120;
+  S.hr_max = 150;
+  CoreHr c = { 0 };
+  core_hr_add(&c, 200);
+  core_hr_add(&c, 200);
+  core_hr_merge(&S, &c);
+  CHECK(S.hr_n == UINT16_MAX - 1 && S.hr_sum == (uint32_t)(UINT16_MAX - 1) * 120 && S.hr_max == 200);
+  core_hr_add(&none, 130);  // one more still fits
+  core_hr_merge(&S, &none);
+  CHECK(S.hr_n == UINT16_MAX && S.hr_sum == (uint32_t)(UINT16_MAX - 1) * 120 + 130);
 }
 
 // --- Task 10c: a record the watch could never send no longer stops the queue.
