@@ -145,6 +145,11 @@ watch-pebble/
   An unreadable or invalid end is no evidence for the ended ring. The watch says "1 item couldn't be
   read, skipped" in place of the waiting line until a sync completes after it was shown. Repeated ids
   inside one batch wait for the next batch (the relay answers an id it holds as done).
+  Accepted limits (the owner, 2026-12-24, after the code review round limit): a tombstone at the
+  front whose reads flicker (fail, work, fail within one check) can let one exchange start before it
+  is drained (it is never sent); the skip counter is 8 bits, so 256 or more skips between the note
+  being drawn and a sync completing can clear some of them untold; and no test pins that a reconcile
+  failing without moving the workout keeps the quiet end (the code does).
   Unsent events never go except at a re-pair (Pairing) or a skip (Blocked records), and the Start of the watch's own
   running workout stays until the phone has adopted it (or a re-pair drops it).
 - **The live workout** = the plan's workout with every outbox event re-applied in order (the
@@ -321,13 +326,16 @@ for a distance row, and the Zepp app does the same.
 While a workout runs (own or the phone's, with the app open), ask for a reading every 5 seconds
 (`health_service_set_heart_rate_sample_period`; the owner's choice, 2026-12-24, over 1 s: a short set
 may get few readings or none) and collect `HealthMetricHeartRateBPM` readings per set. A set's
-readings start when sampling starts, when the last set is logged, skipped or passed, and when a rest
-ends however it ends (run out, Select, Down, on the phone), and run to Done (Task 11 code review R2).
+readings start when sampling starts, when the last set is logged, skipped or passed, when a set is
+done on the phone, and when a rest ends however it ends (run out, Select, Down, on the phone, or
+simply past its end before its timer runs), and run to Done (Task 11 code review R2). Each reading,
+redraw and log looks for such a boundary first, so it is found within one reading.
 The set's readings are copied before its event is recorded, so the event and the totals agree even if
 a rest runs out during the save (R3); they go into the workout's totals only once the event is
 recorded; a refused log keeps them for the retry. A refused subscription is not sampling (tried
 again at the next look) and asks no faster period; a refused reset of the period is tried again, and
-every launch with no workout running sets it back, in case the last run could not (R4). Sampling
+every launch with no workout running sets it back, in case the last run could not, also a launch that
+stops at once for storage or memory (R4). Sampling
 stays off while the app closes (R1). Full totals (65,535 readings) leave a set out of the average
 whole rather than saturate. With openGym's "show heart rate"
 on, Set shows the last reading at the right of its top line and Rest under the countdown ("132 bpm",

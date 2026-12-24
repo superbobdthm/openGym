@@ -29,6 +29,12 @@ bool hr_pending(void) { return HR_PENDING; }
 void hr_set_begin(void) { HR_BEGINS++; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
 void hr_set_get(CoreHr *out) { *out = FAKE_HR_SET; }
 int hr_now(void) { return 0; }
+void app_hr_boundary(void);
+// a reading as hr.c takes it: the set boundary looked at first, then the reading added (Task 11 r2 R2)
+static void hr_reading(int bpm) {
+  app_hr_boundary();
+  core_hr_add(&FAKE_HR_SET, bpm);
+}
 #include "../src/c/store.c"
 #include "../src/c/link.c"
 #include "../src/c/app.c"
@@ -1528,8 +1534,22 @@ TEST(version_write_failure_stops_launch) {
   fake_reset();
   fake_fail_key = KEY_VERSION;
   CHECK(reopen() == APP_NO_STORAGE);
+  CHECK(!HR_PENDING);  // a launch that stops here still gives back the last run's sample period (T11 r2 R4)
   CHECK(reopen() == APP_OK);  // the next open works
   CHECK(persist_read_int(KEY_VERSION) == STORE_VERSION);
+}
+
+// T11 r2 R4: no memory for the plan at launch: the period is given back before the error screen.
+TEST(launch_without_memory_gives_the_period_back) {
+  paired(7, "plan-asleep");
+  fake_malloc_fail_from = sizeof(CorePlan);
+  fake_malloc_fail_size = sizeof(CorePlan);
+  fake_malloc_fails = 1;
+  CHECK(reopen() == APP_NO_MEMORY);
+  CHECK(!HR_PENDING);
+  fake_malloc_fail_from = 0;
+  fake_malloc_fail_size = 0;
+  CHECK(reopen() == APP_OK);
 }
 
 TEST(old_layout_not_blessed_until_cleared) {
@@ -2797,6 +2817,37 @@ TEST(launch_without_a_workout_gives_the_period_back) {
   CHECK(!HR_PENDING);
 }
 
+// Task 11 r2 R2: a rest past its end, its timer not yet run: the first reading after the end starts
+// the next set, so the rest's readings do not go with it.
+TEST(overdue_rest_readings_not_the_next_sets) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()));
+  hr_reading(170);        // during the rest
+  fake_now_ms += 130000;  // past its end, no timer run
+  hr_reading(110);        // the set
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(hr_last().hr_avg == 110 && hr_last().hr_max == 110);
+}
+
+// Task 11 r2 R2: a set done on the phone, no rest after it: its readings are not the next set's.
+TEST(phone_done_set_readings_not_the_next_sets) {
+  paired(7, "plan-active");
+  fake_connected = false;
+  app_changed();
+  hr_reading(170);
+  CoreWorkout *w = &app_get()->plan->workout;
+  int ei = 1, si = core_set_index(w, &app_get()->ss, ei, -1);
+  CHECK(si >= 0);
+  w->entries[ei].sets[si].flags |= SET_DONE;  // the phone ticked it
+  hr_reading(110);
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(hr_last().hr_avg == 110 && hr_last().hr_max == 110);
+}
+
 // R2: readings taken during a rest do not go with the next set, whichever way the rest ends.
 TEST(rest_ended_by_down_drops_its_readings) {
   rest_ready();
@@ -3546,6 +3597,8 @@ int main(void) {
   RUN(relaunch_keeps_workout_heart_rate);
   RUN(sampling_follows_the_live_workout);
   RUN(exit_with_an_overdue_rest_leaves_sampling_off);
+  RUN(overdue_rest_readings_not_the_next_sets);
+  RUN(phone_done_set_readings_not_the_next_sets);
   RUN(launch_without_a_workout_gives_the_period_back);
   RUN(rest_ended_by_down_drops_its_readings);
   RUN(rest_ended_on_the_phone_drops_its_readings);
@@ -3567,6 +3620,7 @@ int main(void) {
   RUN(late_failure_of_old_sync_not_counted_for_next);
   RUN(version_write_failure_stops_launch);
   RUN(old_layout_not_blessed_until_cleared);
+  RUN(launch_without_memory_gives_the_period_back);
   RUN(last_set_opens_finish_once);
   RUN(finish_writes_event_and_shows_summary);
   RUN(finish_retires_rest_and_alarm_while_unconfirmed);

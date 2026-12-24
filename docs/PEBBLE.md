@@ -56,8 +56,8 @@ watch (C)  --AppMessages: events-->  PebbleKit JS  --POST /api/watch/box-->  you
 | `api/watch-relay.js` | server | pairing codes, watch tokens, the mailbox (shared with Zepp OS) |
 
 The watch keeps everything that matters: what you logged (the outbox, up to 600 events; a set is
-refused once only 4 slots are left, kept for a Finish or Discard), the plan it last got (up to 16
-routines), and the workout in progress. The phone half keeps only the server address, the token and a
+refused once only 4 slots are left, kept for a Finish or Discard), the plan it last got (today's routine and up to
+16 others), and the workout in progress. The phone half keeps only the server address, the token and a
 pairing number, and your account's name for the settings page. One exchange: the watch sends its unsent events, the phone half posts them, the server
 answers with what it took and the page's latest snapshot, and the phone half turns that into a compact
 plan for the watch. The watch tries a sync every 15 seconds while the app is open and right after a
@@ -102,7 +102,9 @@ phone half's to the same rules.
 
 - **A server is needed**, and the openGym page on the phone (or a browser) must be open and signed in
   to apply what the watch sent. Any signed-in openGym page in front takes the watch's events, so an
-  open browser tab can take them instead of the phone.
+  open browser tab can take them instead of the phone. On Android the openGym app has been seen not
+  to collect at all while signed in (its watch status check fails, so it never looks); openGym open
+  and signed in in the phone's browser collects them meanwhile.
 - **Not instant**: the watch asks every 15 seconds while both apps are open, and the page applies
   what it finds on its own schedule. While the watch app is closed nothing syncs (PebbleKit JS runs
   only while it is open); what it logged waits on the watch.
@@ -123,7 +125,7 @@ phone half's to the same rules.
 - **A stored record that can never be sent, or that storage can no longer read, is skipped** (the
   watch says "1 item couldn't be read, skipped"); an unreadable one only after it has failed for
   10 minutes, across a restart of the app, and for 2 minutes since that restart. Only a storage
-  fault or a bug makes one. What it was is then missing in openGym: a skipped set is not logged; after
+  fault or a bug makes one. If the server never got it, what it was is then missing in openGym: a skipped set is not logged; after
   a skipped Start the phone holds that workout's later sets for up to 48 hours, then drops them; after a skipped Finish
   or Discard the workout keeps running in openGym until you end it there.
 - **A Start the phone has already moved past** (more than 80 of the page's applied ids later) can stay
@@ -133,15 +135,18 @@ phone half's to the same rules.
     mailbox;
   - sets logged for a workout the phone discarded are dropped, and the phone may refuse a watch
     Finish when it logged past it (that workout then keeps running on the phone);
-  - after a lost reply a set can be applied twice, and a set unticked on the phone can come back,
-    where the page cannot match it by its id any more;
+  - after a lost reply a set can be applied twice where the page cannot match it by its set id, and
+    a set unticked on the phone can come back if the watch resends it after the page's 1,000
+    applied ids have rolled past it;
   - a weight logged before that exercise's kg/lb setting changed is read in the new unit, and a
     workout started from a routine edited before the phone saw the start is built from the edited
     routine;
   - long set ids (16 to 40 characters, from imports) are matched by position, and routine ids that
     are plain numbers (a restored backup) do not start correctly;
   - with openGym in a browser on another device, the clocks may differ and a rest change there may
-    be ignored.
+    be ignored;
+  - the server's 500-event queue is shared by all of the account's relay watches, and a late
+    left/right set for a row the phone no longer has becomes a plain row.
 
   The full list is the spec's
   [Accepted limitations](dev/PEBBLE_WATCH.md#accepted-limitations-the-owner-2026-12-10-after-codex-round-1).

@@ -10,6 +10,7 @@
 #include <pebble.h>
 #include "hr.h"
 #include "ui.h"
+#include "app.h"
 
 static bool s_on;      // heart-rate events subscribed: sampling
 static bool s_period;  // our sample period may still be in force: set back to 0 until that works (review R4)
@@ -18,6 +19,7 @@ static int s_now;     // the last plausible reading, for the screens
 
 static void on_health(HealthEventType type, void *context) {
   if (type != HealthEventHeartRateUpdate || !s_on) return;
+  app_hr_boundary();  // a rest or set that ended since the last look starts the set over first (r2 R2)
   HealthValue bpm = health_service_peek_current_value(HealthMetricHeartRateBPM);
   core_hr_add(&s_set, (int)bpm);  // implausible values are dropped there
   if (bpm > 30 && bpm < 240) {

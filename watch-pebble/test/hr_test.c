@@ -23,6 +23,8 @@ bool health_service_set_heart_rate_sample_period(uint16_t s) {
 }
 HealthValue health_service_peek_current_value(HealthMetric m) { (void)m; return BPM; }
 void ui_hr_changed(void) { REDRAWS++; }
+static int BOUNDARIES;
+void app_hr_boundary(void) { BOUNDARIES++; }
 
 #include "../src/c/hr.c"
 
@@ -38,7 +40,7 @@ static void reset(void) {
   SUB_OK = PERIOD_OK = true;
   SUBSCRIBED = false;
   PERIOD = -1;
-  PERIOD_CALLS = REDRAWS = 0;
+  PERIOD_CALLS = REDRAWS = BOUNDARIES = 0;
   HANDLER = NULL;
   BPM = 0;
 }
@@ -55,6 +57,7 @@ TEST(start_samples_and_stop_gives_the_period_back) {
   CoreHr h;
   hr_set_get(&h);
   CHECK(h.n == 1 && hr_now() == 120 && REDRAWS == 1);
+  CHECK(BOUNDARIES == 2);  // each reading looks for a set boundary first (r2 R2)
   hr_workout_stop();
   CHECK(!hr_workout_on() && !SUBSCRIBED && PERIOD == 0 && !hr_pending() && hr_now() == 0);
 }

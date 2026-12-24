@@ -128,11 +128,20 @@ static bool session_save(void);
 // Not while the app closes: a rest that runs out on the way out redraws through here (review R1).
 static bool s_closing;
 static bool s_hr_resting;  // a rest was on at the last look: its end starts the next set's readings
+static int s_hr_sets;      // the sets done at the last look: one more done (here or on the phone) is a set's end
+// Looked at by every reading (hr.c), every redraw and a set's log, so a boundary is found within one
+// reading of it (Task 11 r2 R2).
 void app_hr_boundary(void) {
-  bool resting = core_rest_running(&s_app.ss) || core_rest_paused(&s_app.ss);
-  // however it ended (run out, skipped, Down, on the phone): what was read during it is no set's (R2)
-  if (s_hr_resting && !resting) hr_set_begin();
+  CoreSession *ss = &s_app.ss;
+  // past its end counts as over, its timer not yet run (r2 R2)
+  bool resting = core_rest_paused(ss) || (core_rest_running(ss) && now_s(NULL) < ss->rest_end);
+  bool live = s_app.plan && core_live_running(s_app.live);
+  int sets = live ? core_summary(&s_app.plan->workout, 0, ss).sets : 0;
+  // a rest ended however it ended (run out, skipped, Down, on the phone), or a set done with no rest
+  // after it (on the phone): what was read before is no next set's (R2)
+  if ((s_hr_resting && !resting) || sets != s_hr_sets) hr_set_begin();
   s_hr_resting = resting;
+  s_hr_sets = sets;
 }
 static void hr_follow(void) {
   if (s_closing) return;
@@ -514,11 +523,19 @@ int app_init(void) {
   // launch's check, even if that work takes it past its end (review T9 round 3)
   s_launch_at = now_s(NULL);
   s_closing = s_hr_resting = s_quiet_end = false;  // a launch (the statics of a close on the computer's tests too)
+  s_hr_sets = 0;
   hr_init();  // a sample period the last run left on is given back at the first look (Task 11 review R4)
-  if (!store_init()) return APP_NO_STORAGE;
+  // a launch that stops here gives it back now: main.c's error screen never reaches app_deinit (r2 R4)
+  if (!store_init()) {
+    hr_workout_stop();
+    return APP_NO_STORAGE;
+  }
   // PEBBLE: malloc'd, not a global: a 38 KB global would be counted against the app's size at load.
   s_app.plan = malloc(sizeof(CorePlan));
-  if (!s_app.plan) return APP_NO_MEMORY;
+  if (!s_app.plan) {
+    hr_workout_stop();
+    return APP_NO_MEMORY;
+  }
   memset(s_app.plan, 0, sizeof(CorePlan));
   s_app.js = -1;
   if (!core_outbox_load(&STORE, &s_app.h)) {
