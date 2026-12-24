@@ -963,6 +963,7 @@ TEST(budget_reconcile_and_sync_fit_a_small_plan) {
   CHECK(fake_heap_live == base);  // the reconcile gave back what it borrowed
   js_sync("plan-asleep", 7, -1);
   CHECK(!app_get()->unconfirmed && app_has_plan() && app_get()->live == LIVE_OWN);
+  CHECK(!app_get()->link.active && strncmp(app_get()->note, "Synced", 6) == 0);  // taken, not failed
   CHECK(fake_heap_live == base);  // and so did the plan's assembly and install
   fake_heap_cap = 0;
 }
@@ -1074,6 +1075,7 @@ TEST(keep_and_debug_plans_fit_the_budget) {
   app_sync();
   js_sync("plan-null", 7, -1);  // USE_KEEP
   CHECK(!app_get()->unconfirmed && app_has_plan() && app_get()->live == LIVE_OWN && fake_heap_live == base);
+  CHECK(!app_get()->link.active && strncmp(app_get()->note, "Synced", 6) == 0);  // taken, not failed
   app_sync();
   phone_takes_all();
   uint32_t b = last_exchange();
@@ -1084,6 +1086,7 @@ TEST(keep_and_debug_plans_fit_the_budget) {
   js_plan(b, BYTES, len);
   js_ack(b, "");
   CHECK(!app_get()->unconfirmed && app_get()->live == LIVE_OWN && fake_heap_live == base);  // not installed
+  CHECK(!app_get()->link.active && strncmp(app_get()->note, "Synced", 6) == 0);  // taken, not failed
   fake_heap_cap = 0;
 }
 
