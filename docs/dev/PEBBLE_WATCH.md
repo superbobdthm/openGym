@@ -387,7 +387,8 @@ it at once and drops what it had not sent (the owner's ruling, 2026-12-24: "Alwa
 is no question). Re-pairing the same account after the Pebble app was cleared therefore loses a
 workout logged offline and not yet synced. Before the header lets the events go, every Finish and
 Discard among them goes into the session's ended ring and the old pairing's rest is cleared, in one
-session save; an event that does not read refuses the re-pair until it does. The watch cancels its
+session save; an event that does not read refuses the re-pair until it reads, or until it has
+persisted by the blocked-record rule (Blocked records), when it is skipped first. The watch cancels its
 alarm and rest timer and any exchange in flight as soon as it hears the new number, so a re-pair that
 then fails (an event that does not read, or a write that fails) has silenced the current rest too
 (accepted, 2026-12-24). Accepted events, the plan
