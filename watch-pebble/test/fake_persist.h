@@ -75,4 +75,7 @@ static bool fake_remove(uint32_t key) {
   return true;
 }
 
+// What persist_exists answers on the watch: the caller of core_plan_len/store/install passes it.
+static bool fake_there(uint32_t key) { return key < FAKE_KEYS && FAKE[key].used; }
+
 static const CorePersist FAKE_PERSIST = { fake_write, fake_read, fake_remove };

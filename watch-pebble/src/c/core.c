@@ -1011,10 +1011,27 @@ bool core_own_unclaim_unstarted(const CorePersist *p, const CoreOutboxHeader *h)
   return write_own_ptr(p, op.len, "");
 }
 
-bool core_plan_store(const CorePersist *p, const uint8_t *bytes, size_t len) {
+// The stored plan's length, by the rules core_reconcile reads the pointer by (Task 10a): -1 when the
+// pointer key exists (`stored`, persist_exists: the SDK reads an absent key and an unreadable one the
+// same) but did not read; 0 for no pointer or a malformed one (size, slot, length 0 or over
+// CORE_PLAN_MAX); 1 with the length. reconcile() asks for exactly that much, not CORE_PLAN_MAX.
+int core_plan_len(const CorePersist *p, bool stored, uint32_t *len) {
+  PlanPtr ptr;
+  int r = p->read(KEY_PLAN_PTR, &ptr, sizeof ptr);
+  if (r < 0) return stored ? -1 : 0;
+  if (r != (int)sizeof ptr || ptr.slot > 1 || ptr.len == 0 || ptr.len > CORE_PLAN_MAX) return 0;
+  *len = ptr.len;
+  return 1;
+}
+
+// `stored`: the pointer key exists. One that exists but does not read writes nothing: the slot this
+// would pick may be the one in use (Task 10a, Codex brief R3). An absent one: slot A, as before.
+bool core_plan_store(const CorePersist *p, const uint8_t *bytes, size_t len, bool stored) {
   if (!fits_slot(len)) return false;
   PlanPtr cur;
-  uint32_t slot = read_plan_ptr(p, &cur) && cur.slot == 0 ? 1 : 0;
+  int r = p->read(KEY_PLAN_PTR, &cur, sizeof cur);
+  if (r < 0 && stored) return false;
+  uint32_t slot = r == (int)sizeof cur && cur.slot == 0 && fits_slot(cur.len) ? 1 : 0;
   if (!write_values(p, plan_slot(slot), bytes, len)) return false;
   PlanPtr ptr = { slot, (uint32_t)len };
   return p->write(KEY_PLAN_PTR, &ptr, sizeof ptr);
@@ -1305,9 +1322,9 @@ int core_link_settle(CoreLink *l, const CoreOutboxHeader *h, const CoreSession *
   return n;
 }
 
-bool core_plan_install(const CorePersist *p, const uint8_t *bytes, size_t len, CorePlan *plan) {
+bool core_plan_install(const CorePersist *p, const uint8_t *bytes, size_t len, CorePlan *plan, bool stored) {
   // checked whole before anything is written: a plan that does not hold changes nothing
-  if (!core_plan_decode(bytes, len, NULL) || !core_plan_store(p, bytes, len)) return false;
+  if (!core_plan_decode(bytes, len, NULL) || !core_plan_store(p, bytes, len, stored)) return false;
   return core_plan_decode(bytes, len, plan);
 }
 
@@ -1342,7 +1359,9 @@ bool core_reconcile(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, 
   PlanPtr ptr;
   int r = p->read(KEY_PLAN_PTR, &ptr, sizeof ptr);
   if (r < 0 && stored) return false;
-  if (r == (int)sizeof ptr && ptr.slot <= 1 && fits_slot(ptr.len) && ptr.len <= cap) {
+  if (r == (int)sizeof ptr && ptr.slot <= 1 && fits_slot(ptr.len) && ptr.len <= CORE_PLAN_MAX) {
+    // a buffer short of the pointer's plan is not "no plan": nothing changes, read again later (T10a)
+    if (ptr.len > cap) return false;
     int got = read_values(p, plan_slot(ptr.slot), buf, ptr.len);
     if (got < 0) return false;
     if (got > 0) n = ptr.len;

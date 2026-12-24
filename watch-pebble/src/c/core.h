@@ -304,7 +304,8 @@ bool core_is_ended(const CoreSession *ss, const CorePlan *plan, const char *wid)
 bool core_adopt_keys(CoreSession *ss, const CoreWorkout *w);  // true when a key moved
 
 // Plan bytes in two slots, a pointer written last; the own template in a third.
-bool core_plan_store(const CorePersist *p, const uint8_t *bytes, size_t len);
+bool core_plan_store(const CorePersist *p, const uint8_t *bytes, size_t len, bool stored);
+int core_plan_len(const CorePersist *p, bool stored, uint32_t *len);
 size_t core_plan_load(const CorePersist *p, uint8_t *buf, size_t max);
 bool core_own_store(const CorePersist *p, const uint8_t *bytes, size_t len, const char *wid);
 bool core_own_copy_active(const CorePersist *p, const char *wid);  // the plan in use, as Start's template
@@ -396,7 +397,7 @@ bool core_link_expired(const CoreLink *l, uint32_t now);
 // workout, the overlay, the session moved to the live workout and saved. Returns the transition;
 // *confirmed false when the confirm could not write everything (then core_reconcile before the next
 // exchange, so the evidence in the stored plan is used before a new plan replaces it).
-bool core_plan_install(const CorePersist *p, const uint8_t *bytes, size_t len, CorePlan *plan);
+bool core_plan_install(const CorePersist *p, const uint8_t *bytes, size_t len, CorePlan *plan, bool stored);
 int core_plan_show(const CorePersist *p, CoreOutboxHeader *h, CoreSession *ss, CorePlan *plan, int *live,
                    const char *old_wid, CoreOwnTemplate own_template, void *ctx, bool *confirmed);
 // What a launch does with the header and session loaded: the outbox's ends into the session, the

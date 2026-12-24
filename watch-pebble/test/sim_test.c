@@ -61,7 +61,7 @@ static int install(const char *name) {
   char old[CORE_WID_LEN];
   strcpy(old, live_wid());
   size_t n = fixture(name, BYTES);
-  if (!core_plan_install(FP, BYTES, n, &M.plan)) return -1;
+  if (!core_plan_install(FP, BYTES, n, &M.plan, fake_there(KEY_PLAN_PTR))) return -1;
   bool ok;
   int tr = core_plan_show(FP, &M.h, &M.ss, &M.plan, &M.live, old, own_tmpl, NULL, &ok);
   M.unconfirmed = !ok;
@@ -524,7 +524,7 @@ static void take_plan(void) {
   case USE_INSTALL: {
     char old[CORE_WID_LEN];
     strcpy(old, live_wid());
-    if (!core_plan_install(FP, L.buf, L.len, &M.plan)) return;
+    if (!core_plan_install(FP, L.buf, L.len, &M.plan, fake_there(KEY_PLAN_PTR))) return;
     bool ok;
     core_plan_show(FP, &M.h, &M.ss, &M.plan, &M.live, old, own_tmpl, NULL, &ok);
     M.unconfirmed = !ok;
@@ -748,7 +748,7 @@ TEST(plan_failure_settles_nothing) {
       static FakeValue SAVED[FAKE_KEYS];
       memcpy(SAVED, FAKE, sizeof FAKE);
       int before = fake_writes;
-      CHECK(core_plan_store(FP, BYTES, n));
+      CHECK(core_plan_store(FP, BYTES, n, fake_there(KEY_PLAN_PTR)));
       int writes = fake_writes - before;
       memcpy(FAKE, SAVED, sizeof FAKE);
       fake_fail_once = fake_writes + writes;

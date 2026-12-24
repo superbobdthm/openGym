@@ -1338,7 +1338,7 @@ TEST(own_store_tied_to_wid) {
   CHECK(!core_own_claim(FP, "watch-pb-4"));
   // the plan in use as the template
   fake_reset();
-  CHECK(core_plan_store(FP, BUF, n));
+  CHECK(core_plan_store(FP, BUF, n, fake_there(KEY_PLAN_PTR)));
   CHECK(core_own_copy_active(FP, "watch-pb-5"));
   CHECK(core_own_load(FP, "watch-pb-5", OUT, sizeof OUT) == n && memcmp(OUT, BUF, n) == 0);
 }
@@ -1352,7 +1352,7 @@ TEST(plan_store_ab_survives_cut) {
   static FakeValue SAVED[FAKE_KEYS];
   fake_reset();
   CHECK(core_plan_load(FP, OUT, sizeof OUT) == 0);
-  CHECK(core_plan_store(FP, P1, n1));
+  CHECK(core_plan_store(FP, P1, n1, fake_there(KEY_PLAN_PTR)));
   memcpy(SAVED, FAKE, sizeof FAKE);
   bool done = false;
   for (int k = 1; k < 100 && !done; k++) {
@@ -1360,7 +1360,7 @@ TEST(plan_store_ab_survives_cut) {
     fake_writes = 0;
     fake_cut_at = k;
     fake_fail_once = 0;
-    done = core_plan_store(FP, P2, n2);
+    done = core_plan_store(FP, P2, n2, fake_there(KEY_PLAN_PTR));
     fake_cut_at = 0;
     size_t n = core_plan_load(FP, OUT, sizeof OUT);
     CHECK((n == n1 && memcmp(OUT, P1, n1) == 0) || (n == n2 && memcmp(OUT, P2, n2) == 0));
@@ -1374,9 +1374,9 @@ TEST(plan_store_writes_only_changed_values) {
   fake_reset();
   size_t na = load("plan-active.bin");
   memcpy(P3, BUF, na);
-  CHECK(core_plan_store(FP, BUF, na));  // slot A
+  CHECK(core_plan_store(FP, BUF, na, fake_there(KEY_PLAN_PTR)));  // slot A
   size_t nb = load("plan-asleep.bin");
-  CHECK(core_plan_store(FP, BUF, nb));  // slot B
+  CHECK(core_plan_store(FP, BUF, nb, fake_there(KEY_PLAN_PTR)));  // slot B
   CHECK(P3[51] == 8);
   // one set's flags: entry 0's second row of plan-active, found by its sid "s2"
   size_t at = 0;
@@ -1389,7 +1389,7 @@ TEST(plan_store_writes_only_changed_values) {
   CHECK(core_plan_decode(P3, na, &P));
   CHECK(P.workout.entries[0].sets[1].flags & SET_DONE);
   int before = fake_writes;
-  CHECK(core_plan_store(FP, P3, na));
+  CHECK(core_plan_store(FP, P3, na, fake_there(KEY_PLAN_PTR)));
   CHECK(fake_writes - before <= 3);
   CHECK(core_plan_load(FP, OUT, sizeof OUT) == na && memcmp(OUT, P3, na) == 0);
 }
@@ -1495,7 +1495,7 @@ TEST(malformed_plan_pointer_is_no_plan) {
   CHECK(!core_reconcile(FP, &H, &S, &P, &live, B2, sizeof B2, no_own, NULL, true));
   CHECK(P.pair == 7 && strcmp(P.workout.id, "w1") == 0);
   size_t n = load("plan-asleep.bin");  // a good pointer whose plan values do not read: the same
-  CHECK(core_plan_store(FP, BUF, n));
+  CHECK(core_plan_store(FP, BUF, n, fake_there(KEY_PLAN_PTR)));
   uint32_t ptr[2];
   CHECK(FP->read(KEY_PLAN_PTR, ptr, sizeof ptr) == (int)sizeof ptr);
   fake_read_fail_key = ptr[0] ? KEY_SLOT_B : KEY_SLOT_A;
@@ -1505,6 +1505,78 @@ TEST(malformed_plan_pointer_is_no_plan) {
   CHECK(FP->write(KEY_PLAN_PTR, ptr, sizeof ptr));  // record, not a busy bus: no plan (T10 r3 R4)
   CHECK(core_reconcile(FP, &H, &S, &P, &live, B2, sizeof B2, no_own, NULL, true));
   CHECK(P.pair == 0 && !core_live_running(live));
+}
+
+// Task 10a: the stored plan's length, read by the rules core_reconcile reads its pointer by. The SDK
+// cannot tell an absent key from an unreadable one, so the caller says whether the key exists.
+TEST(plan_len_read_rules) {
+  ob_new();
+  uint32_t len = 99;
+  CHECK(core_plan_len(FP, false, &len) == 0);  // no pointer
+  size_t n = load("plan-asleep.bin");
+  CHECK(core_plan_store(FP, BUF, n, false));
+  CHECK(core_plan_len(FP, true, &len) == 1 && len == n);
+  fake_read_fail_key = KEY_PLAN_PTR;  // there, not read: defer
+  CHECK(core_plan_len(FP, true, &len) == -1);
+  fake_read_fail_key = KEY_PLAN_PTR;  // a failed read of a key that is not there: no pointer
+  CHECK(core_plan_len(FP, false, &len) == 0);
+  uint32_t bad[][2] = { { 2, 100 }, { 0, 0 }, { 1, CORE_PLAN_MAX + 1 } };  // slot, length 0, over the cap
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+    CHECK(FP->write(KEY_PLAN_PTR, bad[i], sizeof bad[i]));
+    CHECK(core_plan_len(FP, true, &len) == 0);
+  }
+  uint32_t shorty = 0;  // a pointer of the wrong size
+  CHECK(FP->write(KEY_PLAN_PTR, &shorty, sizeof shorty));
+  CHECK(core_plan_len(FP, true, &len) == 0);
+}
+
+// A buffer smaller than the pointer's plan defers: nothing changes (it is not "no plan"); an absent
+// or malformed pointer with no buffer at all is no plan, as before.
+TEST(reconcile_cap_below_the_pointer_defers) {
+  static uint8_t B2[CORE_PLAN_MAX];
+  ob_new();
+  memset(&S, 0, sizeof S);
+  int live;
+  size_t n = load("plan-asleep.bin");
+  CHECK(core_plan_store(FP, BUF, n, false));
+  plan_with("w1", 1, 1);
+  CoreSession before = S;
+  int writes = fake_writes;
+  CHECK(!core_reconcile(FP, &H, &S, &P, &live, B2, n - 1, no_own, NULL, true));
+  CHECK(P.pair == 7 && strcmp(P.workout.id, "w1") == 0);
+  CHECK(memcmp(&S, &before, sizeof S) == 0 && fake_writes == writes);
+  CHECK(core_reconcile(FP, &H, &S, &P, &live, B2, n, no_own, NULL, true));  // sized right: read
+  uint32_t big[2] = { 0, CORE_PLAN_MAX + 1 };  // malformed, no buffer: no plan
+  CHECK(FP->write(KEY_PLAN_PTR, big, sizeof big));
+  plan_with("w1", 1, 1);
+  CHECK(core_reconcile(FP, &H, &S, &P, &live, NULL, 0, no_own, NULL, true));
+  CHECK(P.pair == 0 && !core_live_running(live));
+  CHECK(FP->remove(KEY_PLAN_PTR));  // absent, no buffer: no plan
+  plan_with("w1", 1, 1);
+  CHECK(core_reconcile(FP, &H, &S, &P, &live, NULL, 0, no_own, NULL, false));
+  CHECK(P.pair == 0 && !core_live_running(live));
+}
+
+// A pointer that exists but does not read: storing a plan writes nothing, since the slot it would
+// pick may be the one in use. A key that is not there: slot A, as before.
+TEST(plan_store_refuses_an_unreadable_pointer) {
+  ob_new();
+  size_t n = load("plan-asleep.bin");
+  CHECK(core_plan_store(FP, BUF, n, false));
+  uint32_t ptr[2], after[2];
+  CHECK(FP->read(KEY_PLAN_PTR, ptr, sizeof ptr) == (int)sizeof ptr);
+  int writes = fake_writes;
+  fake_read_fail_key = KEY_PLAN_PTR;
+  CHECK(!core_plan_store(FP, BUF, n, true));
+  CHECK(fake_writes == writes);
+  CHECK(FP->read(KEY_PLAN_PTR, after, sizeof after) == (int)sizeof after && memcmp(ptr, after, sizeof ptr) == 0);
+  fake_read_fail_key = KEY_PLAN_PTR;
+  CHECK(!core_plan_install(FP, BUF, n, &P, true));  // install passes it on
+  CHECK(fake_writes == writes);
+  CHECK(FP->remove(KEY_PLAN_PTR));
+  CHECK(core_plan_store(FP, BUF, n, false));
+  CHECK(FP->read(KEY_PLAN_PTR, after, sizeof after) == (int)sizeof after && after[0] == 0);
+  CHECK(!core_plan_store(FP, BUF, 0, true) && !core_plan_store(FP, BUF, CORE_SLOT_VALUES * 256 + 1, true));  // lengths a slot can't hold
 }
 
 // Another pairing: the old one's anchor goes, on both paths (review T10 R5).
@@ -1840,14 +1912,14 @@ TEST(plan_install_keeps_plan_on_failure) {
   fake_reset();
   plan_with("w0", 1, 1);
   BUF[20] ^= 1;
-  CHECK(!core_plan_install(FP, BUF, n, &P));
+  CHECK(!core_plan_install(FP, BUF, n, &P, fake_there(KEY_PLAN_PTR)));
   CHECK(strcmp(P.workout.id, "w0") == 0 && fake_writes == 0);  // checked before anything is written
   BUF[20] ^= 1;
   fake_cut_at = 1;
-  CHECK(!core_plan_install(FP, BUF, n, &P));
+  CHECK(!core_plan_install(FP, BUF, n, &P, fake_there(KEY_PLAN_PTR)));
   CHECK(strcmp(P.workout.id, "w0") == 0);
   fake_cut_at = 0;
-  CHECK(core_plan_install(FP, BUF, n, &P));
+  CHECK(core_plan_install(FP, BUF, n, &P, fake_there(KEY_PLAN_PTR)));
   CHECK(strcmp(P.workout.id, "w1") == 0);
   static uint8_t OUT[CORE_PLAN_MAX];
   CHECK(core_plan_load(FP, OUT, sizeof OUT) == n);
@@ -2376,6 +2448,9 @@ int main(void) {
   RUN(anchor_moves_to_the_phones_set_id);
   RUN(new_pairing_drops_the_anchor);
   RUN(malformed_plan_pointer_is_no_plan);
+  RUN(plan_len_read_rules);
+  RUN(reconcile_cap_below_the_pointer_defers);
+  RUN(plan_store_refuses_an_unreadable_pointer);
   RUN(session_old_size_loads);
   RUN(link_begin_numbers_and_records);
   RUN(link_begin_refused);

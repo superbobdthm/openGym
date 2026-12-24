@@ -33,6 +33,16 @@ extern int fake_malloc_fails;         // how many of those fail before it works 
 extern size_t fake_malloc_fail_size;  // 0: any; else only borrowings of exactly this many bytes fail
 extern uint64_t fake_malloc_step_ms;  // the clock moves on by this at each borrowing (work takes time)
 extern uint64_t fake_now_ms;
+// A heap budget (Task 10a): with `fake_heap_cap` set, a borrowing fails once the bytes borrowed and not
+// given back would pass it. Every borrowing carries its size in front, so free gives it back. The cap
+// is set relative to what is live: `fake_heap_arm(size, free)` makes it "live + free" right after the
+// next borrowing of `size` bytes (the CorePlan at launch), so the test models the watch's free heap
+// whatever the host's structs weigh. Demand only: the watch's fragmentation is not modelled.
+extern size_t fake_heap_cap;       // 0: no budget
+extern size_t fake_heap_live;      // bytes borrowed and not given back
+extern size_t fake_heap_arm_size;  // 0: nothing armed
+extern size_t fake_heap_arm_free;
+#define FAKE_HEAP_HDR 16
 static inline void *fake_malloc(size_t n) {
   fake_now_ms += fake_malloc_step_ms;
   bool sized = !fake_malloc_fail_size || n == fake_malloc_fail_size;
@@ -40,9 +50,32 @@ static inline void *fake_malloc(size_t n) {
     if (fake_malloc_fails > 0) fake_malloc_fails--;
     return NULL;
   }
-  return malloc(n);
+  if (fake_heap_cap && fake_heap_live + n > fake_heap_cap) return NULL;
+  unsigned char *b = malloc(n + FAKE_HEAP_HDR);
+  if (!b) return NULL;
+  memcpy(b, &n, sizeof n);
+  fake_heap_live += n;
+  if (fake_heap_arm_size && n == fake_heap_arm_size) {
+    fake_heap_cap = fake_heap_live + fake_heap_arm_free;
+    fake_heap_arm_size = 0;
+  }
+  return b + FAKE_HEAP_HDR;
 }
+static inline void fake_free(void *p) {
+  if (!p) return;
+  unsigned char *b = (unsigned char *)p - FAKE_HEAP_HDR;
+  size_t n;
+  memcpy(&n, b, sizeof n);
+  fake_heap_live -= n;
+  free(b);
+}
+static inline void fake_heap_arm(size_t size, size_t free_bytes) {
+  fake_heap_arm_size = size;
+  fake_heap_arm_free = free_bytes;
+}
+static inline void fake_heap_budget(size_t free_bytes) { fake_heap_cap = fake_heap_live + free_bytes; }
 #define malloc(n) fake_malloc(n)
+#define free(p) fake_free(p)
 static inline size_t heap_bytes_free(void) { return 60000; }
 
 // --- Storage (pebble.h:3374-3442). persist_write_* return the bytes written, else a negative

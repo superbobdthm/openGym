@@ -11,6 +11,7 @@ size_t fake_malloc_fail_from;
 uint64_t fake_malloc_step_ms;
 size_t fake_malloc_fail_size;
 int fake_malloc_fails;
+size_t fake_heap_cap, fake_heap_live, fake_heap_arm_size, fake_heap_arm_free;
 uint64_t fake_now_ms, fake_now_step_ms;
 int fake_now_reads;
 bool fake_connected;
@@ -412,6 +413,7 @@ static void fresh(void) {
   fake_malloc_fail_from = 0;
   fake_malloc_fail_size = 0;
   fake_malloc_fails = 0;
+  fake_heap_cap = fake_heap_arm_size = fake_heap_arm_free = 0;  // live bytes keep counting: the cap is relative
   fake_now_ms = 1800000000000ull;
   memset(ALARMS, 0, sizeof ALARMS);
   NEXT_ALARM_ID = 0;
@@ -812,6 +814,8 @@ TEST(failed_second_pick_leaves_a_startable_routine) {
 
 // A second pick fails to save and the watch is short of memory to look again: Start is not offered
 // until it knows what can be started (Task 7 fixes review R3).
+static void fail_reconcile_buffer(int fails);  // Task 10a section
+
 TEST(failed_pick_short_of_memory_offers_no_start) {
   for (int k = 1; k <= 3; k++) {
     fresh();
@@ -820,8 +824,7 @@ TEST(failed_pick_short_of_memory_offers_no_start) {
     phone_takes_all();
     fake_writes = 0;
     fake_fail_once = k;
-    fake_malloc_fail_from = CORE_PLAN_MAX;
-    fake_malloc_fails = -1;
+    fail_reconcile_buffer(-1);  // the reconcile after a failed write gets no buffer (was: every 40 KB ask)
     js_pick("plan-asleep", 7);
     fake_fail_once = 0;
     fake_connected = false;
@@ -903,12 +906,157 @@ TEST(answered_pairing_question_not_asked_again) {
   }
 }
 
+// --- Task 10a: the watch's heap is fixed, so a shortage never passes. Nothing asks for 40 KB when
+// less is stored (2026-12-24: 40,964 free at launch, 37,532 with windows up, and the watch stuck).
+
+// Every borrowing of exactly CORE_PLAN_MAX fails (all three knobs: fail_size alone does nothing).
+// The CorePlan (38,000) is never hit by it.
+static void fail_40k(void) {
+  fake_malloc_fail_from = CORE_PLAN_MAX;
+  fake_malloc_fail_size = CORE_PLAN_MAX;
+  fake_malloc_fails = -1;
+}
+// The launch's (or a later) reconcile gets no buffer for the stored plan, `fails` times: the sized
+// request, at the stored plan's exact length (it was every borrowing of CORE_PLAN_MAX before 10a).
+static void fail_reconcile_buffer(int fails) {
+  uint32_t len = 0;
+  CHECK(core_plan_len(&STORE, true, &len) == 1);
+  fake_malloc_fail_from = len;
+  fake_malloc_fail_size = len;
+  fake_malloc_fails = fails;
+}
+static void fail_40k_off(void) {
+  fake_malloc_fail_from = fake_malloc_fail_size = 0;
+  fake_malloc_fails = 0;
+}
+// A plan stored and a watch Start's own template beside it: the owner's watch on 2026-12-24.
+static void own_workout_stored(void) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(app_start());
+  fake_connected = true;
+  app_sync();
+  js_sync("plan-asleep", 7, -1);
+  char wid[CORE_WID_LEN];
+  uint32_t len = 0;
+  CHECK(core_own_info(&STORE, wid, &len) == 1 && len > 0 && len < 4000);  // a few KB, as on the watch
+}
+
+// The owner's watch: the launch's reconcile did not complete, and every sync after it found 37,532
+// bytes free and asked for 40,000 for the stored plan, so no exchange ever started.
+TEST(budget_reconcile_and_sync_fit_a_small_plan) {
+  own_workout_stored();
+  fake_heap_arm(sizeof(CorePlan), 40964);  // the watch at launch
+  fake_read_fail_key = KEY_PLAN_PTR;  // the launch's reconcile does not complete (one busy read)
+  relaunch();
+  CHECK(app_get()->unconfirmed);  // control
+  fake_heap_budget(37532);  // the watch with its windows up
+  int before = NSENT;
+  app_sync();  // reconciles first, then the exchange
+  CHECK(!app_get()->unconfirmed && NSENT == before + 1);
+  js_sync("plan-asleep", 7, -1);
+  CHECK(!app_get()->unconfirmed && app_has_plan() && app_get()->live == LIVE_OWN);
+  fake_heap_cap = 0;
+}
+
+TEST(reconcile_asks_only_the_stored_length) {
+  own_workout_stored();
+  fail_40k();
+  relaunch();
+  CHECK(!app_get()->unconfirmed);
+  int before = NSENT;
+  app_sync();
+  CHECK(NSENT == before + 1);
+  fail_40k_off();
+}
+
+// Send at the pairing question replays the earlier pairing's events over the new one's plan
+// (app.c, app_resolve_prompt_for): the own workout's template is read from storage then.
+TEST(own_template_rebuilt_without_40k) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(app_start());
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);  // a set waiting: the question will come up
+  relaunch();  // the Start's template is no longer in memory
+  CHECK(app_get()->live == LIVE_OWN);
+  fake_connected = true;
+  js_status(0, LINK_OK, 9);
+  CHECK(app_get()->ss.prompt);
+  fail_40k();
+  CHECK(app_resolve_prompt_for(app_prompt_dest(), true) && !app_get()->ss.prompt);
+  CHECK(app_get()->live == LIVE_OWN);
+  fail_40k_off();
+}
+
+// The rule stays (Codex brief round 1, R1): while the stored plan cannot be reconciled for want of
+// memory, no exchange starts and the stored plan is kept, so its evidence is used first once there is
+// memory (the evidence rules themselves: sim_test failed_confirm_retried_before_next_exchange,
+// failed_adoption_save_retried_before_next_exchange, discarded_start_stays_ended).
+TEST(memory_shortage_still_blocks_the_exchange_until_reconciled) {
+  own_workout_stored();
+  uint32_t ptr[2], after[2];
+  CHECK(fake_read(KEY_PLAN_PTR, ptr, sizeof ptr) == (int)sizeof ptr);
+  fail_reconcile_buffer(-1);
+  relaunch();
+  CHECK(app_get()->unconfirmed);
+  int before = NSENT;
+  for (int k = 0; k < 3; k++) fake_advance(15000);  // the 15 s syncs: each reconciles first, and can't
+  CHECK(NSENT == before && app_get()->unconfirmed);
+  CHECK(fake_read(KEY_PLAN_PTR, after, sizeof after) == (int)sizeof after && memcmp(ptr, after, sizeof ptr) == 0);
+  fail_40k_off();
+  fake_advance(15000);
+  CHECK(NSENT == before + 1 && !app_get()->unconfirmed);
+}
+
+// An own-template pointer that exists but does not read defers the reconcile (it is not "no own
+// template"); the next sync reconciles and goes out.
+TEST(unreadable_own_pointer_defers_then_reconciles) {
+  own_workout_stored();
+  fake_read_fail_key = KEY_OWN_PTR;
+  relaunch();
+  CHECK(app_get()->unconfirmed);
+  int before = NSENT;
+  app_sync();
+  CHECK(!app_get()->unconfirmed && NSENT == before + 1 && app_get()->live == LIVE_OWN);
+}
+
+// A plan arriving while the stored pointer exists but does not read is not stored over a slot that may
+// be in use (Codex brief R3): the sync says so and the ACK settles nothing.
+TEST(plan_not_stored_over_an_unreadable_pointer) {
+  paired(7, "plan-asleep");
+  uint32_t ptr[2], after[2];
+  CHECK(fake_read(KEY_PLAN_PTR, ptr, sizeof ptr) == (int)sizeof ptr);
+  app_sync();
+  phone_takes_all();
+  uint32_t b = last_exchange();
+  js_status(b, LINK_OK, 7);
+  size_t len = fixture("plan-active", BYTES);
+  rekey(BYTES, len, 7);
+  int writes = fake_writes;
+  fake_read_fail_key = KEY_PLAN_PTR;  // the store's read of the pointer fails
+  js_plan(b, BYTES, len);
+  CHECK(strcmp(app_get()->note, "Couldn't save the plan") == 0);
+  CHECK(fake_read(KEY_PLAN_PTR, after, sizeof after) == (int)sizeof after && memcmp(ptr, after, sizeof ptr) == 0);
+  CHECK(fake_writes == writes);
+}
+
+// Passes before the change too: restore_picked runs while the own template is in memory (s_own on),
+// so it never borrows; kept so the pick stays put when the sized path replaces the lent buffer.
+TEST(pick_kept_after_a_sync_short_of_40k) {
+  picked_on_7();
+  fail_40k();
+  app_sync();
+  js_sync("plan-asleep", 7, -1);
+  CHECK(app_get()->picked && strcmp(app_get()->plan->template_.name, PICK_NAME) == 0);
+  fail_40k_off();
+}
+
 // --- Review T7 R5: short of memory is not taken for "no such workout".
 
 TEST(launch_short_of_memory_reconciles_before_next_exchange) {
   paired(7, "plan-asleep");
-  fake_malloc_fail_from = CORE_PLAN_MAX;
-  fake_malloc_fails = 1;  // the launch's reconcile gets no buffer
+  fail_reconcile_buffer(1);  // the launch's reconcile gets no buffer
   relaunch();
   CHECK(app_get()->unconfirmed);
   int before = NSENT;
@@ -1890,13 +2038,11 @@ TEST(deferred_replay_touches_no_alarm) {
   rest_ready();
   CHECK(log_bench() == OB_OK);
   int32_t gen = (int32_t)SS()->rest_gen;
-  fake_malloc_fail_from = CORE_PLAN_MAX;  // the launch's replay is put off
-  fake_malloc_fails = 1;
+  fail_reconcile_buffer(1);  // the launch's replay is put off
   close_open(121000, APP_LAUNCH_WAKEUP, gen);
   CHECK(app_get()->unconfirmed);
   CHECK(alarms_live() == 1 && DOUBLE_PULSES == 0);  // whose rest it is is not known yet
-  fake_malloc_fail_from = CORE_PLAN_MAX;  // closed and opened again, still short: exit touched nothing
-  fake_malloc_fails = 1;
+  fail_reconcile_buffer(1);  // closed and opened again, still short: exit touched nothing
   close_open(1000, APP_LAUNCH_USER, 0);
   CHECK(app_get()->unconfirmed && alarms_live() == 1);
   app_sync();  // the replay done before the exchange: now the overdue rest ends, silently
@@ -2046,8 +2192,7 @@ TEST(unsaved_follow_of_another_workout_drops_the_old_alarm) {
 TEST(deferred_replay_stops_the_rest_timer_acting) {
   rest_ready();
   CHECK(log_bench() == OB_OK);
-  fake_malloc_fail_from = CORE_PLAN_MAX;  // opened again short of memory: the replay put off, and again
-  fake_malloc_fails = 1000;
+  fail_reconcile_buffer(1000);  // opened again short of memory: the replay put off, and again
   close_open(1000, APP_LAUNCH_USER, 0);
   CHECK(app_get()->unconfirmed);
   fake_advance(130000);
@@ -2065,8 +2210,7 @@ TEST(deferred_wakeup_launch_buzzes_once_replayed) {
   rest_ready();
   CHECK(log_bench() == OB_OK);
   int32_t gen = (int32_t)SS()->rest_gen;
-  fake_malloc_fail_from = CORE_PLAN_MAX;
-  fake_malloc_fails = 1;
+  fail_reconcile_buffer(1);
   close_open(121000, APP_LAUNCH_WAKEUP, gen);
   CHECK(app_get()->unconfirmed && DOUBLE_PULSES == 0);
   app_sync();
@@ -2116,8 +2260,7 @@ TEST(timer_set_before_a_deferred_replay_waits) {
   rest_ready();
   CHECK(log_bench() == OB_OK);
   app_get()->unconfirmed = true;  // as a plan whose replay is put off leaves it
-  fake_malloc_fail_from = CORE_PLAN_MAX;
-  fake_malloc_fails = 1000;
+  fail_reconcile_buffer(1000);
   fake_advance(130000);
   CHECK(core_rest_running(SS()) && SHORT_PULSES == 0 && DOUBLE_PULSES == 0);
   fake_malloc_fails = 0;
@@ -2208,8 +2351,7 @@ TEST(deferred_launch_before_the_end_buzzes_after_it) {
   rest_ready();
   CHECK(log_bench() == OB_OK);
   LOSE_ALARM_AT_BOOT = true;
-  fake_malloc_fail_from = CORE_PLAN_MAX;
-  fake_malloc_fails = 1;
+  fail_reconcile_buffer(1);
   close_open(1000, APP_LAUNCH_USER, 0);
   CHECK(app_get()->unconfirmed && core_rest_running(SS()));
   fake_now_ms = (uint64_t)SS()->rest_end * 1000 + 500;
@@ -2225,8 +2367,7 @@ TEST(rest_press_while_deferred_changes_nothing) {
   int id = alarm_one(NULL, NULL), next = NEXT_ALARM_ID;
   uint32_t end = SS()->rest_end;
   app_get()->unconfirmed = true;
-  fake_malloc_fail_from = CORE_PLAN_MAX;
-  fake_malloc_fails = 1000;
+  fail_reconcile_buffer(1000);
   CHECK(!screen_rest_up());
   CHECK(screen_rest_add(15) == SCREEN_MOVED && screen_rest_skip() == SCREEN_MOVED);
   CHECK(SS()->rest_end == end && alarm_one(NULL, NULL) == id && NEXT_ALARM_ID == next);
@@ -2238,8 +2379,7 @@ TEST(woke_flag_set_before_refresh_and_bound_to_its_workout) {
   rest_ready();
   CHECK(log_bench() == OB_OK);
   int32_t gen = (int32_t)SS()->rest_gen;
-  fake_malloc_fail_from = CORE_PLAN_MAX;
-  fake_malloc_fails = 1;
+  fail_reconcile_buffer(1);
   close_open(121000, APP_LAUNCH_WAKEUP, gen);
   WOKE_AT_REFRESH = BUZZ_REFRESH_SEEN = false;
   app_sync();
@@ -2254,8 +2394,7 @@ TEST(held_wakeup_not_replaced_by_a_stale_one) {
   CHECK(log_bench() == OB_OK);
   int32_t gen = (int32_t)SS()->rest_gen;
   app_get()->unconfirmed = true;
-  fake_malloc_fail_from = CORE_PLAN_MAX;
-  fake_malloc_fails = 1000;
+  fail_reconcile_buffer(1000);
   fake_now_ms = (uint64_t)SS()->rest_end * 1000 + 100;
   on_wakeup(1, gen);
   on_wakeup(2, gen - 1);
@@ -2271,8 +2410,7 @@ TEST(set_logged_while_deferred_touches_no_alarm) {
   rest_ready();
   int next = NEXT_ALARM_ID;
   app_get()->unconfirmed = true;
-  fake_malloc_fail_from = CORE_PLAN_MAX;
-  fake_malloc_fails = 1000;
+  fail_reconcile_buffer(1000);
   int r = log_bench();
   CHECK(alarms_live() == 0 && NEXT_ALARM_ID == next);
   fake_malloc_fails = 0;
@@ -2318,8 +2456,7 @@ TEST(launch_just_before_the_end_crossing_it_buzzes) {
 TEST(deferred_replay_done_redraws_even_if_the_sync_fails) {
   rest_ready();
   CHECK(log_bench() == OB_OK);
-  fake_malloc_fail_from = CORE_PLAN_MAX;
-  fake_malloc_fails = 1;
+  fail_reconcile_buffer(1);
   close_open(1000, APP_LAUNCH_USER, 0);
   CHECK(app_get()->unconfirmed && !screen_rest_up());
   int before = REFRESHES;
@@ -2587,7 +2724,7 @@ TEST(reconcile_publishes_phone_end) {
   CHECK(screen_set_select() == OB_OK);  // an event waiting, for the confirm to fail on
   size_t len = fixture("plan-asleep", BYTES);
   rekey(BYTES, len, 7);
-  CHECK(core_plan_store(&STORE, BYTES, len));
+  CHECK(core_plan_store(&STORE, BYTES, len, fake_there(KEY_PLAN_PTR)));
   app_get()->unconfirmed = true;
   fake_fail_key = KEY_EVENTS + app_get()->h.first % CORE_OUTBOX_MAX;
   fake_connected = true;
@@ -2605,7 +2742,7 @@ TEST(failed_reconcile_still_redraws) {
   CHECK(js_sync("plan-active", 7, -1) == 1);  // the server takes the set; the workout runs on
   size_t len = fixture("plan-asleep", BYTES);
   rekey(BYTES, len, 7);
-  CHECK(core_plan_store(&STORE, BYTES, len));
+  CHECK(core_plan_store(&STORE, BYTES, len, fake_there(KEY_PLAN_PTR)));
   app_get()->unconfirmed = true;
   fake_fail_key = KEY_EVENTS + app_get()->h.first % CORE_OUTBOX_MAX;
   int before = REFRESHES;
@@ -2721,7 +2858,7 @@ TEST(relaunch_retires_an_ended_workouts_alarm_while_unconfirmed) {
   CHECK(js_sync("plan-active", 7, -1) == 1);  // the server takes the set; the workout runs on
   size_t len = fixture("plan-asleep", BYTES);
   rekey(BYTES, len, 7);
-  CHECK(core_plan_store(&STORE, BYTES, len));  // the phone ended it: stored, not shown yet
+  CHECK(core_plan_store(&STORE, BYTES, len, fake_there(KEY_PLAN_PTR)));  // the phone ended it: stored, not shown yet
   fake_fail_key = KEY_EVENTS + app_get()->h.first % CORE_OUTBOX_MAX;
   relaunch();
   CHECK(app_get()->unconfirmed && !core_live_running(app_get()->live));
@@ -2799,7 +2936,7 @@ TEST(last_set_finish_gone_when_its_sync_swaps_the_workout) {
   all_done_but(1);
   size_t len = fixture("plan-other", BYTES);
   rekey(BYTES, len, 7);
-  CHECK(core_plan_store(&STORE, BYTES, len));
+  CHECK(core_plan_store(&STORE, BYTES, len, fake_there(KEY_PLAN_PTR)));
   app_get()->unconfirmed = true;
   sel_on(1);
   screen_set();
@@ -2935,6 +3072,13 @@ int main(void) {
   RUN(skip_and_pass_need_their_save);
   RUN(buttons_act_on_the_drawn_view);
   RUN(failed_last_session_save_same_after_relaunch);
+  RUN(budget_reconcile_and_sync_fit_a_small_plan);
+  RUN(reconcile_asks_only_the_stored_length);
+  RUN(own_template_rebuilt_without_40k);
+  RUN(pick_kept_after_a_sync_short_of_40k);
+  RUN(memory_shortage_still_blocks_the_exchange_until_reconciled);
+  RUN(unreadable_own_pointer_defers_then_reconciles);
+  RUN(plan_not_stored_over_an_unreadable_pointer);
   RUN(launch_short_of_memory_reconciles_before_next_exchange);
   RUN(own_workout_kept_when_plan_comes_short_of_memory);
   RUN(start_short_of_memory_still_starts);

@@ -61,24 +61,29 @@ static void free_buf(void) {
   s_app.link.buf = NULL;
 }
 
-// The template a watch Start was built from, as saved at that Start. `ctx` lends a CORE_PLAN_MAX
-// buffer when the caller has one free; else one is borrowed for the moment.
+// The template a watch Start was built from, as saved at that Start: from memory when it is there,
+// else read from storage into a buffer of its own length, borrowed for the moment (Task 10a: never
+// CORE_PLAN_MAX, which the watch's heap cannot spare). `ctx` is unused.
 static bool own_tmpl(const char *wid, CoreWorkout *out, void *ctx) {
+  (void)ctx;
   // the Start being recorded: its template is in memory already, no 40 KB needed (review R5)
   if (s_start_tmpl && strcmp(wid, s_start_wid) == 0) {
     if (out != s_start_tmpl) *out = *s_start_tmpl;
     return true;
   }
   if (s_own.on) return s_own.bytes && strcmp(wid, s_own.wid) == 0 && core_plan_decode_template(s_own.bytes, s_own.len, out);
-  uint8_t *buf = ctx;
-  bool borrowed = !buf;
-  if (borrowed && !(buf = malloc(CORE_PLAN_MAX))) {
-    APP_LOG(APP_LOG_LEVEL_ERROR, "no memory for the own template");
+  char stored_wid[CORE_WID_LEN];
+  uint32_t len = 0;
+  if (core_own_info(&STORE, stored_wid, &len) != 1 || len == 0 || len > CORE_PLAN_MAX) return false;
+  uint8_t *buf = malloc(len);
+  if (!buf) {
+    APP_LOG(APP_LOG_LEVEL_ERROR, "no memory for the own template: %d asked, %d free", (int)len,
+            (int)heap_bytes_free());
     return false;
   }
-  size_t n = core_own_load(&STORE, wid, buf, CORE_PLAN_MAX);
+  size_t n = core_own_load(&STORE, wid, buf, len);
   bool ok = n > 0 && core_plan_decode_template(buf, n, out);
-  if (borrowed) free(buf);
+  free(buf);
   return ok;
 }
 
@@ -112,12 +117,11 @@ static bool own_read(void) {
 // A routine picked on the watch waits in the own-template slot until Start: shown as the template
 // again over whatever the last sync's plan says is today's. Only this pairing's pick (core_own_pick).
 // A claim whose Start never got in is a pick still: read under the claim's wid, which the next Start
-// is given again, and made a pick again when that can be written (Task 7 fixes review R3). `buf`
-// lends a CORE_PLAN_MAX buffer.
-static bool restore_picked(uint8_t *buf) {
+// is given again, and made a pick again when that can be written (Task 7 fixes review R3).
+static bool restore_picked(void) {
   CorePlan *p = s_app.plan;
   char wid[CORE_WID_LEN];
-  if (!core_own_pick(&STORE, &s_app.h, wid) || !own_tmpl(wid, &p->template_, buf)) return false;
+  if (!core_own_pick(&STORE, &s_app.h, wid) || !own_tmpl(wid, &p->template_, NULL)) return false;
   if (wid[0] && !core_own_unclaim_unstarted(&STORE, &s_app.h)) APP_LOG(APP_LOG_LEVEL_WARNING, "pick still claimed");
   p->flags |= PLAN_HAS_TEMPLATE;
   return true;
@@ -137,10 +141,19 @@ void app_changed(void) {
 // Short of memory, or a Start's template unreadable: nothing is changed, and it is done again before
 // the next exchange (review R5). A pick stays picked meanwhile, so it is put back then.
 static void after_replace(const char *old, const CoreSummary *sum, int transition, uint32_t was);
+// Task 10a: the plan buffer is the stored plan's own length (core_plan_len, by the pointer rules
+// core_reconcile keeps), never CORE_PLAN_MAX: the watch's heap is fixed, so a shortage would never pass
+// and no exchange would ever start (2026-12-24). The own template is read first, since it is held
+// across the overlay; the plan's buffer is taken last and given back first.
 static bool reconcile(void) {
-  uint8_t *buf = malloc(CORE_PLAN_MAX);
-  if (!buf || !own_read()) {
-    free(buf);
+  bool stored = persist_exists(KEY_PLAN_PTR);
+  uint32_t len = 0;
+  bool has_len = core_plan_len(&STORE, stored, &len) == 1;  // -1 (unread) and 0 (none): no buffer;
+  // core_reconcile then defers (unread, or a pointer longer than no buffer) or reads no plan
+  uint8_t *buf = NULL;
+  if (!own_read() || (has_len && !(buf = malloc(len)))) {
+    if (has_len && !buf)
+      APP_LOG(APP_LOG_LEVEL_WARNING, "reconcile: no memory, %d asked, %d free", (int)len, (int)heap_bytes_free());
     own_drop();
     s_app.unconfirmed = true;
     return false;
@@ -153,12 +166,12 @@ static bool reconcile(void) {
     sum = core_summary(&s_app.plan->workout, now_s(NULL), &s_app.ss);
   }
   uint32_t was = s_app.ss.wid_hash;
-  bool ok = core_reconcile(&STORE, &s_app.h, &s_app.ss, s_app.plan, &s_app.live, buf, CORE_PLAN_MAX, own_tmpl, buf,
-                           persist_exists(KEY_PLAN_PTR));
+  bool ok = core_reconcile(&STORE, &s_app.h, &s_app.ss, s_app.plan, &s_app.live, buf, buf ? len : 0, own_tmpl, NULL,
+                           stored);
   s_app.unconfirmed = !ok;
   after_replace(old, &sum, core_plan_transition(old, s_app.plan, s_app.live, &s_app.ss), was);
   // the stored plan's template is today's: a pick waiting for Start goes back over it (review R2)
-  if (s_app.picked) s_app.picked = !core_live_running(s_app.live) && restore_picked(buf);
+  if (s_app.picked) s_app.picked = !core_live_running(s_app.live) && restore_picked();
   own_drop();
   free(buf);
   return ok;
@@ -472,7 +485,7 @@ int app_init(void) {
 #ifdef OG_DEMO
   // The demo plan (snap-active, pairing 7) when no plan is stored: the screens without a phone. (A
   // load into a small probe always failed for a real plan, so it overwrote one: Task 7 review N.)
-  if (!persist_exists(KEY_PLAN_PTR) && core_plan_store(&STORE, DEMO_PLAN, sizeof DEMO_PLAN))
+  if (!persist_exists(KEY_PLAN_PTR) && core_plan_store(&STORE, DEMO_PLAN, sizeof DEMO_PLAN, false))
     core_pair_heard(&STORE, &s_app.h, &s_app.ss, 7);
 #endif
   s_app.picked = true;  // a pick from before the close, if there is one: reconcile puts it back
@@ -821,7 +834,8 @@ void app_on_plan(void) {
         ended = core_summary(&p->workout, now_s(NULL), &s_app.ss);
       }
       // checked whole, then stored
-      if (!core_plan_decode(l->buf, l->len, NULL) || !core_plan_store(&STORE, l->buf, l->len)) {
+      if (!core_plan_decode(l->buf, l->len, NULL) ||
+          !core_plan_store(&STORE, l->buf, l->len, persist_exists(KEY_PLAN_PTR))) {
         free_buf();
         note("Couldn't save the plan");
         return;  // no plan_ok: the ACK settles nothing
@@ -848,7 +862,7 @@ void app_on_plan(void) {
       // 0: a plan comes only after the stored one is reconciled (begin), so the session's workout is the
       // one in memory, retired by name (`old`) when it ended
       after_replace(old, &ended, s_app.transition, 0);
-      if (s_app.picked) s_app.picked = restore_picked(NULL);
+      if (s_app.picked) s_app.picked = restore_picked();
       own_drop();
       l->plan_ok = true;
       app_rest_follow();
