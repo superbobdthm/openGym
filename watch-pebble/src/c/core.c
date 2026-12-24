@@ -926,7 +926,7 @@ bool core_session_load(const CorePersist *p, CoreSession *ss) {
   ss->prompt = 0;  // the pairing question is gone (Task 10b): a session an older build saved with it open
   if (n != (int)sizeof buf) {  // an older size: no watched slot, nothing skipped (10c)
     ss->blk_pos = ss->blk_since = ss->blk_launch = ss->launches = 0;
-    ss->skipped_n = 0;
+    ss->skipped_n = 0;  // skip_gen: past an older size, zero (the buffer above)
   }
   return true;
 }
@@ -945,6 +945,7 @@ void core_session_for(CoreSession *ss, const char *live_wid) {
   ss->blk_launch = keep.blk_launch;
   ss->launches = keep.launches;
   ss->skipped_n = keep.skipped_n;
+  ss->skip_gen = keep.skip_gen;
   ss->rest_gen = keep.rest_gen;
   ss->wakeup_id = keep.wakeup_id;  // the app cancels the old rest's wakeup with it
   memcpy(ss->finished, keep.finished, sizeof ss->finished);
@@ -1300,6 +1301,7 @@ static bool tomb_write(const CorePersist *p, CoreOutboxHeader *h, CoreSession *s
   }
   if (ss->blk_since && ss->blk_pos == pos) watch_clear(ss);
   if (ss->skipped_n < 99) ss->skipped_n++;
+  ss->skip_gen++;
   core_session_save(p, ss);  // the note's count (best effort: a failed save may not show it)
   return true;
 }
@@ -1342,17 +1344,19 @@ int core_blocked_check(const CorePersist *p, CoreOutboxHeader *h, CoreSession *s
     }
     *h = nh;
   }
+  bool stuck = false;  // a tombstone at the front whose header write failed: known, not read again (r2 R4)
   if (h->sent < h->end) {
-    int r = read_record(p, h, h->sent, &e);
+    uint32_t front = h->sent;
+    int r = read_record(p, h, front, &e);
     if (r == REC_INVALID) {
-      if (tomb_write(p, h, ss, h->sent)) skipped = true, save = false;
+      if (tomb_write(p, h, ss, front)) skipped = true, save = false, stuck = h->sent == front;
     } else if (r == REC_FAIL) {
-      save = block_seen(ss, h->sent, now) || save;
-      if (block_due(ss, h->sent, now) && tomb_write(p, h, ss, h->sent)) skipped = true, save = false;
+      save = block_seen(ss, front, now) || save;
+      if (block_due(ss, front, now) && tomb_write(p, h, ss, front)) skipped = true, save = false, stuck = h->sent == front;
     }
   }
   if (save) core_session_save(p, ss);
-  bool held = h->sent < h->end && read_record(p, h, h->sent, &e) == REC_TOMB;  // its header write failed
+  bool held = stuck || (h->sent < h->end && read_record(p, h, h->sent, &e) == REC_TOMB);  // its header write failed
   return (skipped ? BLK_SKIPPED : 0) | (held ? BLK_HOLD : 0);
 }
 
@@ -1376,21 +1380,26 @@ int core_pair_heard_at(const CorePersist *p, CoreOutboxHeader *h, CoreSession *s
     return PAIR_SAME;
   }
   CoreEvent e;
-  // First every unreadable record: one that has persisted gets its tombstone (the skip, so the next
-  // one can be watched: 10c code R1); one that has not refuses the re-pair, watched for the next try.
   if (core_block_settle(ss)) core_session_save(p, ss);
+  // One pass, each record read once (a second read could fail where the first worked: 10c code r2
+  // R1). An unreadable record that has persisted gets its tombstone (the skip, so the next one can be
+  // watched: 10c code R1); one that has not refuses the re-pair, watched for the next try. Every end
+  // that read goes into `ns`'s ring; a tombstone's save may store some of them early, true either way.
+  CoreSession ns = *ss;
   for (uint32_t pos = h->first; pos < h->end; pos++) {
-    if (read_record(p, h, pos, &e) != REC_FAIL) continue;
-    if (block_due(ss, pos, now)) {
-      if (!tomb_write(p, h, ss, pos)) return PAIR_FAIL;
+    int r = read_record(p, h, pos, &e);
+    if (r == REC_OK && ends(e.type) && !core_is_ended(&ns, NULL, e.wid)) core_mark_finished(&ns, e.wid);
+    if (r != REC_FAIL) continue;
+    if (block_due(&ns, pos, now)) {
+      bool ok = tomb_write(p, h, &ns, pos);
+      *ss = ns;
+      if (!ok) return PAIR_FAIL;
       continue;
     }
-    if (block_seen(ss, pos, now)) core_session_save(p, ss);
+    if (block_seen(&ns, pos, now)) core_session_save(p, &ns);
+    *ss = ns;
     return PAIR_FAIL;
   }
-  CoreSession ns = *ss;
-  for (uint32_t pos = h->first; pos < h->end; pos++)
-    if (read_ok(p, h, pos, &e) && ends(e.type) && !core_is_ended(&ns, NULL, e.wid)) core_mark_finished(&ns, e.wid);
   ns.blk_since = 0;  // nothing unreadable is left in the window, which goes with the re-pair
   core_rest_clear(&ns, 0);
   ns.prompt = 0;

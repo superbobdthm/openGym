@@ -78,6 +78,7 @@ void fmt_waiting(char *buf, size_t n) {
     if (a->ss.skipped_n == 1) snprintf(buf, n, "%s", fmt_str(S_SKIPPED_ONE));
     else snprintf(buf, n, fmt_str(S_SKIPPED), (int)a->ss.skipped_n);
     a->skip_drawn = a->ss.skipped_n;
+    a->skip_drawn_gen = a->ss.skip_gen;
     return;
   }
   if (a->unsent_sets == 1) snprintf(buf, n, "%s", fmt_str(S_WAITING_ONE));

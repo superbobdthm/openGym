@@ -158,6 +158,7 @@ static void after_replace(const char *old, const CoreSummary *sum, int transitio
 // core_reconcile keeps), never CORE_PLAN_MAX: the watch's heap is fixed, so a shortage would never pass
 // and no exchange would ever start (2026-12-24). The own template is read first, since it is held
 // across the overlay; the plan's buffer is taken last and given back first.
+static bool s_quiet_end;  // a skip's reconcile under way: a vanished workout shows no summary (after_skip)
 static bool reconcile(void) {
   bool stored = persist_exists(KEY_PLAN_PTR);
   uint32_t len = 0;
@@ -191,6 +192,7 @@ static bool reconcile(void) {
                            stored);
   s_app.unconfirmed = !ok;
   after_replace(old, &sum, core_plan_transition(old, s_app.plan, s_app.live, &s_app.ss), was);
+  if (ok) s_quiet_end = false;  // a skip's reconcile done, however many tries it took (10c code r2 R5)
   // the stored plan's template is today's: a pick waiting for Start goes back over it (review R2)
   if (s_app.picked) s_app.picked = !core_live_running(s_app.live) && restore_picked();
   own_drop();
@@ -203,12 +205,11 @@ static bool reconcile(void) {
 // the step that skipped it did next.
 // No summary comes of it: a vanished own workout was not ended on the phone (10c code R5). False when
 // the reconcile could not be done: no exchange then (code R6), it is done first next time.
-static bool s_quiet_end;
+// Kept until a reconcile is done: a failed one is retried before the next exchange (r2 R5).
 static bool after_skip(void) {
   APP_LOG(APP_LOG_LEVEL_WARNING, "a record that could not go was skipped (%d)", (int)s_app.ss.skipped_n);
   s_quiet_end = true;
   bool ok = reconcile();
-  s_quiet_end = false;
   if (!ok) APP_LOG(APP_LOG_LEVEL_WARNING, "after a skip: confirm again before the next exchange");
   app_rest_follow();
   app_changed();
@@ -512,7 +513,7 @@ int app_init(void) {
   // the launch's time, before any of its work: a rest still running now is not ended silently by the
   // launch's check, even if that work takes it past its end (review T9 round 3)
   s_launch_at = now_s(NULL);
-  s_closing = s_hr_resting = false;  // a launch (the statics of a close on the computer's tests too)
+  s_closing = s_hr_resting = s_quiet_end = false;  // a launch (the statics of a close on the computer's tests too)
   hr_init();  // a sample period the last run left on is given back at the first look (Task 11 review R4)
   if (!store_init()) return APP_NO_STORAGE;
   // PEBBLE: malloc'd, not a global: a 38 KB global would be counted against the app's size at load.
@@ -848,9 +849,9 @@ void app_on_pair(uint32_t pair) {
     s_rest_timer = NULL;
   }
   // Another pairing drops what the watch had not sent (Doug 2026-12-24: "Always drop them"; no question).
-  uint8_t skipped = s_app.ss.skipped_n;
+  uint8_t skipped = s_app.ss.skip_gen;  // not the note's count, which stops at 99 (r2 R7)
   int r = core_pair_heard_at(&STORE, &s_app.h, &s_app.ss, pair, now_s(NULL));
-  if (r != PAIR_ADOPTED && s_app.ss.skipped_n != skipped) after_skip();  // it skipped, then refused (10c)
+  if (r != PAIR_ADOPTED && s_app.ss.skip_gen != skipped) after_skip();  // it skipped, then refused (10c)
   if (r == PAIR_FAIL) app_changed();  // the next status tries again
   if (r != PAIR_ADOPTED) return;
   // The old account's plan, own workout and events are not this one's: the overlay of a plan of another
@@ -978,7 +979,8 @@ void app_on_ack(const char *csv) {
   // the skip note was on screen and a sync has completed since: what it said is told; a skip since
   // then still waits to be shown (Task 10c code R7)
   if (s_app.skip_drawn && s_app.ss.skipped_n) {
-    s_app.ss.skipped_n = s_app.ss.skipped_n > s_app.skip_drawn ? s_app.ss.skipped_n - s_app.skip_drawn : 0;
+    uint8_t since = (uint8_t)(s_app.ss.skip_gen - s_app.skip_drawn_gen);  // skips after the draw (r2 R7)
+    s_app.ss.skipped_n = since > 99 ? 99 : since;
     if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "skip note not cleared");
   }
   s_app.skip_drawn = 0;

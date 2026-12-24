@@ -395,8 +395,10 @@ Discard among them goes into the session's ended ring and the old pairing's rest
 session save; an event that does not read refuses the re-pair until it reads, or until it has
 persisted by the blocked-record rule (Blocked records), when it is skipped first. The watch cancels its
 alarm and rest timer and any exchange in flight as soon as it hears the new number, so a re-pair that
-then fails (an event that does not read, or a write that fails) has silenced the current rest too
-(accepted, 2026-12-24). Accepted events, the plan
+then fails (an event that does not read, or a write that fails) may silence the current rest too
+(accepted, 2026-12-24). The rest itself stays in the session while the old pairing is still the
+watch's, so the next settle of the rest (the next plan; the reconcile after a skip the attempt made)
+can arm its alarm again; that is allowed, not required. Accepted events, the plan
 and any own workout of the old pairing are dropped (that account has them) and the watch says
 "Paired. Syncing..." and waits for the new account's plan. The watch tells JS
 the pairing of every batch, and JS posts nothing for another pairing. JS drops the answer of an

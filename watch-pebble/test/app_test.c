@@ -1233,6 +1233,41 @@ TEST(skip_with_failed_reconcile_holds_the_exchange) {
   CHECK(!app_get()->unconfirmed && NSENT == before + 1);
 }
 
+// 10c code r2 R5: the reconcile after a skipped Start fails; its retry still shows no summary.
+TEST(skip_reconcile_retried_shows_no_summary) {
+  paired(7, "plan-asleep");
+  fake_connected = false;
+  CHECK(app_start());
+  CHECK(app_get()->live == LIVE_OWN);
+  make_front_invalid();
+  fake_connected = true;
+  fail_reconcile_buffer(1);
+  app_sync();  // skipped; its reconcile gets no buffer
+  CHECK(app_get()->ss.skipped_n == 1 && app_get()->unconfirmed);
+  fail_40k_off();
+  app_sync();  // the retry
+  CHECK(!app_get()->unconfirmed && !core_live_running(app_get()->live));
+  CHECK(screen_summary() == NULL);  // not "Ended on your phone"
+}
+
+// 10c code r2 R7: the note's count is full (99); a skip after the note was drawn still waits.
+TEST(skip_after_a_full_note_waits_its_turn) {
+  paired(7, "plan-active");
+  fake_connected = false;
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  app_get()->ss.skipped_n = 99;  // many told nowhere yet
+  CHECK(app_save_session());
+  char line[48];
+  fmt_waiting(line, sizeof line);  // drawn: 99
+  make_front_invalid();
+  fake_connected = true;
+  app_sync();  // one more skipped after the draw
+  js_sync("plan-active", 7, -1);  // a sync completes
+  CHECK(app_get()->ss.skipped_n >= 1);  // the new one is still to tell
+}
+
 // A tombstone left at the front by a failed header write: no exchange until it is drained (code R4).
 TEST(front_tombstone_holds_the_exchange) {
   paired(7, "plan-active");
@@ -3519,6 +3554,8 @@ int main(void) {
   RUN(skip_note_shown_and_cleared);
   RUN(skip_reworks_live_workout);
   RUN(skip_with_failed_reconcile_holds_the_exchange);
+  RUN(skip_reconcile_retried_shows_no_summary);
+  RUN(skip_after_a_full_note_waits_its_turn);
   RUN(front_tombstone_holds_the_exchange);
   RUN(skip_after_the_note_waits_its_turn);
   RUN(watch_end_saved_soon);

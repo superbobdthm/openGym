@@ -1392,6 +1392,20 @@ TEST(watched_below_sent_checked_at_sync_start) {
   CHECK(S.blk_pos == 1);
 }
 
+// 10c code r2 R4: tombstone written, header not, and the slot then fails to read: still held.
+TEST(skip_held_when_the_tombstone_then_fails_to_read) {
+  blk_new();
+  add_set(0, 0);
+  add_set(0, 1);
+  make_invalid(0);
+  fake_fail_key = KEY_OUTBOX;
+  fake_read_fail_key = (int)slot(0);
+  fake_read_fail_skip = 2;  // the check's own two reads work (the drain, the front); the one after the tombstone fails
+  CHECK(core_blocked_check(FP, &H, &S, 110) == (BLK_SKIPPED | BLK_HOLD));
+  fake_read_fail_key = -1;
+  CHECK(rec(0) == REC_TOMB && H.sent == 0);
+}
+
 TEST(skip_cut_at_every_write) {
   blk_new();
   add_set(0, 0);
@@ -1475,10 +1489,27 @@ TEST(repair_with_two_unreadable) {
   CHECK(core_pair_heard_at(FP, &H, &S, 9, 1650) == PAIR_FAIL);
   CHECK(core_pair_heard_at(FP, &H, &S, 9, 1770) == PAIR_FAIL);  // B skipped, C now watched
   CHECK(rec(1) == REC_TOMB && S.blk_pos == 2 && S.skipped_n == 1);
+  CHECK(S.skip_gen == 1);
   blk_restart();
   CHECK(core_pair_heard_at(FP, &H, &S, 9, 2400) == PAIR_FAIL);
   CHECK(core_pair_heard_at(FP, &H, &S, 9, 2520) == PAIR_ADOPTED);
   CHECK(H.pair == 9 && H.sent == H.end && !S.blk_since);
+}
+
+// 10c code r2 R7: the note's count stops at 99, the skip counter goes on (wrapping), so a skip is
+// always seen (a re-pair that skipped, then refused; a skip after the note was drawn).
+TEST(skip_counter_goes_on_past_a_full_note) {
+  blk_new();
+  add_set(0, 0);
+  add_set(0, 1);
+  make_invalid(0);
+  make_invalid(1);
+  S.skipped_n = 99;
+  S.skip_gen = 255;
+  CHECK(core_blocked_check(FP, &H, &S, 100) & BLK_SKIPPED);
+  CHECK(S.skipped_n == 99 && S.skip_gen == 0);
+  CoreSession ls;
+  CHECK(core_session_load(FP, &ls) && ls.skip_gen == 0);
 }
 
 TEST(readers_pass_invalid_and_tombstones) {
@@ -1510,15 +1541,17 @@ TEST(watch_survives_session_for_and_old_sizes) {
   S.blk_launch = 2;
   S.launches = 3;
   S.skipped_n = 1;
+  S.skip_gen = 7;
   S.wid_hash = core_fnv("w1");
   core_session_for(&S, "w2");  // another workout: the session starts over, these stay
   CHECK(S.blk_pos == 4 && S.blk_since == 1000 && S.blk_launch == 2 && S.launches == 3 && S.skipped_n == 1);
+  CHECK(S.skip_gen == 7);
   uint8_t buf[1 + sizeof S];
   memset(buf, 0xee, sizeof buf);  // a session of the size before 10c: the new fields read as none
   buf[0] = 1;
   CHECK(fake_write(KEY_SESSION, buf, 1 + CORE_SESSION_V2));
   CoreSession d;
-  CHECK(core_session_load(FP, &d) && !d.blk_since && !d.blk_pos && !d.launches && !d.skipped_n);
+  CHECK(core_session_load(FP, &d) && !d.blk_since && !d.blk_pos && !d.launches && !d.skipped_n && !d.skip_gen);
 }
 
 // --- Task 10b (Doug 2026-12-24: "Always drop them"): a re-pair drops what the watch had not sent.
@@ -1583,6 +1616,25 @@ TEST(repair_refuses_an_unreadable_event) {
   CHECK(core_outbox_load(FP, &d) && d.pair == 7 && d.sent == 0 && d.end == 2 && H.pair == 7);
   CHECK(S.blk_since && S.blk_pos == 1);  // the slot is watched for the next try (10c)
   CHECK(core_pair_heard(FP, &H, &S, 9) == PAIR_ADOPTED);  // read again later: it goes
+}
+
+// 10c code r2 R1: a Finish that reads once and then fails is not dropped without its ring entry.
+TEST(repair_finish_failing_on_a_second_read_is_kept) {
+  for (int skip = 0; skip <= 3; skip++) {
+    ob_new();
+    memset(&S, 0, sizeof S);
+    add_set(0, 0);
+    add_ev(EV_FINISH, "w1", NULL, 0, 0, 0, 2);
+    fake_read_fail_key = (int)(KEY_EVENTS + 1 % CORE_OUTBOX_MAX);
+    fake_read_fail_skip = skip;  // the read that fails: the first, the second, ...
+    int r = core_pair_heard(FP, &H, &S, 9);
+    fake_read_fail_key = -1;
+    CoreOutboxHeader d;
+    CoreSession ls;
+    CHECK(core_outbox_load(FP, &d) && core_session_load(FP, &ls));
+    if (r == PAIR_ADOPTED) CHECK(d.pair == 9 && core_is_ended(&ls, NULL, "w1") && core_is_ended(&S, NULL, "w1"));
+    else CHECK(r == PAIR_FAIL && d.pair == 7 && d.end == 2);
+  }
 }
 
 // A session saved by an older build with the pairing question open loads without it.
@@ -2831,15 +2883,18 @@ int main(void) {
   RUN(lowest_blocked_is_watched);
   RUN(watched_below_sent_checked_at_sync_start);
   RUN(skip_cut_at_every_write);
+  RUN(skip_held_when_the_tombstone_then_fails_to_read);
   RUN(skip_keeps_positions_and_settle);
   RUN(repeat_id_in_one_batch_waits_for_the_next);
   RUN(repair_with_valid_then_unreadable);
   RUN(repair_with_two_unreadable);
+  RUN(skip_counter_goes_on_past_a_full_note);
   RUN(readers_pass_invalid_and_tombstones);
   RUN(watch_survives_session_for_and_old_sizes);
   RUN(repair_drops_unsent_events);
   RUN(repair_saves_the_ended_ring_first);
   RUN(repair_refuses_an_unreadable_event);
+  RUN(repair_finish_failing_on_a_second_read_is_kept);
   RUN(session_prompt_byte_ignored_on_load);
   RUN(end_event_ends_only_its_workout);
   RUN(ended_workout_not_revived);

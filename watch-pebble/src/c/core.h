@@ -130,6 +130,9 @@ typedef struct {
   // in which launch; the launch count; records skipped and not yet told. 0 in an older session.
   uint32_t blk_pos, blk_since, blk_launch, launches;
   uint8_t skipped_n;
+  // every skip, wrapping (the note's count stops at 99, this never does): a skip is always seen, by the
+  // re-pair and by the note's clearing (10c code r2 R7). In what was the struct's padding: same size.
+  uint8_t skip_gen;
 } CoreSession;
 #define CORE_SESSION_V1 208u  // the size before sel_seq: still loaded
 #define CORE_SESSION_V2 216u  // the size before the watched slot (Task 10c): still loaded
