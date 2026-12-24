@@ -12,5 +12,8 @@ npm test          # node, C (host compiler) and the page consumer (needs `cd ../
 pebble build      # build/watch-pebble.pbw
 ```
 
-`core.c` never includes `pebble.h`: everything that decides what the watch shows, keeps or sends is
-there and tested on the computer. Every Pebble-specific idea carries a `PEBBLE:` comment.
+`core.c` never includes `pebble.h`: the outbox, the session, plan decoding, the live workout and the
+rest rules are there, tested on the computer. `screen.c` decides what each screen shows and what a
+press does, `app.c` keeps the state, storage and the exchange with the phone together; both are tested
+on the computer too, over a stand-in `pebble.h`. Every Pebble-specific idea carries a `PEBBLE:`
+comment.

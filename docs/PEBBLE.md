@@ -17,12 +17,14 @@ it.
   menu: skip the set, finish, discard. Holds count up and log the seconds. Cardio is logged on the
   phone. Touch works too: tap a box, tap a row.
 - **The rest**: a countdown, a draining bar, the next set. Up adds 15 s, Down takes 15 s away, Select
-  skips. A short buzz 10 s before the end, a double buzz at the end (following openGym's rest haptics
-  setting). The rest keeps its alarm when you leave the app, and a rest paused or changed on the phone
-  is followed.
-- **Heart rate**: the watch's sensor is read every 5 seconds while a workout runs. Each set carries
-  its average and max; the summary shows the workout's. With openGym's "show heart rate" on, Set and
-  Rest show the live reading ("132 bpm").
+  skips. A double buzz at the end (following openGym's rest haptics setting), and with the app open a
+  short buzz 10 s before it. When you leave the app the rest keeps an alarm that opens the app at its
+  end (if the watch could not schedule one, Rest says "No alarm outside the app"). A rest paused or
+  changed on the phone is followed; a change made on the watch stays on the watch.
+- **Heart rate**: while a workout runs and the app is open, the watch's sensor is read every 5
+  seconds. Each set carries its average and max; the summary shows the workout's. With openGym's
+  "show heart rate" on, Set and Rest show the live reading ("132 bpm"). Sampling stops when the app
+  closes.
 - **The end**: Finish opens on its own after the last set. The summary shows time, sets, volume,
   heart rate and PRs; "Ended on your phone" when the phone finished it.
 - **Offline**: with the phone out of reach, the watch keeps logging; every set waits on the watch
@@ -53,16 +55,21 @@ watch (C)  --AppMessages: events-->  PebbleKit JS  --POST /api/watch/box-->  you
 | `watch-pebble/src/pkjs/` | Pebble app | the phone half: pairing page, forwarding, the plan made from the snapshot |
 | `api/watch-relay.js` | server | pairing codes, watch tokens, the mailbox (shared with Zepp OS) |
 
-The watch keeps everything that matters: what you logged (the outbox, up to 320 events), the plan it
-last got, and the workout in progress. The phone half keeps only the server address, the token and a
-pairing number. One exchange: the watch sends its unsent events, the phone half posts them, the server
+The watch keeps everything that matters: what you logged (the outbox, up to 600 events; a set is
+refused once only 4 slots are left, kept for a Finish or Discard), the plan it last got (up to 16
+routines), and the workout in progress. The phone half keeps only the server address, the token and a
+pairing number, and your account's name for the settings page. One exchange: the watch sends its unsent events, the phone half posts them, the server
 answers with what it took and the page's latest snapshot, and the phone half turns that into a compact
-plan for the watch. The watch syncs every 15 seconds while the app is open and right after a set.
+plan for the watch. The watch tries a sync every 15 seconds while the app is open and right after a
+set; that is how often it asks, not a promise of when the server has it.
 
 ## Installing it for yourself
 
-1. On a computer with this repository: install the Pebble SDK (`uv tool install pebble-tool --python 3.13`), then
-   `cd watch-pebble && pebble build`. The package is `build/watch-pebble.pbw`.
+Your openGym server must be 1.4.4 or later (the version that brought the watch relay).
+
+1. On a computer with this repository and Node.js (`npm` on the PATH; the build runs it): install the
+   Pebble SDK (`uv tool install pebble-tool --python 3.13`), then `cd watch-pebble && pebble build`.
+   The package is `build/watch-pebble.pbw`.
 2. Install it: `pebble login`, turn on **Developer Connection** in the Pebble app on your phone, then
    `pebble install --cloudpebble` (or open the `.pbw` on the phone with the Pebble app).
 3. Pair it: in openGym, **Settings → Watches → Zepp OS watch → Pair a watch** (the relay screen is
@@ -78,7 +85,7 @@ Pebble app lost its storage therefore loses a workout logged offline and not yet
 
 ```bash
 cd frontend && npm ci          # once: the phone page's own test runner, used for one test here
-cd watch-pebble
+cd ../watch-pebble
 npm test                       # node tests (phone half), C tests on the computer, the page consumer
 pebble build                   # build/watch-pebble.pbw
 node scripts/fixtures.mjs && OG_DEMO=1 pebble build   # a build with a demo workout, for the emulator
@@ -96,8 +103,9 @@ phone half's to the same rules.
 - **A server is needed**, and the openGym page on the phone (or a browser) must be open and signed in
   to apply what the watch sent. Any signed-in openGym page in front takes the watch's events, so an
   open browser tab can take them instead of the phone.
-- **Not instant**: up to 15 seconds each way while both apps are open. While the watch app is closed
-  nothing syncs (PebbleKit JS runs only while it is open); what it logged waits on the watch.
+- **Not instant**: the watch asks every 15 seconds while both apps are open, and the page applies
+  what it finds on its own schedule. While the watch app is closed nothing syncs (PebbleKit JS runs
+  only while it is open); what it logged waits on the watch.
 - **Checked on Android only.** iPhone is not ruled out, but not checked: whether PebbleKit JS keeps
   running with the phone locked, whether its storage lasts, whether the settings page opens.
 - **Pebble Time 2 only** (`emery`), English only, no store listing.
@@ -107,14 +115,35 @@ phone half's to the same rules.
   phone only, and the watch says how many); a workout too big for the relay's 64 KB snapshot is not
   stored, so the watch keeps the last one.
 - **Cardio** is logged on the phone. A timed hold done per side shows as two holds.
-- **Heart rate** is read every 5 seconds: a very short set may have no reading.
+- **Heart rate** is read every 5 seconds, only with the app open: a very short set may have no
+  reading, and a set in progress when the app closes loses the readings it had (the workout's totals
+  so far are kept).
+- **Re-pairing while a rest runs** may silence that rest's alarm if the re-pair then fails (a storage
+  fault); the next sync can bring it back.
 - **A stored record that can never be sent, or that storage can no longer read, is skipped** (the
   watch says "1 item couldn't be read, skipped"); an unreadable one only after it has failed for
-  10 minutes across a restart. Only a storage fault or a bug makes one.
+  10 minutes, across a restart of the app, and for 2 minutes since that restart. Only a storage
+  fault or a bug makes one. What it was is then missing in openGym: a skipped set is not logged; after
+  a skipped Start the phone holds that workout's later sets for up to 48 hours, then drops them; after a skipped Finish
+  or Discard the workout keeps running in openGym until you end it there.
 - **A Start the phone has already moved past** (more than 80 of the page's applied ids later) can stay
   shown as running on the watch; Discard on the watch clears it.
-- The phone's own rules apply once the server has an event: it expires after 14 days if the page never
-  collects it; unpairing the last watch deletes the mailbox; and the rest of the spec's
+- The phone's own rules apply once the server has an event, as for every openGym watch:
+  - it expires after 14 days if the page never collects it; unpairing the last watch deletes the
+    mailbox;
+  - sets logged for a workout the phone discarded are dropped, and the phone may refuse a watch
+    Finish when it logged past it (that workout then keeps running on the phone);
+  - after a lost reply a set can be applied twice, and a set unticked on the phone can come back,
+    where the page cannot match it by its id any more;
+  - a weight logged before that exercise's kg/lb setting changed is read in the new unit, and a
+    workout started from a routine edited before the phone saw the start is built from the edited
+    routine;
+  - long set ids (16 to 40 characters, from imports) are matched by position, and routine ids that
+    are plain numbers (a restored backup) do not start correctly;
+  - with openGym in a browser on another device, the clocks may differ and a rest change there may
+    be ignored.
+
+  The full list is the spec's
   [Accepted limitations](dev/PEBBLE_WATCH.md#accepted-limitations-the-owner-2026-12-10-after-codex-round-1).
 
 ## How a Pebble app works (reading order)
@@ -130,8 +159,10 @@ The code carries `PEBBLE:` comments at each Pebble-specific idea. Read them in t
    app, kept across launches and updates; a value is at most 256 bytes, and a key that does not read
    looks the same as a key that is not there, so the code asks `persist_exists` to tell them apart.
 4. **Memory** (`app.c`): about 128 KB holds the code and everything else; the code and the 38 KB plan
-   leave under 40 KB, so nothing larger than what is stored is ever asked for (a fixed 40 KB request
-   once kept the watch from syncing at all, and a shortage on the watch never passes by itself).
+   leave under 40 KB. Replaying the stored plan asks for exactly its stored length (a fixed 40 KB
+   request once kept the watch from syncing at all, and a shortage on the watch never passes by
+   itself); a plan arriving from the phone is gathered in whole 2,000-byte parts, so that buffer can be
+   a little larger than the plan.
 5. **Time and timers** (`app.c`, `ui_rest.c`): `time_ms` for the clock; an AppTimer's delay is 32-bit
    milliseconds, so the rest timer looks again hourly; the countdown redraws by an AppTimer.
 6. **Wakeups**: a rest's alarm is a Wakeup, which can open the closed app at the rest's end.

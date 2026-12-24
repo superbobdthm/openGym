@@ -320,9 +320,16 @@ for a distance row, and the Zepp app does the same.
 
 While a workout runs (own or the phone's, with the app open), ask for a reading every 5 seconds
 (`health_service_set_heart_rate_sample_period`; the owner's choice, 2026-12-24, over 1 s: a short set
-may get few readings or none) and collect `HealthMetricHeartRateBPM` readings per set (from the set
-screen's start or the last rest's end to Done). A set's readings go into the workout's totals only
-once its event is recorded; a refused log keeps them for the retry. With openGym's "show heart rate"
+may get few readings or none) and collect `HealthMetricHeartRateBPM` readings per set. A set's
+readings start when sampling starts, when the last set is logged, skipped or passed, and when a rest
+ends however it ends (run out, Select, Down, on the phone), and run to Done (Task 11 code review R2).
+The set's readings are copied before its event is recorded, so the event and the totals agree even if
+a rest runs out during the save (R3); they go into the workout's totals only once the event is
+recorded; a refused log keeps them for the retry. A refused subscription is not sampling (tried
+again at the next look) and asks no faster period; a refused reset of the period is tried again, and
+every launch with no workout running sets it back, in case the last run could not (R4). Sampling
+stays off while the app closes (R1). Full totals (65,535 readings) leave a set out of the average
+whole rather than saturate. With openGym's "show heart rate"
 on, Set shows the last reading at the right of its top line and Rest under the countdown ("132 bpm",
 text only: the fonts have no heart glyph); a new reading only redraws, it is not part of what a press
 acts on. Average (rounded) and max go with the set (`HRA`, `HRM`), as the Zepp `hrOf` does
