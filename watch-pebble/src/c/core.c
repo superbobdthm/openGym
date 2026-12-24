@@ -409,6 +409,13 @@ bool core_hr_result(const CoreHr *h, int *avg, int *max) {
   return true;
 }
 
+void core_hr_merge(CoreSession *ss, const CoreHr *h) {
+  if (!h->n) return;
+  ss->hr_n = (uint32_t)ss->hr_n + h->n > UINT16_MAX ? UINT16_MAX : (uint16_t)(ss->hr_n + h->n);
+  ss->hr_sum = (uint64_t)ss->hr_sum + h->sum > UINT32_MAX ? UINT32_MAX : ss->hr_sum + h->sum;
+  if (h->max > ss->hr_max) ss->hr_max = (uint8_t)(h->max > 255 ? 255 : h->max);
+}
+
 // --- The plan decoder (Task 4) ------------------------------------------------------------------
 //
 // Reads the bytes src/pkjs/plan.js makes; the layout is written out at the top of that file. Every

@@ -124,10 +124,17 @@ static void count_waiting(void) {
 }
 
 static bool session_save(void);
+// Task 11: the heart-rate sensor sampled while a workout is live (own or the phone's), not otherwise.
+static void hr_follow(void) {
+  bool live = s_app.plan && core_live_running(s_app.live);
+  if (live && !hr_workout_on()) hr_workout_start();
+  else if (!live && hr_workout_on()) hr_workout_stop();
+}
 void app_changed(void) {
   count_waiting();
   // the watched outbox slot read well (the counts read it too): the watch ends now, saved (10c code R2)
   if (core_block_settle(&s_app.ss) && !session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "watch end not saved");
+  hr_follow();
   ui_refresh();
 }
 
@@ -305,6 +312,7 @@ static bool rest_expire(int32_t cookie, bool buzz, bool woke) {
   if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "rest end not saved");
   if (s_rest_timer) app_timer_cancel(s_rest_timer);
   s_rest_timer = NULL;
+  hr_set_begin();  // the next set's heart rate starts here (Task 11)
   s_no_alarm = false;
   // PEBBLE: vibes_double_pulse is two short buzzes; only when the phone's rest haptics are on
   if (buzz && haptics()) vibes_double_pulse();
@@ -532,11 +540,13 @@ int app_init(void) {
   count_waiting();
   heap_log("start");
   s_every = app_timer_register(SYNC_EVERY_MS, every, NULL);
+  hr_follow();  // a workout running at launch: sampled from the start (Task 11)
   return APP_OK;
 }
 
 void app_deinit(void) {
   if (core_block_settle(&s_app.ss)) session_save();  // a good read of the watched slot, kept (10c)
+  hr_workout_stop();  // PEBBLE: the sample period outlives the app unless set back (hr.c)
   rest_settle_at(true);  // the alarm for a rest still to come, before the app closes (brief 24, 25)
   if (s_rest_timer) app_timer_cancel(s_rest_timer);
   s_rest_timer = NULL;

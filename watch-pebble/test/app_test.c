@@ -16,12 +16,21 @@ uint64_t fake_now_ms, fake_now_step_ms;
 int fake_now_reads;
 bool fake_connected;
 
-// hr.c stands in until Task 11; a workout's end must stop it (counted)
-static int HR_STOPS;
-void hr_workout_start(void) {}
-void hr_workout_stop(void) { HR_STOPS++; }
-void hr_set_begin(void) {}
-bool hr_set_end(int *avg, int *max) { *avg = *max = 0; return false; }
+// hr.c stands in (Pebble's health service): starts and stops counted, the current set's readings fed
+// by the test (core_hr_add on FAKE_HR_SET), as the sensor would.
+static int HR_STOPS, HR_STARTS, HR_BEGINS;
+static bool HR_ON;
+static CoreHr FAKE_HR_SET;
+void hr_workout_start(void) { HR_STARTS++; HR_ON = true; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
+void hr_workout_stop(void) { HR_STOPS++; HR_ON = false; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
+bool hr_workout_on(void) { return HR_ON; }
+void hr_set_begin(void) { HR_BEGINS++; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
+bool hr_set_peek(int *avg, int *max) {
+  if (core_hr_result(&FAKE_HR_SET, avg, max)) return true;
+  *avg = *max = 0;
+  return false;
+}
+void hr_set_take(CoreHr *out) { *out = FAKE_HR_SET; memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET); }
 int hr_now(void) { return 0; }
 #include "../src/c/store.c"
 #include "../src/c/link.c"
@@ -419,6 +428,9 @@ static void fresh(void) {
   fake_malloc_fail_size = 0;
   fake_malloc_fails = 0;
   fake_heap_cap = fake_heap_arm_size = fake_heap_arm_free = 0;  // live bytes keep counting: the cap is relative
+  HR_ON = false;
+  HR_STARTS = HR_STOPS = HR_BEGINS = 0;
+  memset(&FAKE_HR_SET, 0, sizeof FAKE_HR_SET);
   fake_now_ms = 1800000000000ull;
   memset(ALARMS, 0, sizeof ALARMS);
   NEXT_ALARM_ID = 0;
@@ -1078,6 +1090,85 @@ TEST(pick_kept_after_a_sync_short_of_40k) {
   js_sync("plan-asleep", 7, -1);
   CHECK(app_get()->picked && strcmp(app_get()->plan->template_.name, PICK_NAME) == 0);
   fail_40k_off();
+}
+
+// --- Task 11: heart rate per set (Doug 2026-12-24: 5 s sampling, live BPM shown).
+
+static uint32_t sel_on(int ei);  // below
+static CoreEvent hr_last(void) {
+  CoreEvent e;
+  memset(&e, 0, sizeof e);
+  CHECK(core_outbox_read(&STORE, &app_get()->h, app_get()->h.end - 1, &e));
+  return e;
+}
+
+TEST(set_event_carries_heart_rate) {
+  paired(7, "plan-active");
+  CHECK(HR_ON);  // a workout is live: sampling runs
+  core_hr_add(&FAKE_HR_SET, 120);
+  core_hr_add(&FAKE_HR_SET, 131);
+  fake_connected = false;
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CoreEvent e = hr_last();
+  CHECK(e.type == EV_SET_DONE && e.hr_avg == 126 && e.hr_max == 131);
+  CHECK(app_get()->ss.hr_n == 2 && app_get()->ss.hr_sum == 251 && app_get()->ss.hr_max == 131);
+  CoreSession d;
+  CHECK(core_session_load(&STORE, &d) && d.hr_n == 2);  // saved with the set
+  CHECK(FAKE_HR_SET.n == 0);  // the next set starts over
+}
+
+TEST(refused_set_keeps_its_readings) {
+  paired(7, "plan-active");
+  core_hr_add(&FAKE_HR_SET, 140);
+  fake_connected = false;
+  sel_on(1);
+  screen_set();
+  fake_fail_once = fake_writes + 1;  // the event's write fails
+  CHECK(screen_set_select() != OB_OK);
+  CHECK(app_get()->ss.hr_n == 0 && FAKE_HR_SET.n == 1);  // nothing taken
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);  // the retry carries them
+  CHECK(hr_last().hr_avg == 140 && app_get()->ss.hr_n == 1);
+}
+
+TEST(relaunch_keeps_workout_heart_rate) {
+  paired(7, "plan-active");
+  fake_connected = false;
+  core_hr_add(&FAKE_HR_SET, 100);
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  core_hr_add(&FAKE_HR_SET, 160);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  relaunch();
+  CoreSummary m = core_summary(&app_get()->plan->workout, 0, &app_get()->ss);
+  CHECK(m.hr_avg == 130 && m.hr_max == 160);
+  CHECK(HR_ON && FAKE_HR_SET.n == 0);  // sampling again, a new set's readings
+}
+
+TEST(sampling_follows_the_live_workout) {
+  CHECK(!HR_ON);
+  paired(7, "plan-asleep");
+  CHECK(!HR_ON && HR_STARTS == 0);  // no workout
+  fake_connected = false;
+  CHECK(app_start());
+  CHECK(HR_ON);  // the watch's own workout
+  CoreEvent ev;
+  core_make_end_event(&ev, EV_DISCARD, app_get()->plan->workout.id, 1800000100, 0);
+  CHECK(app_record(&ev) == OB_OK);
+  CHECK(!HR_ON);  // discarded
+  fresh();
+  paired(7, "plan-active");
+  CHECK(HR_ON);  // the phone's workout
+  int stops = HR_STOPS;
+  relaunch();  // exit stops it, the launch starts it again
+  CHECK(HR_STOPS == stops + 1 && HR_ON);
+  app_sync();
+  js_sync("plan-asleep", 7, -1);  // ended on the phone
+  CHECK(!HR_ON);
 }
 
 // --- Task 10c: a record that can never be sent is skipped; the owner is told once.
@@ -2654,6 +2745,18 @@ TEST(upgrade_with_the_question_open_syncs) {
   CHECK(app_get()->h.pair == 9 && app_get()->unsent_sets == 0 && NSENT == before + 1);
 }
 
+// Task 11: a rest's end (skipped or run out) starts the next set's readings.
+TEST(set_begin_at_rest_end) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()));
+  int b = HR_BEGINS;
+  screen_rest();
+  CHECK(screen_rest_skip() == OB_OK && HR_BEGINS == b + 1);
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()));
+  fake_advance(130000);  // this one runs out
+  CHECK(!core_rest_running(SS()) && HR_BEGINS == b + 2);
+}
+
 // O: a held wakeup for the rest is not replaced by a stale one arriving after it
 TEST(held_wakeup_not_replaced_by_a_stale_one) {
   rest_ready();
@@ -3295,6 +3398,7 @@ int main(void) {
   RUN(rest_press_while_deferred_changes_nothing);
   RUN(woke_flag_set_before_refresh_and_bound_to_its_workout);
   RUN(held_wakeup_not_replaced_by_a_stale_one);
+  RUN(set_begin_at_rest_end);
   RUN(repair_while_unconfirmed_retires_the_alarm);
   RUN(repair_retires_the_rest_timer);
   RUN(failed_repair_cancels_the_exchange);
@@ -3325,6 +3429,10 @@ int main(void) {
   RUN(plan_not_stored_over_an_unreadable_pointer);
   RUN(keep_and_debug_plans_fit_the_budget);
   RUN(deferred_launch_then_another_workout_retires_the_alarm);
+  RUN(set_event_carries_heart_rate);
+  RUN(refused_set_keeps_its_readings);
+  RUN(relaunch_keeps_workout_heart_rate);
+  RUN(sampling_follows_the_live_workout);
   RUN(skip_note_shown_and_cleared);
   RUN(skip_reworks_live_workout);
   RUN(skip_with_failed_reconcile_holds_the_exchange);

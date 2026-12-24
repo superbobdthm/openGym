@@ -7,6 +7,7 @@
 #include "ui.h"
 #include "fmt.h"
 #include "screen.h"
+#include "hr.h"
 
 static Window *s_win;
 static Layer *s_canvas;
@@ -29,6 +30,12 @@ static void draw(Layer *layer, GContext *ctx) {
             GTextAlignmentCenter, paused ? GColorOrange : UI_QUIET);
   fmt_clock(t, sizeof t, v->left);
   draw_text(ctx, t, FONT_KEY_LECO_42_NUMBERS, GRect(0, 36, W, 50), GTextAlignmentCenter, UI_ACCENT);
+  int bpm = (app_get()->plan->settings & OPT_SHOW_HR) ? hr_now() : 0;  // between the clock and the bar (Task 11)
+  if (bpm > 0) {
+    char hr[12];
+    snprintf(hr, sizeof hr, fmt_str(S_BPM), bpm);
+    draw_text(ctx, hr, FONT_KEY_GOTHIC_14_BOLD, GRect(0, 78, W, 18), GTextAlignmentCenter, UI_QUIET);
+  }
   // the bar drains from the right as the rest runs down
   GRect bar = GRect(16, 96, W - 32, 8);
   graphics_context_set_fill_color(ctx, UI_TILE);

@@ -263,6 +263,8 @@ bool core_beats_best(const CoreEntry *e, int si);
 CoreSummary core_summary(const CoreWorkout *w, uint32_t end, const CoreSession *ss);
 void core_hr_add(CoreHr *h, int bpm);  // readings of 30 or less and 240 or more are dropped
 bool core_hr_result(const CoreHr *h, int *avg, int *max);  // false with no readings
+// A recorded set's readings into the workout's totals (Task 11): sum and count saturate, the max kept.
+void core_hr_merge(CoreSession *ss, const CoreHr *h);
 
 // --- The plan (Task 4) ---------------------------------------------------------------------------
 

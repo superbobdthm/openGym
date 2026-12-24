@@ -1,6 +1,7 @@
 // screen.c: what the screens show and what their buttons do (see screen.h). No drawing here: the
 // host tests build this file with the app over a stand-in pebble.h.
 #include "screen.h"
+#include "hr.h"
 #include <string.h>
 
 // --- Start
@@ -360,9 +361,17 @@ static int log_set(int ei, int si, int side, int32_t wt, int r, int sec) {
   uint16_t ms;
   uint32_t at = app_now(&ms);
   CoreEvent ev;
-  core_make_set_event(&ev, w, ei, si, side, wt, r, sec, core_set_boxes(e, &e->sets[si]), at, ms, 0, 0);  // HR: Task 11
+  int hr_avg, hr_max;
+  hr_set_peek(&hr_avg, &hr_max);  // the set's heart rate so far (Task 11; 0, 0 without readings)
+  core_make_set_event(&ev, w, ei, si, side, wt, r, sec, core_set_boxes(e, &e->sets[si]), at, ms, hr_avg, hr_max);
   int res = app_record_quiet(&ev);
-  if (res != OB_OK) return res;  // nothing changed: the same set stays up with its numbers
+  if (res != OB_OK) return res;  // nothing changed: the same set stays up with its numbers (its readings too)
+  CoreHr set;  // recorded: its readings into the workout's totals, and the next set starts over
+  hr_set_take(&set);
+  if (set.n) {
+    core_hr_merge(&a->ss, &set);
+    if (!app_save_session()) APP_LOG(APP_LOG_LEVEL_WARNING, "heart-rate totals not saved");
+  }
   s_draft.key = 0;               // the next set starts from its own numbers, weight outlined
   int rest_s;
   select_key(next_key(ei, si, &rest_s));
@@ -524,6 +533,7 @@ int screen_rest_skip(void) {
   CoreSession was = a->ss;
   core_rest_clear(&a->ss, now);  // the watch's own change: a skip of a paused one too
   if (!app_rest_commit(&was, false)) return OB_FAIL;
+  hr_set_begin();  // the next set's heart rate starts here (Task 11)
   app_changed();
   return OB_OK;
 }

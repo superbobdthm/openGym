@@ -1188,6 +1188,29 @@ TEST(full_ring_frees_one_slot_first) {
   CHECK(H.first >= 50 && H.end == 601);
 }
 
+// --- Task 11: a set's heart-rate readings go into the workout's totals once the set is recorded.
+TEST(hr_merge_totals) {
+  memset(&S, 0, sizeof S);
+  CoreHr a = { 0 }, b = { 0 };
+  core_hr_add(&a, 100);
+  core_hr_add(&a, 110);
+  core_hr_add(&b, 150);
+  core_hr_merge(&S, &a);
+  core_hr_merge(&S, &b);
+  CHECK(S.hr_n == 3 && S.hr_sum == 360 && S.hr_max == 150);
+  CoreWorkout w;
+  memset(&w, 0, sizeof w);
+  CoreSummary m = core_summary(&w, 0, &S);
+  CHECK(m.hr_avg == 120 && m.hr_max == 150);  // the readings' average, not the sets' (105 and 150)
+  CoreHr none = { 0 };
+  core_hr_merge(&S, &none);
+  CHECK(S.hr_n == 3);
+  S.hr_n = UINT16_MAX - 1;  // the count and the sum saturate, never wrap
+  S.hr_sum = UINT32_MAX - 50;
+  core_hr_merge(&S, &a);
+  CHECK(S.hr_n == UINT16_MAX && S.hr_sum == UINT32_MAX);
+}
+
 // --- Task 10c: a record the watch could never send no longer stops the queue.
 
 // The same table as the phone half's test (test/events.test.mjs): json is what events.toJson takes,
@@ -2789,6 +2812,7 @@ int main(void) {
   RUN(own_store_needs_the_pointer_gone);
   RUN(own_running_names_open_start);
   RUN(full_ring_frees_one_slot_first);
+  RUN(hr_merge_totals);
   RUN(event_validity_table);
   RUN(tombstone_recognised_raw);
   RUN(invalid_front_skipped_at_once);

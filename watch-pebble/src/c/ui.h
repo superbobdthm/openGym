@@ -40,3 +40,6 @@ void ui_summary_remove(void);
 void ui_summary_reload(void);
 bool ui_summary_shown(void);
 
+// Task 11: a new heart-rate reading: Set redrawn if it shows the live BPM (no state re-read: a press still
+// acts on what was drawn). Rest redraws every second anyway.
+void ui_hr_changed(void);

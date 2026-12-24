@@ -318,9 +318,14 @@ for a distance row, and the Zepp app does the same.
 
 ### Heart rate
 
-While a workout runs, raise the sample period (`health_service_set_heart_rate_sample_period`) and
-collect `HealthMetricHeartRateBPM` readings per set (from the set screen's start or the last rest's
-end to Done). Average (rounded) and max go with the set (`HRA`, `HRM`), as the Zepp `hrOf` does
+While a workout runs (own or the phone's, with the app open), ask for a reading every 5 seconds
+(`health_service_set_heart_rate_sample_period`; the owner's choice, 2026-12-24, over 1 s: a short set
+may get few readings or none) and collect `HealthMetricHeartRateBPM` readings per set (from the set
+screen's start or the last rest's end to Done). A set's readings go into the workout's totals only
+once its event is recorded; a refused log keeps them for the retry. With openGym's "show heart rate"
+on, Set shows the last reading at the right of its top line and Rest under the countdown ("132 bpm",
+text only: the fonts have no heart glyph); a new reading only redraws, it is not part of what a press
+acts on. Average (rounded) and max go with the set (`HRA`, `HRM`), as the Zepp `hrOf` does
 (readings outside 30 to 240 dropped). The workout's sum, count and max are kept with the session, so
 a relaunch keeps them; a set's own readings start again after a relaunch. No `setHr` events. The
 sample period is reset on Finish, Discard, a workout ended on the phone and app exit, since the

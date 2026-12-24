@@ -46,6 +46,7 @@ static const char *const STR[S_COUNT] = {
   [S_ALL_SYNCED] = "All synced",
   [S_SKIPPED_ONE] = "1 item couldn't be read, skipped",
   [S_SKIPPED] = "%d items couldn't be read, skipped",
+  [S_BPM] = "%d bpm",
   [S_REST] = "Rest",
   [S_UP_NEXT] = "Up next",
   [S_REST_PAUSED] = "Paused on your phone",

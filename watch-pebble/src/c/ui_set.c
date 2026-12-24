@@ -11,6 +11,7 @@
 // is on long Up as the design says, so Down repeats and Up does not (owner's decision, 2026-12-11).
 #include "ui.h"
 #include "fmt.h"
+#include "hr.h"
 
 static Window *s_win;
 static Layer *s_canvas;
@@ -87,7 +88,17 @@ static void draw(Layer *layer, GContext *ctx) {
   char line[64];
   s_box_id[0] = s_box_id[1] = 0;
   fmt_waiting(line, sizeof line);
-  draw_text(ctx, line, FONT_KEY_GOTHIC_14, GRect(6, 0, W - 12, 18), GTextAlignmentCenter, UI_QUIET);
+  // the live heart rate at the right of the top line, when openGym's "show heart rate" is on (Task 11);
+  // text only: the fonts have no heart glyph
+  int bpm = (app_get()->plan->settings & OPT_SHOW_HR) ? hr_now() : 0;
+  if (bpm > 0) {
+    char hr[12];
+    snprintf(hr, sizeof hr, fmt_str(S_BPM), bpm);
+    draw_text(ctx, hr, FONT_KEY_GOTHIC_14_BOLD, GRect(W - 58, 0, 52, 18), GTextAlignmentRight, UI_QUIET);
+    draw_text(ctx, line, FONT_KEY_GOTHIC_14, GRect(6, 0, W - 70, 18), GTextAlignmentLeft, UI_QUIET);
+  } else {
+    draw_text(ctx, line, FONT_KEY_GOTHIC_14, GRect(6, 0, W - 12, 18), GTextAlignmentCenter, UI_QUIET);
+  }
   if (v->kind == SET_ALL_DONE || v->kind == SET_PHONE_WK || v->kind == SET_NONE) {
     const char *t = v->kind == SET_ALL_DONE ? fmt_str(S_ALL_DONE) : v->kind == SET_PHONE_WK ? fmt_str(S_USE_PHONE) : "";
     draw_text(ctx, w->name, FONT_KEY_GOTHIC_18_BOLD, GRect(8, 30, W - 16, 24), GTextAlignmentCenter, UI_QUIET);
@@ -388,3 +399,7 @@ void ui_set_reload(void) {
 
 bool ui_set_shown(void) { return s_win != NULL; }
 bool ui_set_on_top(void) { return s_win && window_stack_get_top_window() == s_win; }
+
+void ui_hr_changed(void) {
+  if (s_canvas) layer_mark_dirty(s_canvas);  // only redrawn: the view and its frame stay as drawn
+}
