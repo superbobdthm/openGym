@@ -136,7 +136,7 @@ void app_hr_boundary(void) {
   // past its end counts as over, its timer not yet run (r2 R2)
   bool resting = core_rest_paused(ss) || (core_rest_running(ss) && now_s(NULL) < ss->rest_end);
   bool live = s_app.plan && core_live_running(s_app.live);
-  int sets = live ? core_summary(&s_app.plan->workout, 0, ss).sets : 0;
+  int sets = live ? core_done_marks(&s_app.plan->workout) : 0;  // warm-ups and each side too (r3)
   // a rest ended however it ended (run out, skipped, Down, on the phone), or a set done with no rest
   // after it (on the phone): what was read before is no next set's (R2)
   if ((s_hr_resting && !resting) || sets != s_hr_sets) hr_set_begin();
@@ -333,7 +333,9 @@ static bool rest_expire(int32_t cookie, bool buzz, bool woke) {
   if (!session_save()) APP_LOG(APP_LOG_LEVEL_WARNING, "rest end not saved");
   if (s_rest_timer) app_timer_cancel(s_rest_timer);
   s_rest_timer = NULL;
-  hr_set_begin();  // the next set's heart rate starts here (Task 11)
+  // the next set's readings start at the rest's end: a reading past it already did that, and is the
+  // set's, so a timer that runs late does not clear it (Task 11 r3)
+  app_hr_boundary();
   s_no_alarm = false;
   // PEBBLE: vibes_double_pulse is two short buzzes; only when the phone's rest haptics are on
   if (buzz && haptics()) vibes_double_pulse();

@@ -395,6 +395,16 @@ CoreSummary core_summary(const CoreWorkout *w, uint32_t end, const CoreSession *
   return m;
 }
 
+int core_done_marks(const CoreWorkout *w) {
+  int n = 0;
+  for (int i = 0; i < w->n_entries && i < CORE_MAX_ENTRIES; i++)
+    for (int j = 0; j < w->entries[i].n_sets && j < CORE_MAX_SETS; j++) {
+      uint8_t f = w->entries[i].sets[j].flags;
+      n += !!(f & SET_DONE) + !!(f & SET_L_DONE) + !!(f & SET_R_DONE);
+    }
+  return n;
+}
+
 void core_hr_add(CoreHr *h, int bpm) {
   if (bpm <= 30 || bpm >= 240 || h->n == UINT16_MAX) return;
   h->sum += (uint32_t)bpm;

@@ -146,7 +146,8 @@ phone half's to the same rules.
   - with openGym in a browser on another device, the clocks may differ and a rest change there may
     be ignored;
   - the server's 500-event queue is shared by all of the account's relay watches, and a late
-    left/right set for a row the phone no longer has becomes a plain row.
+    left/right set for a row the phone no longer has becomes a plain row in a workout already saved
+    (one still running keeps its left/right rows).
 
   The full list is the spec's
   [Accepted limitations](dev/PEBBLE_WATCH.md#accepted-limitations-the-owner-2026-12-10-after-codex-round-1).

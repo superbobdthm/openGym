@@ -1220,6 +1220,18 @@ TEST(hr_merge_totals) {
   CHECK(S.hr_n == UINT16_MAX && S.hr_sum == (uint32_t)(UINT16_MAX - 1) * 120 + 130);
 }
 
+// Task 11 r3: every done mark counts as a set's end, warm-ups and each side of a left/right row too.
+TEST(done_marks_count_every_tick) {
+  CoreWorkout w;
+  memset(&w, 0, sizeof w);
+  w.n_entries = 1;
+  w.entries[0].n_sets = 3;
+  w.entries[0].sets[0].flags = SET_WARMUP | SET_DONE;
+  w.entries[0].sets[1].flags = SET_SIDES | SET_L_DONE;
+  w.entries[0].sets[2].flags = SET_SIDES | SET_L_DONE | SET_R_DONE | SET_DONE;
+  CHECK(core_done_marks(&w) == 5);
+}
+
 // --- Task 10c: a record the watch could never send no longer stops the queue.
 
 // The same table as the phone half's test (test/events.test.mjs): json is what events.toJson takes,
@@ -2874,6 +2886,7 @@ int main(void) {
   RUN(own_running_names_open_start);
   RUN(full_ring_frees_one_slot_first);
   RUN(hr_merge_totals);
+  RUN(done_marks_count_every_tick);
   RUN(event_validity_table);
   RUN(tombstone_recognised_raw);
   RUN(invalid_front_skipped_at_once);

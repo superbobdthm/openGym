@@ -71,7 +71,7 @@ static void fake_advance(uint64_t ms) {
     for (int i = 0; i < 64; i++)
       if (TIMERS[i].live && TIMERS[i].due <= end && (!next || TIMERS[i].due < next->due)) next = &TIMERS[i];
     if (!next) break;
-    fake_now_ms = next->due;
+    if (next->due > fake_now_ms) fake_now_ms = next->due;  // a late timer runs now: the clock never goes back
     next->live = false;
     next->cb(next->data);
   }
@@ -2831,6 +2831,40 @@ TEST(overdue_rest_readings_not_the_next_sets) {
   CHECK(hr_last().hr_avg == 110 && hr_last().hr_max == 110);
 }
 
+// Task 11 r3: the rest's timer runs late, after a reading past the rest's end: that reading is the set's.
+TEST(late_rest_timer_keeps_the_sets_readings) {
+  rest_ready();
+  CHECK(log_bench() == OB_OK && core_rest_running(SS()));
+  hr_reading(170);        // during the rest
+  fake_now_ms += 125000;  // past its end, no timer run
+  hr_reading(110);        // the set's
+  fake_advance(1000);     // the timer runs now
+  CHECK(!core_rest_running(SS()));
+  sel_on(1);
+  screen_set();
+  CHECK(screen_set_select() == OB_OK);
+  CHECK(hr_last().hr_avg == 110 && hr_last().hr_max == 110);
+}
+
+// Task 11 r3: a warm-up, or one side of a left/right row, done on the phone is a set's end too.
+TEST(phone_done_warmup_or_side_is_a_boundary) {
+  for (int k = 0; k < 2; k++) {
+    fresh();
+    paired(7, "plan-active");
+    fake_connected = false;
+    app_changed();
+    hr_reading(170);
+    CoreWorkout *w = &app_get()->plan->workout;
+    int si = core_set_index(w, &app_get()->ss, 1, -1);
+    CHECK(si >= 0);
+    w->entries[1].sets[si].flags |= k == 0 ? (SET_WARMUP | SET_DONE) : SET_R_DONE;  // its left side is done already
+    hr_reading(110);
+    CoreHr h;
+    hr_set_get(&h);
+    CHECK(h.n == 1 && h.max == 110);
+  }
+}
+
 // Task 11 r2 R2: a set done on the phone, no rest after it: its readings are not the next set's.
 TEST(phone_done_set_readings_not_the_next_sets) {
   paired(7, "plan-active");
@@ -3599,6 +3633,8 @@ int main(void) {
   RUN(exit_with_an_overdue_rest_leaves_sampling_off);
   RUN(overdue_rest_readings_not_the_next_sets);
   RUN(phone_done_set_readings_not_the_next_sets);
+  RUN(late_rest_timer_keeps_the_sets_readings);
+  RUN(phone_done_warmup_or_side_is_a_boundary);
   RUN(launch_without_a_workout_gives_the_period_back);
   RUN(rest_ended_by_down_drops_its_readings);
   RUN(rest_ended_on_the_phone_drops_its_readings);

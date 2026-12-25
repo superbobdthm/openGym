@@ -139,8 +139,8 @@ watch-pebble/
   again for 2 minutes after a restart. The skip writes a tombstone (all zero but confirmed) over the
   record, then moves `sent` past it; a tombstone is never sent, counted or replayed, and the next sync
   start drains any left at the front. A re-pair passes a record that has persisted by the same rule
-  and drops it with the rest. The phone gets nothing for a skipped record: a set is missing in
-  openGym; after a skipped Start the phone holds that workout's later events up to 48 hours before
+  and drops it with the rest. A skipped record is not sent again: one the server already took
+  (below `sent`) is the phone's as before; one it never got is missing in openGym, a set not logged; after a skipped Start the phone holds that workout's later events up to 48 hours before
   dropping them; after a skipped Finish or Discard the workout runs on in openGym until ended there.
   An unreadable or invalid end is no evidence for the ended ring. The watch says "1 item couldn't be
   read, skipped" in place of the waiting line until a sync completes after it was shown. Repeated ids
@@ -328,8 +328,11 @@ While a workout runs (own or the phone's, with the app open), ask for a reading 
 may get few readings or none) and collect `HealthMetricHeartRateBPM` readings per set. A set's
 readings start when sampling starts, when the last set is logged, skipped or passed, when a set is
 done on the phone, and when a rest ends however it ends (run out, Select, Down, on the phone, or
-simply past its end before its timer runs), and run to Done (Task 11 code review R2). Each reading,
-redraw and log looks for such a boundary first, so it is found within one reading.
+simply past its end before its timer runs), and run to Done (Task 11 code review R2). A set done on
+the phone means any new done mark: a set, a warm-up, or one side of a left/right row (r3). Each
+reading, each `app_changed` and each log looks for such a boundary first, so it is found within one
+reading (the rest countdown's own redraws do not look; the readings do). The rest's timer only
+looks too: a reading taken after the rest's end, before a timer that runs late, stays the set's (r3).
 The set's readings are copied before its event is recorded, so the event and the totals agree even if
 a rest runs out during the save (R3); they go into the workout's totals only once the event is
 recorded; a refused log keeps them for the retry. A refused subscription is not sampling (tried

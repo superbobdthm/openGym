@@ -8,6 +8,7 @@
 #include "link.h"
 #include "screen.h"
 #include "ui.h"
+#include "hr.h"
 
 static Window *s_error;
 static TextLayer *s_error_text;
@@ -100,6 +101,7 @@ static void init(void) {
 
 static void deinit(void) {
   if (s_error) {
+    hr_workout_stop();  // a period refused at the launch's own try: once more on the way out (Task 11 r3)
     text_layer_destroy(s_error_text);
     window_destroy(s_error);
     return;
