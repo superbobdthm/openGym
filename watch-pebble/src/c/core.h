@@ -264,10 +264,12 @@ bool core_beats_best(const CoreEntry *e, int si);
 // The workout at its end: work sets done, volume in hundredths of the workout's unit, PRs, heart
 // rate from the session totals (ss may be NULL), and what the watch could not show.
 CoreSummary core_summary(const CoreWorkout *w, uint32_t end, const CoreSession *ss);
-// A fingerprint of which done marks are on (a set, a warm-up, each side of a left/right row): a change
-// in it is a set's end for the heart rate (Task 11 r3; r4: which marks, not how many, so one unticked
-// and another ticked between two looks still counts).
-uint32_t core_done_marks(const CoreWorkout *w);
+// Which done marks are on (a set, a warm-up, each side of a left/right row), a bit each: any change
+// in them is a set's end for the heart rate (Task 11 r3; r4: the marks themselves, not a count, which
+// missed one unticked and another ticked between two looks, nor a hash, which can collide).
+#define CORE_DONE_BYTES ((CORE_MAX_ENTRIES * CORE_MAX_SETS * 3 + 7) / 8)
+typedef struct { uint8_t b[CORE_DONE_BYTES]; } CoreDone;
+void core_done_marks(const CoreWorkout *w, CoreDone *out);
 void core_hr_add(CoreHr *h, int bpm);  // readings of 30 or less and 240 or more are dropped
 bool core_hr_result(const CoreHr *h, int *avg, int *max);  // false with no readings
 // A recorded set's readings into the workout's totals (Task 11): sum and count saturate, the max kept.

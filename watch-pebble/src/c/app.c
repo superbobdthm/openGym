@@ -128,7 +128,7 @@ static bool session_save(void);
 // Not while the app closes: a rest that runs out on the way out redraws through here (review R1).
 static bool s_closing;
 static bool s_hr_resting;  // a rest was on at the last look: its end starts the next set's readings
-static uint32_t s_hr_sets;      // the sets done at the last look: one more done (here or on the phone) is a set's end
+static CoreDone s_hr_sets;  // the done marks at the last look: any change (here or on the phone) is a set's end
 // Looked at by every reading (hr.c), every redraw and a set's log, so a boundary is found within one
 // reading of it (Task 11 r2 R2).
 void app_hr_boundary(void) {
@@ -136,10 +136,12 @@ void app_hr_boundary(void) {
   // past its end counts as over, its timer not yet run (r2 R2)
   bool resting = core_rest_paused(ss) || (core_rest_running(ss) && now_s(NULL) < ss->rest_end);
   bool live = s_app.plan && core_live_running(s_app.live);
-  uint32_t sets = live ? core_done_marks(&s_app.plan->workout) : 0;  // warm-ups and each side too (r3)
+  CoreDone sets;  // warm-ups and each side too (r3), compared mark by mark (r4)
+  if (live) core_done_marks(&s_app.plan->workout, &sets);
+  else memset(&sets, 0, sizeof sets);
   // a rest ended however it ended (run out, skipped, Down, on the phone), or a set done with no rest
   // after it (on the phone): what was read before is no next set's (R2)
-  if ((s_hr_resting && !resting) || sets != s_hr_sets) hr_set_begin();
+  if ((s_hr_resting && !resting) || memcmp(&sets, &s_hr_sets, sizeof sets) != 0) hr_set_begin();
   s_hr_resting = resting;
   s_hr_sets = sets;
 }
@@ -525,7 +527,7 @@ int app_init(void) {
   // launch's check, even if that work takes it past its end (review T9 round 3)
   s_launch_at = now_s(NULL);
   s_closing = s_hr_resting = s_quiet_end = false;  // a launch (the statics of a close on the computer's tests too)
-  s_hr_sets = 0;
+  memset(&s_hr_sets, 0, sizeof s_hr_sets);
   hr_init();  // a sample period the last run left on is given back at the first look (Task 11 review R4)
   // a launch that stops here gives it back now: main.c's error screen never reaches app_deinit (r2 R4)
   if (!store_init()) {

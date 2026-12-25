@@ -1220,33 +1220,40 @@ TEST(hr_merge_totals) {
   CHECK(S.hr_n == UINT16_MAX && S.hr_sum == (uint32_t)(UINT16_MAX - 1) * 120 + 130);
 }
 
-// Task 11 r3: every done mark counts as a set's end, warm-ups and each side of a left/right row too;
-// r4: a fingerprint of which marks are on, not their count.
+// Task 11 r3: every done mark is a set's end, warm-ups and each side of a left/right row too; r4: the
+// marks themselves are compared (a bit each), not a count or a hash, so no change can go unseen.
+static bool same_marks(const CoreWorkout *w, const CoreDone *d) {
+  CoreDone n;
+  core_done_marks(w, &n);
+  return memcmp(&n, d, sizeof n) == 0;
+}
 TEST(done_marks_count_every_tick) {
   CoreWorkout w;
   memset(&w, 0, sizeof w);
   w.n_entries = 1;
-  w.entries[0].n_sets = 3;
+  w.entries[0].n_sets = 4;
   w.entries[0].sets[0].flags = SET_WARMUP | SET_DONE;
   w.entries[0].sets[1].flags = SET_SIDES | SET_L_DONE;
   w.entries[0].sets[2].flags = SET_SIDES | SET_L_DONE | SET_R_DONE | SET_DONE;
-  uint32_t a = core_done_marks(&w);
-  // one unticked and another ticked between two looks: the same count, still a change (r4)
-  w.entries[0].sets[1].flags = SET_SIDES;
-  w.entries[0].n_sets = 4;
+  CoreDone a;
+  core_done_marks(&w, &a);
+  w.entries[0].sets[2].flags &= (uint8_t)~SET_R_DONE;  // one side unticked
+  CHECK(!same_marks(&w, &a));
+  w.entries[0].sets[2].flags |= SET_R_DONE;
+  CHECK(same_marks(&w, &a));
+  w.entries[0].sets[1].flags = SET_SIDES;  // one unticked, another ticked between two looks
   w.entries[0].sets[3].flags = SET_DONE;
-  CHECK(core_done_marks(&w) != a);
-  w.entries[0].sets[3].flags = 0;
-  w.entries[0].sets[1].flags = SET_SIDES | SET_L_DONE;
-  CHECK(core_done_marks(&w) == a);  // as it was: the same value
-  memset(&w, 0, sizeof w);  // two plain sets: the first ticked, then only the second
-  w.n_entries = 1;
-  w.entries[0].n_sets = 2;
-  w.entries[0].sets[0].flags = SET_DONE;
-  uint32_t one = core_done_marks(&w);
-  w.entries[0].sets[0].flags = 0;
-  w.entries[0].sets[1].flags = SET_DONE;
-  CHECK(core_done_marks(&w) != one);
+  CHECK(!same_marks(&w, &a));
+  // Codex r4b: the marks that collided under a 32-bit hash; one more set ticked is seen
+  memset(&w, 0, sizeof w);
+  w.n_entries = 3;
+  static const int e0[] = { 0, 1, 4, 5, 8, 11 }, e1[] = { 2, 3, 4, 6, 9, 10 }, e2[] = { 1, 2, 5 };
+  for (int i = 0; i < 3; i++) w.entries[i].n_sets = CORE_MAX_SETS;
+  for (int k = 0; k < 6; k++) w.entries[0].sets[e0[k]].flags = SET_DONE, w.entries[1].sets[e1[k]].flags = SET_DONE;
+  for (int k = 0; k < 3; k++) w.entries[2].sets[e2[k]].flags = SET_DONE;
+  core_done_marks(&w, &a);
+  w.entries[2].sets[11].flags = SET_DONE;
+  CHECK(!same_marks(&w, &a));
 }
 
 // --- Task 10c: a record the watch could never send no longer stops the queue.

@@ -395,16 +395,16 @@ CoreSummary core_summary(const CoreWorkout *w, uint32_t end, const CoreSession *
   return m;
 }
 
-uint32_t core_done_marks(const CoreWorkout *w) {
-  uint32_t h = 2166136261u;  // FNV-1a over each row's position and its done marks
+void core_done_marks(const CoreWorkout *w, CoreDone *out) {
+  static const uint8_t mark[3] = { SET_DONE, SET_L_DONE, SET_R_DONE };
+  memset(out, 0, sizeof *out);
   for (int i = 0; i < w->n_entries && i < CORE_MAX_ENTRIES; i++)
-    for (int j = 0; j < w->entries[i].n_sets && j < CORE_MAX_SETS; j++) {
-      uint8_t m = w->entries[i].sets[j].flags & (SET_DONE | SET_L_DONE | SET_R_DONE);
-      if (!m) continue;
-      uint8_t b[3] = { (uint8_t)i, (uint8_t)j, m };
-      for (int k = 0; k < 3; k++) h = (h ^ b[k]) * 16777619u;
-    }
-  return h;
+    for (int j = 0; j < w->entries[i].n_sets && j < CORE_MAX_SETS; j++)
+      for (int k = 0; k < 3; k++)
+        if (w->entries[i].sets[j].flags & mark[k]) {
+          int bit = (i * CORE_MAX_SETS + j) * 3 + k;
+          out->b[bit / 8] |= (uint8_t)(1u << (bit % 8));
+        }
 }
 
 void core_hr_add(CoreHr *h, int bpm) {
