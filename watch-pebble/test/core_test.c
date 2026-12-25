@@ -1220,7 +1220,8 @@ TEST(hr_merge_totals) {
   CHECK(S.hr_n == UINT16_MAX && S.hr_sum == (uint32_t)(UINT16_MAX - 1) * 120 + 130);
 }
 
-// Task 11 r3: every done mark counts as a set's end, warm-ups and each side of a left/right row too.
+// Task 11 r3: every done mark counts as a set's end, warm-ups and each side of a left/right row too;
+// r4: a fingerprint of which marks are on, not their count.
 TEST(done_marks_count_every_tick) {
   CoreWorkout w;
   memset(&w, 0, sizeof w);
@@ -1229,7 +1230,23 @@ TEST(done_marks_count_every_tick) {
   w.entries[0].sets[0].flags = SET_WARMUP | SET_DONE;
   w.entries[0].sets[1].flags = SET_SIDES | SET_L_DONE;
   w.entries[0].sets[2].flags = SET_SIDES | SET_L_DONE | SET_R_DONE | SET_DONE;
-  CHECK(core_done_marks(&w) == 5);
+  uint32_t a = core_done_marks(&w);
+  // one unticked and another ticked between two looks: the same count, still a change (r4)
+  w.entries[0].sets[1].flags = SET_SIDES;
+  w.entries[0].n_sets = 4;
+  w.entries[0].sets[3].flags = SET_DONE;
+  CHECK(core_done_marks(&w) != a);
+  w.entries[0].sets[3].flags = 0;
+  w.entries[0].sets[1].flags = SET_SIDES | SET_L_DONE;
+  CHECK(core_done_marks(&w) == a);  // as it was: the same value
+  memset(&w, 0, sizeof w);  // two plain sets: the first ticked, then only the second
+  w.n_entries = 1;
+  w.entries[0].n_sets = 2;
+  w.entries[0].sets[0].flags = SET_DONE;
+  uint32_t one = core_done_marks(&w);
+  w.entries[0].sets[0].flags = 0;
+  w.entries[0].sets[1].flags = SET_DONE;
+  CHECK(core_done_marks(&w) != one);
 }
 
 // --- Task 10c: a record the watch could never send no longer stops the queue.

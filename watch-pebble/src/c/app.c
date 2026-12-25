@@ -128,7 +128,7 @@ static bool session_save(void);
 // Not while the app closes: a rest that runs out on the way out redraws through here (review R1).
 static bool s_closing;
 static bool s_hr_resting;  // a rest was on at the last look: its end starts the next set's readings
-static int s_hr_sets;      // the sets done at the last look: one more done (here or on the phone) is a set's end
+static uint32_t s_hr_sets;      // the sets done at the last look: one more done (here or on the phone) is a set's end
 // Looked at by every reading (hr.c), every redraw and a set's log, so a boundary is found within one
 // reading of it (Task 11 r2 R2).
 void app_hr_boundary(void) {
@@ -136,7 +136,7 @@ void app_hr_boundary(void) {
   // past its end counts as over, its timer not yet run (r2 R2)
   bool resting = core_rest_paused(ss) || (core_rest_running(ss) && now_s(NULL) < ss->rest_end);
   bool live = s_app.plan && core_live_running(s_app.live);
-  int sets = live ? core_done_marks(&s_app.plan->workout) : 0;  // warm-ups and each side too (r3)
+  uint32_t sets = live ? core_done_marks(&s_app.plan->workout) : 0;  // warm-ups and each side too (r3)
   // a rest ended however it ended (run out, skipped, Down, on the phone), or a set done with no rest
   // after it (on the phone): what was read before is no next set's (R2)
   if ((s_hr_resting && !resting) || sets != s_hr_sets) hr_set_begin();

@@ -329,7 +329,7 @@ may get few readings or none) and collect `HealthMetricHeartRateBPM` readings pe
 readings start when sampling starts, when the last set is logged, skipped or passed, when a set is
 done on the phone, and when a rest ends however it ends (run out, Select, Down, on the phone, or
 simply past its end before its timer runs), and run to Done (Task 11 code review R2). A set done on
-the phone means any new done mark: a set, a warm-up, or one side of a left/right row (r3). Each
+the phone means any change in which done marks are on: a set, a warm-up, or one side of a left/right row (r3; a fingerprint, not a count, so one unticked and another ticked between looks still counts: r4). Each
 reading, each `app_changed` and each log looks for such a boundary first, so it is found within one
 reading (the rest countdown's own redraws do not look; the readings do). The rest's timer only
 looks too: a reading taken after the rest's end, before a timer that runs late, stays the set's (r3).
